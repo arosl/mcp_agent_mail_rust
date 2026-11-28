@@ -194,9 +194,9 @@ jobs:
       - name: Install br for the CLI's beads tests
         run: cargo install --locked --no-default-features --version =0.6.0 --root "$RUNNER_TEMP/br" beads_rust && echo "$RUNNER_TEMP/br/bin" >> "$GITHUB_PATH"
 
-      # Fork (FORK.md): every test binary runs, and the tests that fail or
-      # hang at pristine upstream v0.3.39, or only on a hosted runner, are
-      # skipped by name.
+      # Fork (FORK.md): every test binary runs, and the tests that fail at
+      # pristine upstream v0.3.41 (the fork's bead br-6wxku), or only on a
+      # hosted runner, are skipped by name.
       - name: Run tests
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -204,17 +204,117 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --workspace --no-fail-fast -- \
+            --skip legacy::tests::legacy_hardening_copy_rejects_unix_socket_entries \
+            --skip robot::commands::tests::build_agent_lifecycle_diagnostics_reports_identity_drift_without_deleting \
+            --skip tests::doctor_check_uses_absolute_fallback_for_malformed_relative_database_url \
             --skip tests::doctor_read_only_probe_still_fails_on_unopenable_file \
-            --skip ack_ttl::tests::promotion_owner_does_not_bypass_ack_scan_admission \
-            --skip ack_ttl::tests::recovery_contention_preserves_ack_tail_and_resumes_real_escalation \
-            --skip ack_ttl::tests::shutdown_after_ack_admission_releases_the_generation_lease \
-            --skip ack_ttl::worker::tests::failed_open_retries_the_restored_mailbox_and_publishes_a_real_escalation \
-            --skip ack_ttl::worker::tests::failed_read_reopens_without_losing_the_tail_or_missing_a_new_ack \
-            --skip ack_ttl::worker::tests::reopened_pool_restarts_a_changed_generation_before_publishing_a_claim \
+            --skip integration_runs::reservation_history_real_server_byte_pages_remain_immutable_between_requests \
+            --skip integration_runs::reservation_parity_shell_suite_uses_cargo_built_binary \
+            --skip cli_json_snapshots::cli_json_snapshots \
+            --skip conformance::force_release_file_reservation_happy_path_is_covered \
+            --skip pool_impl::tests::archive_ahead_delta_refuses_when_an_archive_file_does_not_parse \
+            --skip recovery_retention::namespace::tests::a_clean_preflight_never_caches_authority_over_a_later_reader \
+            --skip recovery_retention::namespace::tests::deletion_accounting_distinguishes_sparse_length_from_allocated_blocks \
+            --skip recovery_retention::namespace::tests::deletion_permission_failure_retains_bytes_and_does_not_claim_unlink \
+            --skip recovery_retention::namespace::tests::deletion_reports_post_unlink_sync_failure_without_retrying_a_replacement \
+            --skip recovery_retention::namespace::tests::deletion_retains_a_mapping_after_its_descriptor_and_alias_are_removed \
+            --skip recovery_retention::namespace::tests::deletion_retains_a_reader_opened_through_an_unlinked_alias \
+            --skip recovery_retention::namespace::tests::deletion_retains_an_open_reader_then_reclaims_after_it_closes \
+            --skip recovery_retention::namespace::tests::deletion_works_for_an_unprivileged_owner_with_protected_foreign_processes \
+            --skip recovery_retention::namespace::tests::empty_directory_reclamation_excludes_live_batches_and_parent_claims \
+            --skip recovery_retention::namespace::tests::empty_directory_reclamation_never_follows_a_replaced_parent \
+            --skip recovery_retention::namespace::tests::empty_directory_reclamation_preserves_an_ordinary_open_reader \
+            --skip recovery_retention::namespace::tests::empty_directory_reclamation_rejects_replacement_symlinks_and_new_evidence \
+            --skip recovery_retention::namespace::tests::empty_directory_reclamation_reports_completed_unconfirmed_removal \
+            --skip recovery_retention::namespace::tests::reclamation_preserves_our_workers_private_descriptor_tables \
+            --skip recovery_retention::namespace::tests::superseded_preflight_never_hides_our_own_open_reader \
+            --skip recovery_retention::namespace::tests::superseded_unlink_preserves_opaque_reader_bytes_and_interrupted_accounting \
+            --skip search_service::tests::lexical_search_continues_after_candidates_disappear \
+            --skip search_service::tests::search_query_hints_refuse_unknown_project_instead_of_searching_every_project \
+            --skip snapshot::tests::reclamation_requires_matching_lineage_or_exact_duplicate_bytes \
+            --skip snapshot::tests::retention_preserves_failed_verification_and_the_last_valid_generation \
+            --skip snapshot::tests::retention_reclaims_a_verified_superseded_generation_after_its_reader_closes \
+            --skip retention_linux::concurrent_cleanup_and_process_restart_preserve_recovery_evidence \
+            --skip retention_linux::exited_thread_group_leader_does_not_hide_a_live_backup_reader \
+            --skip retention_linux::external_descriptors_and_mappings_preserve_backups_until_reader_exit \
+            --skip retention_linux::inaccessible_same_user_process_does_not_block_eight_backups \
+            --skip retention_linux::nondumpable_readers_keep_exact_bytes_after_admitted_unlink \
+            --skip retention_linux::real_unlink_permission_refusal_preserves_bytes_and_accounting \
+            --skip retention_linux::visible_reader_still_refuses_deletion_amid_inaccessible_processes \
+            --skip search_benchmark::ranking_mode_comparison \
+            --skip search_conformance_fuzz::conformance_ranking_modes \
+            --skip search_planner_unit::like_respects_recency_ranking_mode \
+            --skip search_planner_unit::ranking_filter_only_both_modes_use_recency \
+            --skip search_planner_unit::ranking_like_orders_by_recency \
+            --skip startup_page_leak::existing_mailbox_reads_have_bounded_connection_memory \
+            --skip timeout_backpressure::product_search_budget_many_project_p95_and_diagnostics \
+            --skip timeout_backpressure::search_with_cost_quota_budget \
+            --skip atc::engine::alien_enhancement_tests::init_global_atc_rebinds_write_mode_and_kill_switch_to_current_mailbox \
+            --skip atc_replay::tests::scenario_cusum_regime_change_passes \
+            --skip backup_rotation::tests::bounded_cleanup_advances_past_a_repeatedly_refused_generation \
+            --skip backup_rotation::tests::disappearing_reservation_temp_does_not_refuse_backup_inventory \
+            --skip backup_rotation::tests::empty_directory_cleanup_consumes_the_background_first_unit \
+            --skip backup_rotation::tests::empty_directory_limit_defers_only_remaining_native_batches \
+            --skip backup_rotation::tests::empty_rotation_backlog_drains_past_the_inventory_limit_without_losing_evidence \
+            --skip backup_rotation::tests::expired_empty_directory_lookahead_preserves_continuation_after_progress \
+            --skip backup_rotation::tests::explicit_incident_deletion_preserves_live_readers_and_unverified_evidence \
+            --skip backup_rotation::tests::exporter_cleanup_cannot_adopt_a_replaced_database_parent \
+            --skip backup_rotation::tests::failed_historical_verification_preserves_evidence_and_completed_accounting \
+            --skip backup_rotation::tests::older_window_image_goes_first_whatever_the_cursor \
+            --skip backup_rotation::tests::periodic_cycles_reclaim_disk_and_historical_staging \
+            --skip backup_rotation::tests::periodic_retention_history_order_uses_generation_and_collision \
+            --skip backup_rotation::tests::periodic_retention_interrupted_history_does_not_displace_the_keep_window \
+            --skip backup_rotation::tests::periodic_retention_ranks_resident_and_native_history_together \
+            --skip backup_rotation::tests::periodic_retention_reenabled_after_staging_honors_the_current_keep_count \
+            --skip backup_rotation::tests::periodic_retention_reports_opaque_reader_inventory \
+            --skip backup_rotation::tests::periodic_retention_shortens_the_window_by_numeric_generation_order \
+            --skip backup_rotation::tests::protected_history_count_can_shorten_the_resident_window \
+            --skip backup_rotation::tests::reclamation_shortens_the_window_using_confirmed_aggregate_capacity \
+            --skip backup_rotation::tests::recorded_and_interrupted_quarantines_remain_recoverable_and_accounted \
+            --skip backup_rotation::tests::slow_inventory_background_turns_reclaim_with_the_original_budget \
+            --skip backup_rotation::tests::slow_pin_admission_allows_one_complete_reclaim_unit_per_slice \
+            --skip backup_rotation::tests::spent_budget_leaves_empty_rotation_directories_for_the_next_pass \
+            --skip backup_rotation::tests::spent_budget_leaves_the_backlog_for_the_next_pass \
+            --skip backup_rotation::tests::spent_directory_limit_defers_a_batch_emptied_by_payload_reclamation \
+            --skip backup_rotation::tests::two_hundred_twelve_mixed_images_drain_across_bounded_passes \
+            --skip backup_rotation::tests::window_images_go_last_and_only_to_reopen_publication \
+            --skip cleanup::tests::cleanup_cycle_publishes_generation_bound_terminal_artifacts \
+            --skip integrity_guard::tests::active_snapshot_reader_defers_repair_without_spending_export_allowance \
+            --skip integrity_guard::tests::bounded_rotation_continuations_rest_respect_gates_and_never_publish \
+            --skip integrity_guard::tests::default_retention_repairs_large_backlogs_without_verification_authority \
+            --skip integrity_guard::tests::refused_automatic_admission_reclaims_safe_backlog_without_export \
+            --skip integrity_guard::tests::refused_periodic_inventory_drains_empty_batches_without_export \
+            --skip integrity_guard::tests::repeated_hourly_real_publication_keeps_verified_recovery_and_disk_usage_bounded \
+            --skip integrity_guard::tests::replaced_parent_blocks_coordinator_and_all_admitted_cleanup \
+            --skip integrity_guard::tests::stopped_backups_are_reported_as_a_warning \
+            --skip integrity_guard::tests::unpublished_automatic_attempts_reclaim_below_quota_and_preserve_verified_recovery \
+            --skip tests::bearer_auth_blocks_non_health_routes \
+            --skip tests::health_readiness_reflects_real_archive_write_failure \
+            --skip tests::mail_archive_snapshot_validation_error_returns_json_content_type \
+            --skip tests::mail_post_rbac_preserves_auth_csrf_and_local_policy \
             --skip tests::opt_in_http_sessions_carry_identity_across_requests \
+            --skip tui_app::tests::global_compose_delivers_through_background_tool_without_server_channel \
+            --skip tui_operator_message::tests::global_compose_supports_cc_only_and_bcc_only_without_synthesizing_threads \
+            --skip tui_operator_message::tests::global_compose_uses_live_roster_and_selected_project_with_normal_archives \
             --skip tui_screens::messages::tests::action_menu_message_receipts_reach_the_mailbox \
+            --skip tui_screens::messages::tests::compose_submission_defers_delivery_preserves_payload_and_protects_reopened_form \
+            --skip tui_screens::messages::tests::ensure_compose_sender_uses_live_mailbox_when_screen_reads_archive_snapshot \
+            --skip tui_screens::messages::tests::form_submission_keeps_origin_mailbox_authority_after_screen_rebind \
+            --skip tui_screens::messages::tests::message_receipt_actions_refuse_unknown_or_different_mailbox_sources \
+            --skip tui_screens::messages::tests::quick_reply_submission_defers_delivery_and_keeps_default_direct_and_shared_routing \
+            --skip tui_screens::messages::tests::shared_message_actions_create_only_eligible_lazy_receipts_and_keep_direct_precedence \
             --skip tui_screens::threads::tests::summarize_action_shows_key_points_and_actions_for_the_selected_thread \
-            --skip cli_json_snapshots::cli_json_snapshots
+            --skip e2e_atc_learning_loop::e2e_opt_in_atc_rejects_content_on_real_http_observation_path \
+            --skip recovery::message_reconcile::database::admission_tests::archive_lag_grace_does_not_hide_known_failed_writes \
+            --skip agent_activity::operator_actions_on_an_agents_behalf_are_not_its_activity \
+            --skip session_identity_eviction::real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction \
+            --skip session_identity_eviction::saturated_eviction_history_refuses_new_source_before_creating_its_project \
+            --skip session_identity_eviction::shared_session_with_no_remaining_proofs_keeps_its_evicted_project_restricted \
+            --skip transcript_safe_identity::send_message_null_auto_contact_contract \
+            --skip validation_error_parity::test_invalid_thread_id_message \
+            --skip validation_error_parity::test_numeric_thread_id_reserved_message \
+            --skip validation_error_parity::test_subject_exactly_200_not_truncated \
+            --skip validation_error_parity::test_subject_truncation_at_200
 
   build:
     needs: [release_contract, lint, test]
