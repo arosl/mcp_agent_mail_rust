@@ -26,8 +26,8 @@ use crate::messaging::InboxMessage;
 use crate::reservations::ReservationResponse;
 use crate::search::{ExampleMessage, ThreadSummary};
 use crate::tool_util::{
-    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool, legacy_tool_error,
-    resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
+    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool_for_request,
+    legacy_tool_error, resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
 };
 use mcp_agent_mail_db::micros_to_iso;
 use serde::de::DeserializeOwned;
@@ -57,6 +57,10 @@ pub struct PreparedThread {
     pub summary: ThreadSummary,
     pub examples: Vec<ExampleMessage>,
     pub total_messages: i64,
+    /// True when the summary was refined with the conformance fixture's
+    /// canned text instead of a model (test harness only; br-kp1in.21).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub llm_stub: bool,
 }
 
 /// File reservation cycle response
@@ -359,7 +363,7 @@ pub async fn macro_prepare_thread(
     // gate refuses to serve while any writer lease is active, so holding
     // `pool` across their awaits self-deadlocks until the 120 s snapshot
     // deadline (br-097bj).
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project_row = resolve_project(ctx, &pool, &project_key).await?;
     let project = ProjectResponse {
         id: project_row.id.unwrap_or(0),
@@ -425,6 +429,7 @@ pub async fn macro_prepare_thread(
 
     // Optional LLM refinement (legacy parity: same merge semantics as summarize_thread).
     let config = &mcp_agent_mail_core::Config::get();
+    let mut llm_stub = false;
     if use_llm && config.llm_enabled {
         let start_idx = messages.len().saturating_sub(llm::MAX_MESSAGES_FOR_LLM);
         let msg_tuples: Vec<(i64, String, String, String)> = messages[start_idx..]
@@ -440,6 +445,7 @@ pub async fn macro_prepare_thread(
             Ok(output) => {
                 if let Some(parsed) = llm::parse_json_safely(&output.content) {
                     summary = llm::merge_single_thread_summary(&summary, &parsed);
+                    llm_stub = output.is_conformance_fixture();
                 } else {
                     tracing::debug!(
                         "macro_prepare_thread.llm_skipped: could not parse LLM response"
@@ -471,6 +477,7 @@ pub async fn macro_prepare_thread(
         total_messages,
         summary,
         examples,
+        llm_stub,
     };
 
     let inbox_json = crate::messaging::fetch_inbox(
@@ -720,9 +727,11 @@ pub async fn macro_contact_handshake(
     // A handshake has two actors when it auto-accepts: the requester and the
     // recipient deciding the link. Check both on the read-only lane before
     // implicit registration, project creation, link refresh, or intro mail.
-    // A project in which this session holds no identity keeps trusted-local
-    // behavior, just as each granular contact tool does.
-    if !crate::session_identity::session_bindings(ctx).is_empty() {
+    // Empty proof inventory does not imply trusted-local authority: capacity
+    // eviction can leave restrictions even after every live proof was unbound.
+    // Freeze the complete authorization state before the first database await.
+    let authorization = crate::session_identity::ActorAuthorizationSnapshot::capture(ctx)?;
+    if !authorization.permits_unresolved_actor(None) {
         let read_pool = get_coalescer_bypass_read_db_pool()?;
         match resolve_existing_project(ctx, &read_pool, &project_key).await {
             Ok(project) => {
@@ -737,20 +746,21 @@ pub async fn macro_contact_handshake(
                 )
                 .await
                 {
-                    Ok(agent) => crate::session_identity::authorize_actor(
-                        ctx,
-                        &agent,
-                        false,
-                        "request contacts",
-                    )?,
+                    Ok(agent) => authorization.authorize(ctx, &agent, "request contacts")?,
                     Err(error)
                         if register_if_missing != Some(false)
                             && tool_error_code(&error) == Some("NOT_FOUND") =>
                     {
-                        crate::contacts::authorize_requester_creation(
+                        // Use this preflight's snapshot, not a later session
+                        // read that could have lost the requester's restriction.
+                        authorization.authorize(
                             ctx,
-                            project_id,
-                            &from_agent,
+                            &mcp_agent_mail_db::AgentRow {
+                                project_id,
+                                name: from_agent.clone(),
+                                ..Default::default()
+                            },
+                            "auto-register a contact requester",
                         )?;
                     }
                     Err(error) => return Err(error),
@@ -758,7 +768,21 @@ pub async fn macro_contact_handshake(
             }
             Err(error)
                 if register_if_missing != Some(false)
-                    && tool_error_code(&error) == Some("NOT_FOUND") => {}
+                    && tool_error_code(&error) == Some("NOT_FOUND") =>
+            {
+                // No project or agent row exists yet. No id can match a held
+                // proof; saturated eviction history must refuse this path too,
+                // before resolve_project creates anything. This projection is
+                // authorization input only and is never persisted.
+                authorization.authorize(
+                    ctx,
+                    &mcp_agent_mail_db::AgentRow {
+                        name: from_agent.clone(),
+                        ..Default::default()
+                    },
+                    "auto-register a contact requester in a new project",
+                )?;
+            }
             Err(error) => return Err(error),
         }
         if should_auto_accept {
@@ -773,16 +797,12 @@ pub async fn macro_contact_handshake(
                 &project.human_key,
             )
             .await?;
-            crate::session_identity::authorize_actor(
-                ctx,
-                &target,
-                false,
-                "respond to contact requests",
-            )?;
+            authorization.authorize(ctx, &target, "respond to contact requests")?;
         }
     }
 
-    let pool = get_db_pool()?;
+    ctx.ensure_live()?;
+    let pool = get_db_pool_for_request(ctx)?;
     // register_if_missing=false means nothing is created implicitly: a missing
     // source project is NOT_FOUND here, before the contact flow's own check.
     let source_project = if register_if_missing == Some(false) {
@@ -834,17 +854,19 @@ pub async fn macro_contact_handshake(
     )
     .await?;
     let request_val: Value = parse_json(request_json, "request")?;
+    #[cfg(test)]
+    contact_handshake_tests::pause_after_request(&source_project_key);
     // `request_contact` leaves a blocked link blocked. auto_accept approves a
     // request on the target's behalf; it must not turn the target's explicit
     // block back into an approval (that would let the blocked requester
     // deliver into the target's project, GH#335 review).
-    let link_blocked = request_val
+    let mut link_blocked = request_val
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
 
     let response_val = if should_auto_accept && !link_blocked {
-        let respond_json = crate::contacts::respond_contact(
+        let respond_json = crate::contacts::approve_contact_unless_blocked(
             ctx,
             target_project_key.clone(),
             target_agent_name.clone(),
@@ -854,20 +876,26 @@ pub async fn macro_contact_handshake(
             } else {
                 None
             },
-            true,
             Some(ttl),
         )
         .await?;
         let response_val: Value = parse_json(respond_json, "response")?;
-        crate::contacts::send_contact_approved_notice(
-            ctx,
-            &source_project_key,
-            &from_agent,
-            &target_project_key,
-            &target_agent_name,
-        )
-        .await?;
-        Some(response_val)
+        if response_val.get("approved").and_then(Value::as_bool) == Some(true) {
+            crate::contacts::send_contact_approved_notice(
+                ctx,
+                &source_project_key,
+                &from_agent,
+                &target_project_key,
+                &target_agent_name,
+            )
+            .await?;
+            Some(response_val)
+        } else {
+            // The recipient's block won after the request snapshot. Preserve
+            // the same silent blocked outcome as a block observed up front.
+            link_blocked = true;
+            None
+        }
     } else {
         None
     };
@@ -977,6 +1005,9 @@ pub async fn macro_contact_handshake(
 }
 
 // removed generate_slug (unused; slug derivation handled by ensure_project)
+
+#[cfg(test)]
+mod contact_handshake_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1255,13 +1286,24 @@ mod tests {
                 created_ts: "2026-01-01T00:00:00Z".into(),
             }],
             total_messages: 5,
+            llm_stub: false,
         };
         let json = serde_json::to_string(&thread).unwrap();
+        // A model-refined or heuristic summary carries no stub marker.
+        assert!(!json.contains("llm_stub"), "{json}");
         let parsed: PreparedThread = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.thread_id, "TKT-42");
         assert_eq!(parsed.total_messages, 5);
         assert_eq!(parsed.examples.len(), 1);
         assert_eq!(parsed.summary.participants, vec!["Alice"]);
+        assert!(!parsed.llm_stub);
+
+        let stubbed = PreparedThread {
+            llm_stub: true,
+            ..parsed
+        };
+        let json = serde_json::to_string(&stubbed).unwrap();
+        assert!(json.contains("\"llm_stub\":true"), "{json}");
     }
 
     // -----------------------------------------------------------------------
@@ -1310,6 +1352,7 @@ mod tests {
                 },
                 examples: Vec::new(),
                 total_messages: 0,
+                llm_stub: false,
             },
             inbox: Vec::new(),
         };
@@ -1610,6 +1653,7 @@ mod tests {
                 },
                 examples: Vec::new(),
                 total_messages: 0,
+                llm_stub: false,
             },
             inbox: Vec::new(),
         };

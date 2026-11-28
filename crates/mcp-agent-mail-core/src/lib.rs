@@ -205,9 +205,10 @@ pub use pane_identity::{
     mark_serving_http, read_identity_record, resolve_identity, resolve_identity_current_pane,
     resolve_identity_with_binding, resolve_identity_with_binding_on_server,
     resolve_identity_with_optional_pane, resolve_identity_with_optional_pane_on_server,
-    resolve_identity_with_path, tmux_env_socket_path_validated, validate_tmux_socket_path,
-    write_identity, write_identity_current_pane, write_identity_on_server,
-    write_identity_with_optional_pane, write_identity_with_optional_pane_on_server,
+    resolve_identity_with_path, run_command_bounded, tmux_env_socket_path_validated,
+    validate_tmux_socket_path, write_identity, write_identity_current_pane,
+    write_identity_on_server, write_identity_with_optional_pane,
+    write_identity_with_optional_pane_on_server,
 };
 pub use search_types::{
     DateRange, DocChange, DocId, DocKind, Document, ExplainComposerConfig, ExplainReasonCode,

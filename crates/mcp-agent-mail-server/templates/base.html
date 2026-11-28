@@ -6,10 +6,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{% block title %}Agent Mail{% endblock %}</title>
 
-    <!-- Fonts -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Fonts: Inter from the published @fontsource package (static files, so
+         each stylesheet carries SRI; Google Fonts CSS varies by user agent). -->
+    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/300.css" integrity="sha384-QkNswVZ+V1Z+z4Lz/WfPToZnFdUiYCmY6xPeNQb8uel2DSLRLpYj/5B7Ie/D/MO8" crossorigin="anonymous" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/400.css" integrity="sha384-xIqhvN2Z/Umq7Ox8y6t3uFHhjyQo0knjgs1wcj13JjTuHOGIaXBHO7eal9RhNMdd" crossorigin="anonymous" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/500.css" integrity="sha384-V0O4X1tN0UwvdYzAEJQFmI91MWdJS28KYainePiRQIAtDyKH5cZxjVuoOPp/0v9g" crossorigin="anonymous" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/600.css" integrity="sha384-zZdQWz6lweHJ9ZIJxqSYDpVJzhjcCKCxfftjlgIC/g3Ok/FynI4BfyMWG5/0mJt9" crossorigin="anonymous" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/700.css" integrity="sha384-ABwFxKIeYuLxwfO9KnWKaJWmYGG07Ug5PUbvSA8+tyO6Mu3ceWIGYbq+DW5ktdGH" crossorigin="anonymous" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/inter@5.3.0/800.css" integrity="sha384-3cPs4JJs1BZJaofPBViYLnJ19d9PukSSzhJVcd+D+o0alUa5zVFRGvZqHcwYRAgd" crossorigin="anonymous" />
 
     <script>
       (function () {
@@ -27,12 +32,10 @@
       })();
     </script>
 
-    <!-- Third-party assets are pinned to exact versions and carry SRI where the
-         CDN allows it (br-kp1in.43), so an upstream release or a compromised CDN
-         cannot change what runs on a page that renders the mailbox. The Tailwind
-         play CDN sends no CORS headers, so it is version-pinned without SRI. -->
+    <!-- Remote assets name exact versions and carry SRI. Tailwind uses the same
+         embedded, integrity-checked bytes as the share viewer (br-kp1in.43). -->
     <!-- Tailwind CSS -->
-    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <script src="{{ mail_tailwind_asset_path }}" integrity="{{ mail_tailwind_integrity }}" crossorigin="anonymous"></script>
     <script>
       tailwind.config = {
         darkMode: 'class',
@@ -301,11 +304,11 @@
     <script src="https://unpkg.com/splitting@1.0.6/dist/splitting.min.js" integrity="sha384-taxnKSnzdVS5gZB4jZcieFZlmBPQMFqhdEmCScZsrIFCxX8Zizq4fKJJH5kBwMXT" crossorigin="anonymous"></script>
     <link rel="stylesheet" href="https://unpkg.com/splitting@1.0.6/dist/splitting.css" integrity="sha384-6z/M4zCNHzM59q8BnJ1btvx5I7ArdKNNBgb/V4m7ZTUPI4e2SVF0o5IQAGCO414a" crossorigin="anonymous" />
 
-    <!-- Mermaid.js for git graphs and diagrams. A module import cannot carry
-         SRI, so the version is pinned exactly instead. -->
+    <!-- Mermaid.js for git graphs and diagrams. The single-file build (it sets
+         window.mermaid) carries SRI; a module import could not. Deferred and
+         module scripts run in document order, so it is defined below. -->
+    <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js" integrity="sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2" crossorigin="anonymous"></script>
     <script type="module">
-      import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs';
-      window.mermaid = mermaid;
       mermaid.initialize({
         startOnLoad: false,
         theme: 'base',
@@ -2295,7 +2298,7 @@
     <footer class="border-t border-slate-200 dark:border-slate-800 mt-16">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <div class="flex items-center justify-between text-sm text-slate-500 dark:text-slate-400">
-          <p>MCP Agent Mail &copy; 2025</p>
+          <p>MCP Agent Mail &copy; {{ current_year() }}</p>
           <div class="flex items-center gap-4">
             <!-- Footer links commented out until destinations are available -->
             <!-- <a href="#" class="hover:text-primary-600 dark:hover:text-primary-400 transition-colors">Documentation</a> -->
@@ -2941,15 +2944,28 @@
         if (typeof lucide !== 'undefined') {
           lucide.createIcons();
 
-          // Re-initialize on Alpine mutations with throttling for performance
+          // Render icon placeholders that Alpine inserts later (x-for, x-if, x-html).
+          // lucide.createIcons() replaces every [data-lucide] node, including <svg>
+          // icons it already rendered, so reacting to those swaps re-triggered this
+          // observer forever: every icon was rebuilt about ten times per second and
+          // animated icons kept restarting. Only insertions that carry unrendered
+          // placeholders need another pass.
+          const hasPendingIcon = (node) =>
+            node.nodeType === Node.ELEMENT_NODE &&
+            ((node.hasAttribute('data-lucide') && !(node instanceof SVGElement)) ||
+              node.querySelector('[data-lucide]:not(svg)') !== null);
           let iconUpdateTimeout;
-          const observer = new MutationObserver(() => {
+          const observer = new MutationObserver((mutations) => {
+            const needsIcons = mutations.some((mutation) =>
+              Array.from(mutation.addedNodes).some(hasPendingIcon)
+            );
+            if (!needsIcons) return;
             clearTimeout(iconUpdateTimeout);
             iconUpdateTimeout = setTimeout(() => {
               if (typeof lucide !== 'undefined') {
                 lucide.createIcons();
               }
-            }, 100); // Throttle to max once per 100ms
+            }, 100); // Batch bursts of insertions into one pass
           });
 
           observer.observe(document.body, {

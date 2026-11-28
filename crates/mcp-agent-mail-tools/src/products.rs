@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::llm;
 use crate::messaging::InboxMessage;
 use crate::search::{ExampleMessage, ThreadSummary};
+#[cfg(test)]
+use crate::tool_util::get_db_pool;
 use crate::tool_util::{
-    db_error_to_mcp_error, db_outcome_to_mcp_result, get_db_pool, get_read_db_pool,
+    db_error_to_mcp_error, db_outcome_to_mcp_result, get_db_pool_for_request, get_read_db_pool,
     legacy_tool_error, parse_attachment_metadata_json, parse_recipients_lists,
     resolve_existing_project,
 };
@@ -331,7 +333,7 @@ pub async fn ensure_product(
         ));
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     if let Some(existing) = get_product_by_key(ctx.cx(), &pool, key_raw).await? {
         let response = ProductResponse {
             id: existing.id.unwrap_or(0),
@@ -427,7 +429,7 @@ pub async fn products_link(
         return Err(worktrees_required());
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let product = get_product_by_key(ctx.cx(), &pool, product_key.trim())
         .await?
@@ -532,6 +534,10 @@ pub struct ProductThreadSummaryResponse {
     pub diagnostics: Option<crate::search::SearchDiagnostics>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partial_failures: Vec<ProductPartialFailure>,
+    /// True when the summary was refined with the conformance fixture's
+    /// canned text instead of a model (test harness only; br-kp1in.21).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub llm_stub: bool,
 }
 
 /// Search across all projects linked to a product.
@@ -834,7 +840,7 @@ pub async fn fetch_inbox_product(
     }
     let viewer_ids: Vec<i64> = viewers.iter().filter_map(|viewer| viewer.id).collect();
     let rows = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::fetch_inbox_for_product_agent_scoped(
+        mcp_agent_mail_db::product_inbox::fetch_inbox_for_product_agent_scoped(
             ctx.cx(),
             &pool,
             product_id,
@@ -966,6 +972,7 @@ pub async fn summarize_thread_product(
     let mut summary = crate::search::summarize_messages(&rows);
 
     // Optional LLM refinement (legacy parity: same merge semantics as summarize_thread).
+    let mut llm_stub = false;
     if use_llm && config.llm_enabled {
         let start_idx = rows.len().saturating_sub(llm::MAX_MESSAGES_FOR_LLM);
         let msg_tuples: Vec<(i64, String, String, String)> = rows[start_idx..]
@@ -981,6 +988,7 @@ pub async fn summarize_thread_product(
             Ok(output) => {
                 if let Some(parsed) = llm::parse_json_safely(&output.content) {
                     summary = llm::merge_single_thread_summary(&summary, &parsed);
+                    llm_stub = output.is_conformance_fixture();
                 } else {
                     tracing::debug!(
                         "summarize_thread_product.llm_skipped: could not parse LLM response"
@@ -1018,6 +1026,7 @@ pub async fn summarize_thread_product(
         examples,
         diagnostics,
         partial_failures,
+        llm_stub,
     };
 
     serde_json::to_string(&response)
@@ -1032,13 +1041,262 @@ mod tests {
     use fastmcp::McpContext;
     use mcp_agent_mail_core::config::with_process_env_overrides_for_test;
 
-    /// Seeding pool for tests: the plain live pool WITHOUT a `WriteGuard`
-    /// lease. Holding `WriteDbPool`'s guard across the product-bus read
-    /// assertions starves the archive-read gate's claim admission for the
-    /// full 120s `BUILD_TIMEOUT` (br-lwwq5; same fix as
-    /// `resources::resource_shape_tests::seed_pool`).
+    /// Seeding pool without a retained writer lease, so ordinary tests also
+    /// exercise archive snapshot fallback when the live mailbox is behind.
     fn seed_pool() -> mcp_agent_mail_db::DbPool {
         get_db_pool().expect("db pool").clone()
+    }
+
+    #[test]
+    fn thread_and_product_reads_complete_while_a_durable_writer_remains_active() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
+        // The held lease changes a process-global counter. Run this real-tool
+        // regression alone so parallel snapshot tests cannot mistake its
+        // deliberate writer for activity belonging to their own fixtures.
+        const CHILD: &str = "AM_TEST_ACTIVE_WRITER_PRODUCT_READS_CHILD";
+        let current = std::thread::current();
+        let name = current.name().expect("named libtest thread");
+        if std::env::var(CHILD).as_deref() != Ok(name) {
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable"))
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, name)
+                    .output()
+                    .expect("run isolated active-writer read test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated {name} failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        static WRITER_READ_TEST_LOCK: Mutex<()> = Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &WRITER_READ_TEST_LOCK,
+            "thread and product reads with an active writer",
+            &[
+                ("WORKTREES_ENABLED", "1"),
+                ("MESSAGING_SESSION_IDENTITY", "0"),
+                ("AM_SEARCH_ENGINE", "lexical"),
+            ],
+            |mailbox| {
+                Config::reset_cached();
+                std::thread::scope(|scope| {
+                    RuntimeBuilder::current_thread()
+                        .build()
+                        .expect("runtime")
+                        .block_on(async {
+                            let cx = Cx::current().expect("runtime context");
+                            let pool = seed_pool();
+                            let conn = pool.acquire(&cx).await.into_result().expect("seed connection");
+                            conn.execute_raw(
+                                r#"BEGIN IMMEDIATE;
+                                 INSERT INTO projects (id,slug,human_key,created_at)
+                                    VALUES (1,'writer-project','/writer-project',1);
+                                 INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts)
+                                    VALUES (1,1,'RedFox','test','test',1,1),
+                                           (2,1,'BlueLake','test','test',1,1);
+                                 INSERT INTO products (id,product_uid,name,created_at)
+                                    VALUES (1,'0123456789abcdef0123456789abcdef','writer-product',1);
+                                 INSERT INTO product_project_links (product_id,project_id,created_at)
+                                    VALUES (1,1,1);
+                                 INSERT INTO messages (id,project_id,sender_id,thread_id,subject,body_md,created_ts,recipients_json)
+                                    VALUES (41,1,1,'ACTIVE-WRITERS','deploy safely','Writer-safe summary message',2,
+                                            '{"to":["BlueLake"],"cc":[],"bcc":[]}');
+                                 INSERT INTO message_recipients (message_id,agent_id,kind)
+                                    VALUES (41,2,'to');
+                                 COMMIT;"#,
+                            )
+                            .expect("seed thread and product delivery");
+                            drop(conn);
+
+                            let (started_tx, started_rx) = mpsc::channel();
+                            let (release_tx, release_rx) = mpsc::channel();
+                            let writer = scope.spawn(move || {
+                                let guard = crate::archive_read::WriteGuard::begin(
+                                    &mailbox.storage_root,
+                                    Some(&mailbox.database_path),
+                                );
+                                started_tx.send(()).expect("announce active writer");
+                                // On regression, release the writer so this test fails
+                                // without spending the 120-second snapshot deadline.
+                                let readers_finished =
+                                    release_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+                                drop(guard);
+                                readers_finished
+                            });
+                            started_rx
+                                .recv_timeout(Duration::from_secs(10))
+                                .expect("writer starts");
+                            let ctx = McpContext::new(cx, 1);
+                            let thread = crate::search::summarize_thread(
+                                &ctx,
+                                "/writer-project".into(),
+                                "ACTIVE-WRITERS".into(),
+                                Some(true),
+                                Some(false),
+                                None,
+                                None,
+                            )
+                            .await;
+                            let inbox = fetch_inbox_product(
+                                &ctx,
+                                "writer-product".into(),
+                                "BlueLake".into(),
+                                Some(10),
+                                Some(false),
+                                Some(true),
+                                None,
+                            )
+                            .await;
+                            let product_thread = summarize_thread_product(
+                                &ctx,
+                                "writer-product".into(),
+                                "ACTIVE-WRITERS".into(),
+                                Some(true),
+                                Some(false),
+                                None,
+                                None,
+                            )
+                            .await;
+                            let search =
+                                search_product_within(&ctx, "writer-product", "writer-project")
+                                    .await;
+                            let released_by_reader = release_tx.send(()).is_ok();
+                            let readers_finished = writer.join().expect("writer thread");
+                            assert!(
+                                released_by_reader && readers_finished,
+                                "read tools waited for the writer lease to end"
+                            );
+
+                            for response in [thread, product_thread] {
+                                let summary: serde_json::Value =
+                                    serde_json::from_str(&response.expect("thread summary"))
+                                        .expect("summary JSON");
+                                assert_eq!(summary["summary"]["total_messages"], 1);
+                                assert_eq!(summary["examples"][0]["id"], 41);
+                                assert_eq!(summary["examples"][0]["subject"], "deploy safely");
+                            }
+                            let inbox: serde_json::Value =
+                                serde_json::from_str(&inbox.expect("product inbox"))
+                                    .expect("inbox JSON");
+                            assert_eq!(inbox.as_array().expect("inbox array").len(), 1);
+                            assert_eq!(inbox[0]["id"], 41);
+                            assert_eq!(inbox[0]["body_md"], "Writer-safe summary message");
+                            let search: serde_json::Value =
+                                serde_json::from_str(&search.expect("product search"))
+                                    .expect("search JSON");
+                            assert_eq!(search["result"].as_array().expect("search results").len(), 1);
+                            assert_eq!(search["result"][0]["id"], 41);
+                        });
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn product_inbox_tool_uses_indexed_readers_and_preserves_delivery_contract() {
+        use mcp_agent_mail_db::{queries, tracking};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("indexed-product-tool.sqlite3");
+        let archive = temp.path().join("archive");
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", database.display())),
+                ("STORAGE_ROOT", &archive.display().to_string()),
+                ("WORKTREES_ENABLED", "1"),
+                ("MESSAGING_SESSION_IDENTITY", "0"),
+            ],
+            || {
+                Config::reset_cached();
+                RuntimeBuilder::current_thread().build().unwrap().block_on(async {
+                    let cx = Cx::current().expect("runtime product context");
+                    let pool = seed_pool();
+                    let mut projects = Vec::new();
+                    for path in ["/indexed-product-first", "/indexed-product-second", "/indexed-product-foreign"] {
+                        projects.push(queries::ensure_project(&cx, &pool, path).await.into_result().unwrap().id.unwrap());
+                    }
+                    let product = queries::ensure_product(&cx, &pool, None, Some("indexed-product-tool"))
+                        .await.into_result().unwrap();
+                    queries::link_product_to_projects(&cx, &pool, product.id.unwrap(), &projects[..2])
+                        .await.into_result().unwrap();
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+                    for (offset, project) in projects.iter().enumerate() {
+                        let sender = 10 + i64::try_from(offset).unwrap() * 10;
+                        let viewer = sender + 1;
+                        conn.execute_raw(&format!(
+                            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+                             ({sender},{project},'RedFox','test','test',0,7),({viewer},{project},'BlueLake','test','test',0,7)"
+                        )).unwrap();
+                        let id = 100 + i64::try_from(offset).unwrap() * 10;
+                        conn.execute_raw(&format!(
+                            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,importance,ack_required,recipients_json) VALUES \
+                             ({id},{project},{sender},'direct','direct body',{id},'high',1,'{{\"to\":[\"BlueLake\"],\"bcc\":[\"PrivateViewer\"]}}'), \
+                             ({},{project},{sender},'shared','shared body',{},'normal',0,'{{\"to\":[\"project:shared\"]}}'); \
+                             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES({id},{viewer},'bcc',8,9); \
+                             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES \
+                             ({id},{project},'to',1),({},{project},'to',1); \
+                             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES \
+                             ({id},{viewer},88,99),({},{viewer},NULL,NULL)",
+                            id+1,id+1,id+1,id+1
+                        )).unwrap();
+                    }
+                    conn.execute_raw("COMMIT").unwrap();
+                    drop(conn);
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    let invoke = |bodies, urgent, since, limit| {
+                        fetch_inbox_product(&ctx, "indexed-product-tool".into(), "bluelake".into(),
+                            Some(limit), Some(urgent), Some(bodies), since)
+                    };
+                    // Warm normal read admission before observing the tool's actual query route.
+                    invoke(false, false, None, 4).await.unwrap();
+                    let tracker = Arc::new(tracking::QueryTracker::new());
+                    tracker.enable(None);
+                    let _tracking = tracking::set_active_tracker(Arc::clone(&tracker));
+                    for bodies in [false, true] {
+                        tracker.reset();
+                        let response = invoke(bodies, false, None, 3).await.unwrap();
+                        let rows: Vec<serde_json::Value> = serde_json::from_str(&response).unwrap();
+                        assert_eq!(rows.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>(), vec![111,110,101]);
+                        assert!(rows.iter().all(|row| row.get("body_md").is_some() == bodies));
+                        assert_eq!(rows[0]["via"], "project");
+                        assert_eq!(rows[1]["kind"], "bcc");
+                        assert_eq!(rows[1]["read_ts"], micros_to_iso(8));
+                        assert_eq!(rows[1]["ack_ts"], micros_to_iso(9));
+                        assert!(rows.iter().all(|row|row.get("bcc").is_none_or(|bcc|bcc.as_array().is_some_and(Vec::is_empty))));
+                        assert!(!response.contains("PrivateViewer"));
+                        if bodies {
+                            assert_eq!(rows[0]["body_md"], "shared body");
+                            assert_eq!(rows[1]["body_md"], "direct body");
+                        }
+                        let observations = tracker.snapshot();
+                        assert!(observations.per_table.get("message_recipients").copied().unwrap_or(0)>0,
+                            "the public tool must run the indexed recipient reader, not the old product join: {observations:?}");
+                        assert!(observations.per_table.get("messages").copied().unwrap_or(0)>0,
+                            "message hydration must use the indexed reader: {observations:?}");
+                    }
+                    let urgent: Vec<serde_json::Value> = serde_json::from_str(&invoke(true,true,None,10).await.unwrap()).unwrap();
+                    assert_eq!(urgent.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![110,100]);
+                    let since: Vec<serde_json::Value> = serde_json::from_str(&invoke(false,false,Some(micros_to_iso(110)),10).await.unwrap()).unwrap();
+                    assert_eq!(since.iter().map(|row|row["id"].as_i64().unwrap()).collect::<Vec<_>>(),vec![111]);
+                    let conn=pool.acquire(&cx).await.into_result().unwrap();
+                    let activity=conn.query_sync("SELECT last_active_ts FROM agents WHERE name='BlueLake'",&[]).unwrap();
+                    assert!(activity.iter().all(|row|row.get_named::<i64>("last_active_ts").unwrap()==7));
+                    let receipts=conn.query_sync("SELECT read_ts,ack_ts FROM project_mailbox_receipts WHERE message_id=111 AND agent_id=21",&[]).unwrap();
+                    assert!(receipts[0].get_named::<Option<i64>>("read_ts").unwrap().is_none());
+                    assert!(receipts[0].get_named::<Option<i64>>("ack_ts").unwrap().is_none());
+                    drop(conn);
+                });
+                Config::reset_cached();
+            },
+        );
     }
 
     // -----------------------------------------------------------------------

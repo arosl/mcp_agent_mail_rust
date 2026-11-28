@@ -15,10 +15,15 @@
 //! anchor is a scheduling hint, not proof that a backup is healthy. Version 1
 //! records remain readable and acquire the new field on ordinary publication;
 //! mixed slots retain the same consecutive-generation and checksum checks.
-//! Older binaries refuse version 2 instead of overlooking a newer intent.
+//! Version 3 reserves one verified repair export when historical retention is
+//! already over budget (GH#359). The reservation is synced before the exporter
+//! runs and remains spent through failure, interruption, and restart. Only a
+//! successful ordinary retention admission can clear it. Older binaries refuse
+//! version 3 instead of overlooking this bound; version 1 and 2 records remain
+//! readable without forgiving any outstanding retry debt.
 
-use super::BACKUP_MAX_AGE_SECS;
 use super::schedule::{BACKUP_RETRY_INITIAL, BACKUP_RETRY_MAX, BackupCompletion, BackupKind};
+use super::{BACKUP_MAX_AGE_SECS, BackupParentAdmission};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
 use std::fs::File;
@@ -33,7 +38,8 @@ use nix::sys::stat::{Mode, SFlag, fstatat};
 const SLOT_BYTES: usize = 128;
 const PAYLOAD_BYTES: usize = SLOT_BYTES - 32;
 const JOURNAL_BYTES: usize = SLOT_BYTES * 2;
-const MAGIC: &[u8; 8] = b"AMBACK02";
+const MAGIC: &[u8; 8] = b"AMBACK03";
+const REFRESH_MAGIC: &[u8; 8] = b"AMBACK02";
 const LEGACY_MAGIC: &[u8; 8] = b"AMBACK01";
 const DIRECTORY_FLAGS: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -47,6 +53,7 @@ struct State {
     failures: u32,
     verified_pending: bool,
     in_flight: bool,
+    retention_repair_reserved: bool,
     recorded_at: u64,
     delay_secs: u64,
     // First non-failed proactive completion, then the last verified
@@ -72,7 +79,9 @@ impl State {
         bytes[..8].copy_from_slice(MAGIC);
         bytes[8..16].copy_from_slice(&self.sequence.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.failures.to_le_bytes());
-        bytes[20] = u8::from(self.verified_pending) | (u8::from(self.in_flight) << 1);
+        bytes[20] = u8::from(self.verified_pending)
+            | (u8::from(self.in_flight) << 1)
+            | (u8::from(self.retention_repair_reserved) << 2);
         bytes[24..32].copy_from_slice(&self.recorded_at.to_le_bytes());
         bytes[32..40].copy_from_slice(&self.delay_secs.to_le_bytes());
         bytes[40..48].copy_from_slice(&self.verification_anchor.to_le_bytes());
@@ -86,9 +95,11 @@ impl State {
             return None;
         }
         let legacy = &bytes[..8] == LEGACY_MAGIC;
+        let refresh = &bytes[..8] == REFRESH_MAGIC;
         let reserved_start = if legacy { 40 } else { 48 };
-        if (!legacy && &bytes[..8] != MAGIC)
-            || bytes[20] & !3 != 0
+        let flags = if legacy || refresh { 3 } else { 7 };
+        if (!legacy && !refresh && &bytes[..8] != MAGIC)
+            || bytes[20] & !flags != 0
             || bytes[21..24].iter().any(|byte| *byte != 0)
             || bytes[reserved_start..PAYLOAD_BYTES]
                 .iter()
@@ -102,6 +113,7 @@ impl State {
             failures: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
             verified_pending: bytes[20] & 1 != 0,
             in_flight: bytes[20] & 2 != 0,
+            retention_repair_reserved: bytes[20] & 4 != 0,
             recorded_at: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
             delay_secs: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
             verification_anchor: if legacy {
@@ -204,16 +216,69 @@ pub(super) struct AutomaticBackupLease {
 }
 
 impl AutomaticBackupLease {
-    pub(super) fn try_begin(sqlite_path: &Path, requested: BackupKind) -> io::Result<Option<Self>> {
-        Self::try_begin_at(sqlite_path, requested, unix_seconds()?)
+    pub(super) fn try_begin(
+        sqlite_path: &Path,
+        requested: BackupKind,
+        admission: &BackupParentAdmission,
+    ) -> io::Result<Option<Self>> {
+        Self::try_begin_admitted_at(
+            sqlite_path,
+            requested,
+            admission,
+            unix_seconds()?,
+            || {},
+            || {},
+        )
     }
 
-    fn try_begin_at(
+    fn try_begin_admitted_at(
+        sqlite_path: &Path,
+        requested: BackupKind,
+        admission: &BackupParentAdmission,
+        now: u64,
+        after_token_check: impl FnOnce(),
+        after_parent_open: impl FnOnce(),
+    ) -> io::Result<Option<Self>> {
+        admission.revalidate_for(sqlite_path)?;
+        after_token_check();
+        // Preserve the journal's no-follow walk and regular-primary check.
+        // Another real directory can occupy the pathname after token validation,
+        // so bind the captured inode before creating or updating any journal.
+        let observed_parent = open_parent(sqlite_path)?;
+        after_parent_open();
+        let parent = admission.retained_parent().try_clone()?;
+        let expected = parent.metadata()?;
+        let observed = observed_parent.metadata()?;
+        if !expected.is_dir()
+            || !observed.is_dir()
+            || expected.dev() != observed.dev()
+            || expected.ino() != observed.ino()
+        {
+            return Err(invalid(
+                "automatic backup journal parent differs from exporter admission",
+            ));
+        }
+        // All control I/O and both durability syncs use this retained admission
+        // directory, even if the configured pathname is replaced again.
+        Self::try_begin_in_parent(sqlite_path, requested, now, parent)
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_begin_at(
         sqlite_path: &Path,
         requested: BackupKind,
         now: u64,
     ) -> io::Result<Option<Self>> {
         let parent = open_parent(sqlite_path)?;
+        Self::try_begin_in_parent(sqlite_path, requested, now, parent)
+    }
+
+    fn try_begin_in_parent(
+        sqlite_path: &Path,
+        requested: BackupKind,
+        now: u64,
+        parent: File,
+    ) -> io::Result<Option<Self>> {
         let mut leaf = sqlite_path
             .file_name()
             .ok_or_else(|| invalid("mailbox has no filename"))?
@@ -287,6 +352,54 @@ impl AutomaticBackupLease {
         self.kind
     }
 
+    /// The one over-budget export is gone until ordinary admission fits again.
+    pub(super) const fn retention_repair_spent(&self) -> bool {
+        self.state.retention_repair_reserved
+    }
+
+    /// Request a verified repair without yet spending its export allowance.
+    /// Snapshot contention or live verification can still defer before any
+    /// staging begins; those non-export attempts need no additional disk slot.
+    pub(super) fn prepare_retention_repair(&mut self) -> io::Result<()> {
+        if self.state.retention_repair_reserved {
+            return Err(invalid(
+                "automatic backup retention repair was already attempted; existing recovery evidence remains over budget, so no additional export was started",
+            ));
+        }
+        self.kind = BackupKind::Verified;
+        if !self.state.verified_pending {
+            self.state.verified_pending = true;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// Spend the single over-budget publication slot before entering a real
+    /// verified exporter. A completion (including success) never replenishes
+    /// this slot: retention must first prove that ordinary admission fits.
+    pub(super) fn reserve_retention_repair(&mut self) -> io::Result<()> {
+        if self.state.retention_repair_reserved {
+            return Err(invalid(
+                "automatic backup retention repair was already attempted; existing recovery evidence remains over budget, so no additional export was started",
+            ));
+        }
+        self.state.retention_repair_reserved = true;
+        self.state.verified_pending = true;
+        self.kind = BackupKind::Verified;
+        self.persist()
+    }
+
+    /// The caller must have just obtained normal periodic admission while
+    /// holding the parent exporter lease. That observed capacity, rather than
+    /// elapsed time or a claimed successful export, replenishes the repair slot.
+    pub(super) fn clear_retention_repair_after_admission(&mut self) -> io::Result<()> {
+        if self.state.retention_repair_reserved {
+            self.state.retention_repair_reserved = false;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(self, completion: BackupCompletion) -> io::Result<()> {
         self.finish_at(completion, unix_seconds()?)
     }
@@ -328,7 +441,9 @@ impl AutomaticBackupLease {
         self.persist()
     }
 
-    #[allow(clippy::unnecessary_cast)] // stat field widths differ across Unix targets.
+    // stat field widths differ across Unix targets (macOS st_dev is i32); std's
+    // dev() widens with the same `as u64`, so both sides compare alike.
+    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
     fn validate_entry(&self) -> io::Result<()> {
         let opened = self.file.metadata()?;
         let named = fstatat(
@@ -367,7 +482,11 @@ impl AutomaticBackupLease {
         self.file.read_exact(&mut bytes[..length])?;
         let (slots, _) = bytes.as_chunks::<SLOT_BYTES>();
         for slot in slots {
-            if slot.starts_with(b"AMBACK") && &slot[..8] != MAGIC && &slot[..8] != LEGACY_MAGIC {
+            if slot.starts_with(b"AMBACK")
+                && &slot[..8] != MAGIC
+                && &slot[..8] != REFRESH_MAGIC
+                && &slot[..8] != LEGACY_MAGIC
+            {
                 return Err(invalid(
                     "automatic backup journal uses an unsupported version",
                 ));
@@ -443,6 +562,197 @@ mod tests {
             .expect("eligible admission")
     }
 
+    struct JournalParents {
+        _root: tempfile::TempDir,
+        active: PathBuf,
+        original: PathBuf,
+        replacement: PathBuf,
+        primary: PathBuf,
+    }
+
+    impl JournalParents {
+        fn new(existing_foreign_journal: bool) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let physical_root = root.path().canonicalize().unwrap();
+            let active = physical_root.join("active");
+            let replacement = physical_root.join("replacement");
+            fs::create_dir(&active).unwrap();
+            fs::create_dir(&replacement).unwrap();
+            let primary = active.join("storage.sqlite3");
+            let foreign = replacement.join("storage.sqlite3");
+            fs::write(&primary, b"admitted mailbox").unwrap();
+            fs::write(&foreign, b"foreign mailbox").unwrap();
+            if existing_foreign_journal {
+                begin(&foreign, BackupKind::Verified, NOW)
+                    .finish_at(BackupCompletion::Published, NOW)
+                    .unwrap();
+            }
+            Self {
+                _root: root,
+                active,
+                original: physical_root.join("original"),
+                replacement,
+                primary,
+            }
+        }
+
+        fn replace(&self) {
+            fs::rename(&self.active, &self.original).unwrap();
+            fs::rename(&self.replacement, &self.active).unwrap();
+        }
+
+        fn restore(&self) {
+            fs::rename(&self.active, &self.replacement).unwrap();
+            fs::rename(&self.original, &self.active).unwrap();
+        }
+    }
+
+    fn journal_namespace_bytes(root: &Path) -> std::collections::BTreeMap<OsString, Vec<u8>> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admitted_journal_refuses_replaced_and_restored_captured_parents() {
+        for existing_foreign_journal in [false, true] {
+            for restore_before_compare in [false, true] {
+                let parents = JournalParents::new(existing_foreign_journal);
+                let foreign = journal_namespace_bytes(&parents.replacement);
+                super::super::backup_budget::with_admission(&parents.primary, |admission| {
+                    let admission = admission.unwrap();
+                    let error = AutomaticBackupLease::try_begin_admitted_at(
+                        &parents.primary,
+                        BackupKind::Verified,
+                        admission,
+                        NOW + 1,
+                        || parents.replace(),
+                        || {
+                            if restore_before_compare {
+                                parents.restore();
+                                // The spelling is valid again, but the journal
+                                // walk captured the foreign directory in between.
+                                admission.revalidate_for(&parents.primary).unwrap();
+                            }
+                        },
+                    )
+                    .err()
+                    .expect("journal acquisition must compare the captured parent inode");
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("parent differs from exporter admission")
+                    );
+                    if !restore_before_compare {
+                        assert_eq!(journal_namespace_bytes(&parents.active), foreign);
+                        parents.restore();
+                    }
+                    assert_eq!(journal_namespace_bytes(&parents.replacement), foreign);
+                    assert_eq!(fs::read_dir(&parents.active).unwrap().count(), 1);
+                    assert!(!journal_path(&parents.primary).exists());
+
+                    // A restored, genuinely admitted directory can still reserve
+                    // one durable repair; reopening it must retain that debt.
+                    let mut lease = AutomaticBackupLease::try_begin(
+                        &parents.primary,
+                        BackupKind::Verified,
+                        admission,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    lease.reserve_retention_repair().unwrap();
+                    lease.finish(BackupCompletion::Published).unwrap();
+                    let mut restarted = AutomaticBackupLease::try_begin(
+                        &parents.primary,
+                        BackupKind::Verified,
+                        admission,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert!(restarted.retention_repair_spent());
+                    assert!(restarted.reserve_retention_repair().is_err());
+                    assert_eq!(journal_namespace_bytes(&parents.replacement), foreign);
+                    assert_eq!(fs::read(&parents.primary).unwrap(), b"admitted mailbox");
+                    Ok(())
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn admitted_journal_completion_keeps_repair_state_in_original_parent() {
+        let parents = JournalParents::new(true);
+        let foreign = journal_namespace_bytes(&parents.replacement);
+        super::super::backup_budget::with_admission(&parents.primary, |admission| {
+            let admission = admission.unwrap();
+            let mut lease =
+                AutomaticBackupLease::try_begin(&parents.primary, BackupKind::Verified, admission)
+                    .unwrap()
+                    .unwrap();
+            lease.reserve_retention_repair().unwrap();
+            parents.replace();
+            assert!(admission.revalidate_for(&parents.primary).is_err());
+            lease.finish(BackupCompletion::Published).unwrap();
+            assert_eq!(journal_namespace_bytes(&parents.active), foreign);
+            parents.restore();
+            let mut restarted =
+                AutomaticBackupLease::try_begin(&parents.primary, BackupKind::Verified, admission)
+                    .unwrap()
+                    .unwrap();
+            assert!(restarted.retention_repair_spent());
+            assert!(restarted.reserve_retention_repair().is_err());
+            assert_eq!(journal_namespace_bytes(&parents.replacement), foreign);
+            assert_eq!(fs::read(&parents.primary).unwrap(), b"admitted mailbox");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn admitted_journal_preserves_no_follow_ancestor_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let physical_root = root.path().canonicalize().unwrap();
+        let real = physical_root.join("real");
+        let parent = real.join("mailbox");
+        fs::create_dir_all(&parent).unwrap();
+        let primary = parent.join("storage.sqlite3");
+        fs::write(&primary, b"mailbox behind a real directory").unwrap();
+        let alias = physical_root.join("alias");
+        symlink(&real, &alias).unwrap();
+        let aliased_primary = alias.join("mailbox/storage.sqlite3");
+        super::super::backup_budget::with_admission(&aliased_primary, |admission| {
+            let admission = admission.unwrap();
+            admission.revalidate_for(&aliased_primary).unwrap();
+            assert!(
+                AutomaticBackupLease::try_begin(&aliased_primary, BackupKind::Verified, admission,)
+                    .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert!(!journal_path(&primary).exists());
+        super::super::backup_budget::with_admission(&primary, |admission| {
+            AutomaticBackupLease::try_begin(&primary, BackupKind::Verified, admission.unwrap())
+                .unwrap()
+                .unwrap()
+                .finish(BackupCompletion::Published)
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(&primary).unwrap(),
+            b"mailbox behind a real directory"
+        );
+    }
+
     fn legacy_record(state: State) -> [u8; SLOT_BYTES] {
         let mut bytes = state.encode();
         bytes[..8].copy_from_slice(LEGACY_MAGIC);
@@ -450,6 +760,158 @@ mod tests {
         let digest = Sha256::digest(&bytes[..PAYLOAD_BYTES]);
         bytes[PAYLOAD_BYTES..].copy_from_slice(&digest);
         bytes
+    }
+
+    #[test]
+    fn one_retention_repair_survives_every_completion_and_restart() {
+        for completion in [
+            None,
+            Some(BackupCompletion::Published),
+            Some(BackupCompletion::Skipped),
+            Some(BackupCompletion::Failed),
+        ] {
+            let (_directory, database) = fixture();
+            let mut lease = begin(&database, BackupKind::Proactive, NOW);
+            lease.reserve_retention_repair().unwrap();
+            assert_eq!(lease.kind(), BackupKind::Verified);
+            assert!(lease.state.retention_repair_reserved);
+            assert!(lease.state.verified_pending);
+            assert_eq!(lease.state.sequence, 2);
+            match completion {
+                Some(completion) => lease.finish_at(completion, NOW).unwrap(),
+                None => drop(lease),
+            }
+
+            let retry_at = NOW + BACKUP_RETRY_MAX.as_secs();
+            let mut retry = begin(&database, BackupKind::Proactive, retry_at);
+            assert!(
+                retry.reserve_retention_repair().is_err(),
+                "{completion:?} cannot replenish the over-budget repair slot"
+            );
+            assert!(retry.state.retention_repair_reserved);
+            retry.finish_at(BackupCompletion::Failed, retry_at).unwrap();
+            let mut next = begin(
+                &database,
+                BackupKind::Verified,
+                retry_at + BACKUP_RETRY_MAX.as_secs(),
+            );
+            assert!(next.reserve_retention_repair().is_err());
+            // Production calls this only after observed normal quota admission.
+            next.clear_retention_repair_after_admission().unwrap();
+            next.reserve_retention_repair().unwrap();
+            assert_eq!(next.kind(), BackupKind::Verified);
+            assert_eq!(fs::read(&database).unwrap(), b"untouched mailbox sentinel");
+        }
+    }
+
+    #[test]
+    fn pre_export_deferral_keeps_the_repair_allowance_unused_after_restart() {
+        for completion in [
+            None,
+            Some(BackupCompletion::Skipped),
+            Some(BackupCompletion::Failed),
+        ] {
+            let (_directory, database) = fixture();
+            let mut lease = begin(&database, BackupKind::Proactive, NOW);
+            lease.prepare_retention_repair().unwrap();
+            assert_eq!(lease.kind(), BackupKind::Verified);
+            assert!(lease.state.verified_pending);
+            assert!(!lease.state.retention_repair_reserved);
+            match completion {
+                Some(completion) => lease.finish_at(completion, NOW).unwrap(),
+                None => drop(lease),
+            }
+            let mut retry = begin(
+                &database,
+                BackupKind::Proactive,
+                NOW + BACKUP_RETRY_MAX.as_secs(),
+            );
+            assert_eq!(retry.kind(), BackupKind::Verified);
+            retry.prepare_retention_repair().unwrap();
+            retry.reserve_retention_repair().unwrap();
+            assert!(retry.state.retention_repair_reserved);
+            assert_eq!(fs::read(&database).unwrap(), b"untouched mailbox sentinel");
+        }
+    }
+
+    #[test]
+    fn interrupted_repair_completion_cannot_replenish_the_synced_reservation() {
+        let (_directory, database) = fixture();
+        let mut lease = begin(&database, BackupKind::Proactive, NOW);
+        lease.reserve_retention_repair().unwrap();
+        assert_eq!(lease.state.sequence, 2);
+        drop(lease);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(journal_path(&database))
+            .unwrap();
+        // Completion would use slot one; slot zero retains the spent token.
+        file.seek(SeekFrom::Start(SLOT_BYTES as u64)).unwrap();
+        file.write_all(b"interrupted repair completion").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let mut retry = begin(
+            &database,
+            BackupKind::Verified,
+            NOW + BACKUP_RETRY_MAX.as_secs(),
+        );
+        assert!(retry.reserve_retention_repair().is_err());
+        assert!(retry.state.retention_repair_reserved);
+        assert_eq!(retry.previous_failures, 1);
+    }
+
+    #[test]
+    fn retention_repair_requires_a_successfully_persisted_reservation() {
+        let (directory, database) = fixture();
+        let mut lease = begin(&database, BackupKind::Proactive, NOW);
+        fs::rename(
+            journal_path(&database),
+            directory.path().join("retained-repair-intent"),
+        )
+        .unwrap();
+        fs::write(journal_path(&database), b"replacement journal evidence").unwrap();
+        assert!(lease.reserve_retention_repair().is_err());
+        assert_eq!(
+            fs::read(journal_path(&database)).unwrap(),
+            b"replacement journal evidence"
+        );
+        assert_eq!(fs::read(&database).unwrap(), b"untouched mailbox sentinel");
+    }
+
+    #[test]
+    fn version_two_upgrade_preserves_refresh_anchor_and_failure_debt() {
+        let (_directory, database) = fixture();
+        let state = State {
+            sequence: 1,
+            failures: 3,
+            in_flight: true,
+            verified_pending: true,
+            recorded_at: NOW,
+            delay_secs: BACKUP_RETRY_MAX.as_secs(),
+            verification_anchor: NOW - BACKUP_MAX_AGE_SECS,
+            ..State::default()
+        };
+        let mut record = state.encode();
+        record[..8].copy_from_slice(REFRESH_MAGIC);
+        let digest = Sha256::digest(&record[..PAYLOAD_BYTES]);
+        record[PAYLOAD_BYTES..].copy_from_slice(&digest);
+        let mut bytes = [0_u8; JOURNAL_BYTES];
+        bytes[SLOT_BYTES..].copy_from_slice(&record);
+        fs::write(journal_path(&database), bytes).unwrap();
+        fs::set_permissions(journal_path(&database), fs::Permissions::from_mode(0o600)).unwrap();
+        let mut lease = begin(
+            &database,
+            BackupKind::Proactive,
+            NOW + BACKUP_RETRY_MAX.as_secs(),
+        );
+        assert_eq!(lease.kind(), BackupKind::Verified);
+        assert_eq!(lease.previous_failures, 3);
+        assert_eq!(lease.state.verification_anchor, state.verification_anchor);
+        assert!(!lease.state.retention_repair_reserved);
+        lease.reserve_retention_repair().unwrap();
+        let upgraded = fs::read(journal_path(&database)).unwrap();
+        assert_eq!(&upgraded[..8], MAGIC);
+        assert_eq!(&upgraded[SLOT_BYTES..SLOT_BYTES + 8], MAGIC);
     }
 
     #[test]
@@ -634,7 +1096,7 @@ mod tests {
             AutomaticBackupLease::try_begin_at(&database, BackupKind::Proactive, due + 1)
                 .unwrap()
                 .is_none(),
-            "the v2 admitted intent wins over the older v1 completion"
+            "the newer admitted intent wins over the older v1 completion"
         );
         let retry = begin(
             &database,

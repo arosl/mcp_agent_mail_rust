@@ -1,6 +1,285 @@
 # Dependency Upgrade Log
 
-## September 17, 2026 — FrankenSQLite 0.4.4 migration (in progress)
+## November 13, 2026 — transaction-bound archive headers (br-kp1in.52)
+
+FrankenSQLite 0.4.13 could read a logical database header in one transaction
+and hydrate the archive's rows in another. A real WAL-only commit between
+those reads produced old `user_version`/`application_id` values with new rows
+and BLOBs. The core fix returns the header from the same transaction that
+hydrates the schema and rows. Existing source receipts and publication
+refusals remain in place.
+
+The core-only backport is
+[`64060b976`](https://github.com/Dicklesworthstone/frankensqlite/commit/64060b9763f91eeb8696fc6c4b5346a36b32233e),
+based on the exact published 0.4.13 source. Agent Mail selects its normalized
+Cargo package as an immutable Git dependency at
+[`4314e888`](https://github.com/Dicklesworthstone/frankensqlite/commit/4314e8880f61e23210435283041c0f5e78e97e6e).
+All 668 packaged Rust files match that backport. The selected source contains
+no submodules or sibling paths. Only `fsqlite-core` changes source and package
+version (to 0.4.14); the other 19 engine packages stay at registry 0.4.13.
+Every non-core lockfile package and dependency edge is preserved, including
+Asupersync 0.5.0 and the existing SQLModel pool/core patch. This is not a
+crates.io 0.4.14 release or a CLI version change.
+
+The local package archive's SHA-256 is
+`a64c39c1b2f7252011f9d6a4ad7c4de473931f89765ad9ba5f2ed83893e3d2ec`.
+The backport passed remote Cargo package verification (`publish --dry-run`,
+which explicitly aborted upload) and 19 existing concurrency cases. On the
+integrated upstream source `c2aab9fc4`, the new real-WAL regression passed,
+as did 49 existing VACUUM/reload cases, 7 empty/reset controls and all four
+workspace compiler/format gates. Later incoming peer WHERE optimizations
+are outside those earlier compiler results.
+
+Agent Mail's staged-package consumer passed all 53 selected native cases
+(including a successful consistent copy across the forced WAL commit) and
+3 real archive CLI cases. Public Cargo fetch and the installed DSR source
+capture/verification authenticate the final Git dependency graph: 812 resolved
+packages, with every non-core lock entry and edge unchanged. The delivered
+Agent Mail implementation `b6c624ba` passed all 53 selected native cases,
+3 real archive CLI cases, both workspace compiler graphs, strict Clippy and
+formatting through strict remote execution. The forced WAL commit produced
+a consistent copy; the original mixed-generation failure remains retained.
+
+After integrating three peer fixes at `33c4c6e0`, both compiler graphs,
+strict Clippy, formatting, the expanded 56-case DB/share cohort and the same
+3 archive CLI cases pass again. All 9 lexical routing/scope integration cases
+and 4 server cancellation/compose regressions also pass on that integrated
+source. These focused results do not close the broader private-cache,
+multi-platform release, soak, or performance gates.
+
+## November 4, 2026 — Bound allocator amplification during mailbox reads (GH#372)
+
+The workspace keeps `mimalloc 0.1.52` / `libmimalloc-sys 0.1.49` and enables
+the supported `no_thp` feature. Both shipped binaries inherit this allocator
+configuration. On Linux and Android, the feature removes mimalloc's optional
+`MADV_HUGEPAGE` advice. It does not change host policy or guarantee small pages
+when the host enables THP unconditionally (`always`). FrankenSQLite 0.4.13,
+SQLModel, pager policy, schema, reader/writer coordination, crash recovery,
+and the explicit offline-only, backed-up VACUUM procedure are unchanged.
+
+### Native evidence and the regression contract
+
+Fresh Linux x86_64 processes reproduced the original system-allocator failure:
+one connection grew by 36,704 KiB and five by 53,304 KiB, measured as final
+`VmHWM` minus baseline `VmRSS`. Initial HWM equaled baseline RSS. The final
+five-connection RSS equaled HWM and the `smaps_rollup` RSS snapshot; this was
+real residency, not an earlier peak or a transient accounting discrepancy.
+About 24 MiB of the growth was executable-backed paging. The executable was
+on tmpfs, so Linux counted those mappings under `RssShmem`, not `RssFile`.
+No database-family mappings were present. The writer cached 500 pages and
+each reader five; cache capacity was not an allocated database image.
+
+The production allocator exposed an additional, larger amplification. The
+host's THP policy was `madvise`; mimalloc-backed sparse arenas acquired tens
+of MiB of anonymous huge pages. A same-executable `MIMALLOC_ALLOW_THP=0`
+control identified the mechanism, then a separate compiled-feature comparison
+verified the supported correction without that environment override.
+
+| Healthy 4,096-message fixture | One connection, KiB growth | Five connections, KiB growth | Conservative added-four-reader growth, KiB |
+|---|---:|---:|---:|
+| Original mimalloc, three repetitions | 51,984–52,240 | 89,696–90,016 | 38,032 |
+| Compiled `no_thp`, three repetitions | 42,984–43,308 | 55,016–55,144 | 12,160 |
+
+The last column is maximum five-connection growth minus minimum
+one-connection growth. Default and candidate ran together in each invocation.
+Across 24 paired healthy, sparse-index, dense-equivalent, and doubled-body
+processes, all writes, reads, schema/content witnesses, canonical integrity
+checks, and foreign-key checks passed. All 12 compiled-feature processes had
+zero observed `AnonHugePages`; default processes had 30–78 MiB. Cargo's
+201-package native artifact records differed only by `no_thp` on mimalloc and
+libmimalloc-sys. The C allocator used `MI_DEBUG=0`; its debug fill was not the
+cause. Exact run records, executable hashes, feature comparison, oracle
+results, and remaining limits are in the
+[measurement receipt](docs/evidence/gh372/20261104-connection-memory.json).
+The exact standalone [probe sources and lockfile](https://github.com/Dicklesworthstone/mcp_agent_mail_rust/tree/9725a4a2283d080a32a75dd2bc0ad77bd17c8101/scripts/gh372-memory-probe)
+match the source hashes in the native build receipts; the accepted comparison
+adds `mimalloc/no_thp` to `production-allocator`, without applying that snapshot's
+experimental bootstrap patch.
+
+The original **32 MiB total cold-process limit still fails**. The regression
+now preserves that raw metric for two fresh children, using separate copies
+of one pristine mailbox and equal query counts. Each child must stay within
+64 MiB of total growth, and four additional readers must add at most 32 MiB.
+Both absolute checks prevent a shared startup spike from disappearing in the
+comparison. The fixture contains 17.5 MiB of bodies, so four further complete
+resident body copies would add 70 MiB and fail the incremental bound.
+The measured original mimalloc fails both revised limits; compiled `no_thp`
+passes both. The system-allocator control is intentionally admitted because
+the original 32 MiB total budget also rejected one connection and a tiny
+five-connection mailbox. This is a calibrated contract for the fixed fixture,
+not a universal bound for arbitrary mailbox sizes. In particular, the doubled
+fixture reached 65,148 KiB with `no_thp`, close to the 65,536 KiB absolute cap.
+
+The default integration lane still uses the system allocator. The opt-in
+`test-mimalloc` feature uses the production allocator in the existing `it`
+binary, without adding another large integration target. Qualify both with
+the exact test filter `startup_page_leak::existing_mailbox_reads_have_bounded_connection_memory`:
+
+```bash
+cargo test --locked -p mcp-agent-mail-db --no-default-features --test it \
+  startup_page_leak::existing_mailbox_reads_have_bounded_connection_memory \
+  -- --exact --nocapture --test-threads=1
+cargo test --locked -p mcp-agent-mail-db --no-default-features \
+  --features test-mimalloc --test it \
+  startup_page_leak::existing_mailbox_reads_have_bounded_connection_memory \
+  -- --exact --nocapture --test-threads=1
+```
+
+### Preservation checks and remaining qualification
+
+Both native allocator variants passed two focused preservation tests: four
+concurrent readers retained the prior committed overflow payload during
+uncommitted writes and observed all 16 commits; SIGKILL preserved an
+acknowledged commit and discarded the staged uncommitted update. Native and
+canonical SQLite content/integrity oracles passed. These are process-crash
+checks, not power-loss qualification. A proposed worker-bootstrap helper was
+rejected after native disassembly and repeated controls showed worker-stack
+RSS increased from 668 to 688 KiB without fixing the budget failure.
+
+The executed native diagnostic used the real SQLModel adapter and published
+FrankenSQLite 0.4.13, nightly-2026-08-31, Rust opt-level 1, debug info 0,
+debug assertions enabled, and 16 codegen units. It is not execution of the
+amended workspace integration binary: the workspace adds Asupersync TLS and
+`test-internals` features. The full working disk and remaining memory in the
+8 GiB build container prevented that larger build. Workspace compiler/Clippy
+gates, the two integration allocator lanes above, adjacent application
+regressions, release opt-level 3/LTO, sustained load/latency, THP `always`,
+and other operating systems/architectures remain unqualified by this work.
+No release is qualified and GH#372 remains open pending those results.
+
+## November 1, 2026 — FrankenSQLite 0.4.13 (GH#372)
+
+The runtime mailbox engine uses the published `fsqlite =0.4.13` and
+`fsqlite-types =0.4.13` registry releases. SQLModel 0.5.0's `^0.4.0` engine
+requirements admit this release without an adapter or Asupersync upgrade.
+The immutable Git patch for embedded Beads' separate 0.3.18 family is unchanged.
+
+The inspected published archives identify source commit
+[`e4137af304002ac0b57a948c9e0005f9161475d7`](https://github.com/Dicklesworthstone/frankensqlite/commit/e4137af304002ac0b57a948c9e0005f9161475d7).
+Git ancestry and the published B-tree source confirm the release contains
+[`00e907b`](https://github.com/Dicklesworthstone/frankensqlite/commit/00e907b5214c8fb60906f9ebefa28b361afe9ae5),
+[`6fb125a`](https://github.com/Dicklesworthstone/frankensqlite/commit/6fb125a3d36ee086ee7886e09ae6a67fbc140786), and
+[`11c0185`](https://github.com/Dicklesworthstone/frankensqlite/commit/11c018555502719140eee1ddaa33b12619b9fbe5).
+They account for promoted divider bytes and minimum cell allocation while
+redistributing sibling index pages, preventing repeated descending inserts
+from stranding almost-empty leaves. The published source includes the upstream
+12,000-key regression; source inclusion is distinct from executing our
+consumer-boundary tests.
+
+The release also includes `91df8b6b9` (upstream #492), which limits optional
+whole-image prepared-read hydration to logical images no larger than 8 MiB,
+including pages still in WAL. That does not establish an overall RSS ceiling
+or close the separately specified `br-kp1in.46` swarm-soak acceptance gate.
+
+No mailbox schema migration or startup rebuild is introduced. Already bloated
+databases retain their sparse pages until the operator stops the server and
+runs `am doctor vacuum --yes`. Follow the
+[offline recovery runbook](docs/RECOVERY_RUNBOOK.md#metrics-index-growth-and-memory-exhaustion-gh372);
+the command retains a verified backup and refuses a live mailbox.
+
+### Executed qualification and remaining gates
+
+Cargo resolved the complete runtime family to 0.4.13: 20 package version
+changes, including `fsqlite-vfs` from 0.4.11. A parsed-lockfile comparison
+confirmed that every Git-sourced package entry, including Beads' independent
+0.3.18 family, remained unchanged.
+
+The official Linux x86_64 static-musl CLI releases were verified against
+GitHub asset digests, archive checksums, signed SHA256SUMS, and both Minisign
+signature components. The 0.4.13 binary's source revision matches the
+published crates. Archive SHA-256 values:
+
+- 0.4.10: `12b8ec599038c74609a3db2c6ed6fb15fd3e3258693ab7dc62830f5dd3d42fc0`.
+- 0.4.13: `c0be5ff014ba34e4173a69b315e5514d5935125bcd6e398d2fcf4d1830d22784`.
+
+Native CLI probes exercised the actual v9 table and both metrics indexes,
+a 61-character tool name, a pre-existing row, and 12,000 increasing timestamp
+inserts committed in batches of 100. Independent canonical SQLite forced an
+indexed descending scan and checked all 12,001 exact timestamp/counter pairs.
+
+| Page size | Engine | Database bytes | Index leaf pages | Single-cell leaves | Growth/density bounds |
+|---:|---|---:|---:|---:|---|
+| 4,096 | 0.4.10 | 26,501,120 | 5,919 | 5,916 | Both fail |
+| 4,096 | 0.4.13 | 3,096,576 | 411 | 0 | Both pass |
+| 512 | 0.4.10 | 5,503,488 | 5,994 | 5,991 | Both fail |
+| 512 | 0.4.13 | 3,475,456 | 2,998 | 0 | Both pass |
+
+Every file returned `integrity_check = ok`, including both defective
+controls. The unchanged regression limits are 4,739,072 bytes and fewer than
+10% single-cell index leaves. The ordered values have the same SHA-256 in
+all four runs:
+`8efa17af561f4a35beb1cc41cb56aee06a290591881ca785baeea41dd73a5f36`.
+
+A separate compatibility/recovery probe inserted Unicode messages, attachment
+JSON, BLOB values, recipient read/ack state, a custom database-only table,
+and a deleted high-ID AUTOINCREMENT sentinel using the old 0.4.10 binary.
+The 0.4.13 binary read the exact values without changing the main-file hash.
+Explicit offline 0.4.13 `VACUUM INTO`, followed by `VACUUM`, reduced that
+private database from 26,537,984 to 2,428,928 bytes. Backup and compacted-file
+witnesses preserved every table's rows, exact schema SQL, `user_version=33`,
+`application_id=1095585100`, and `sqlite_sequence`'s deleted-ID high-water
+mark of 1,000,001. Canonical integrity and foreign-key checks passed.
+
+These executable results qualify the upstream index fix and the engine's
+preservation behavior. They do not substitute for executing the changed
+Agent Mail command, its lock tests, or its sustained worker and memory tests.
+
+The simple cold-open, single-connection CLI `SELECT 1` probe did **not**
+reproduce the application's memory amplification. Linux `wait4` peak RSS
+was 16,948 KiB on 0.4.10 and 17,868 KiB on 0.4.13 before compaction, and
+18,076 KiB on 0.4.13 after compaction. These measurements establish neither
+a server RSS improvement nor the five-connection regression's 32 MiB bound.
+
+`cargo fmt --all -- --check` and `git diff --check` passed. The application
+check `cargo check --locked -p mcp-agent-mail-db --no-default-features --test it`
+stopped while compiling Asupersync because the shared 63 GiB filesystem
+reached zero free space (`No space left on device` writing its dependency
+file). UBS's static scan also failed to assemble its report under the same
+disk exhaustion; it did not report a completed clean scan. No workspace
+check, strict Clippy result, native Agent Mail test result, or full swarm-soak
+pass is claimed.
+
+The added regression gates remain required:
+
+- `startup_page_leak::descending_metrics_insertions_keep_index_pages_dense`:
+  real adapter inserts, physical page occupancy, exact indexed values, and
+  storage bounds at both page sizes.
+- `startup_page_leak::existing_mailbox_reads_have_bounded_connection_memory`:
+  Linux fresh-process RSS, a mailbox larger than 16 MiB, one writer plus four
+  existing readers, a committed update, and parameterized point reads.
+- `canonical_schema_readable::canonical_legacy_mailbox_survives_native_upgrade_and_new_writes`:
+  legacy schema/data across actual migrations, native new writes, then
+  independent canonical verification.
+- `tool_metrics::tests::sustained_metrics_persistence_bounds_growth_and_preserves_retention`:
+  actual persist/prune/read helpers, eight tools, 960 ticks spanning 80 virtual
+  days, the real prune cadence, the inclusive 30-day boundary, and a 2 MiB
+  logical database ceiling.
+- `integrity_guard::tests::scheduled_maintenance_never_vacuums_the_live_mailbox`:
+  a due background interval leaves a genuinely compactable mailbox unchanged.
+- The CLI's `doctor_vacuum_` tests: unchanged-count content tampering, backup
+  refusal, live-owner refusal before side effects, lock lifetime, read-only
+  preview, retained backup, and exact message/metadata preservation.
+
+Run the focused database tests with `cargo test --locked -p mcp-agent-mail-db
+--no-default-features --test it <test-name> -- --exact --nocapture`. Run the
+server tests with `cargo test --locked -p mcp-agent-mail-server
+--no-default-features --features portable --lib <test-name> --
+--exact --nocapture`. Run the recovery group with `cargo test --locked
+-p mcp-agent-mail-cli --no-default-features --features portable --lib
+doctor_vacuum_ -- --nocapture`. Then run the repository-required workspace
+all-target and production-only checks, strict Clippy, and the broader
+compatibility/soak gates. Keep the issue and `br-kp1in.46` acceptance gate open
+until their remaining application-level evidence is available.
+
+## October 2026 — FrankenSQLite 0.4.10, FastMCP 0.10.0, and v0.3.37–v0.3.39 release status
+
+This section supersedes the September status notes below:
+- **Published releases:** `v0.3.37` (2026-10-05), `v0.3.38` (2026-10-08), and `v0.3.39` (2026-10-13) are published on GitHub Releases (`CHANGELOG.md`).
+- **FrankenSQLite (`=0.4.10`):** Completed (`br-5lgwn`). The runtime mailbox `DbConn` uses registry `sqlmodel =0.5.0` + `sqlmodel-frankensqlite =0.5.0` backed by FrankenSQLite `=0.4.10` (`fsqlite-* =0.4.10`, `fsqlite-vfs =0.4.11`). The `[patch]` git revision `2633b38a` in `Cargo.toml` applies only to `beads_rust =0.6.0`'s separate `0.3.18` engine.
+- **FastMCP (`0.10.0`, rev `1c2e5e4b`) & FrankenSearch (`0.6.1`, rev `616c9a7a`):** Reconciled on `asupersync =0.5.0` and `rustix 1.1.5` (`br-rch-frankensearch-closure-jdgvg`), preserving legacy stdio version negotiation.
+- **`franken-agent-detection` (`0.3.7`):** Updated from `0.2.2` to `0.3.7`.
+
+## September 17, 2026 — FrankenSQLite 0.4.4 migration (historical)
 
 Tracked by `br-5lgwn`. This section supersedes historical current-status
 statements below; v0.3.36 is published and this work targets unreleased main.

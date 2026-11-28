@@ -47,6 +47,15 @@ const PHASES: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        // Signals belong to both the message and its recipient. A kept
+        // message may still have a signal for an excluded BCC recipient.
+        // Clear these before recipients, messages or agents lose ownership
+        // information; the v26 ledger has non-cascading foreign keys.
+        "message_delivery_signal_receipts",
+        "message_id IN (SELECT id FROM messages WHERE project_id IN ($ids)) OR agent_id IN (SELECT id FROM agents WHERE project_id IN ($ids))",
+        true,
+    ),
+    (
         "message_recipients",
         "message_id IN (SELECT id FROM messages WHERE project_id IN ($ids)) OR agent_id IN (SELECT id FROM agents WHERE project_id IN ($ids))",
         false,
@@ -58,6 +67,14 @@ const PHASES: &[(&str, &str, bool)] = &[
     ),
     ("file_reservations", "project_id IN ($ids)", false),
     ("messages", "project_id IN ($ids)", false),
+    (
+        // Event/message deletion records retention loss. Clear excluded cursor
+        // authorities after those triggers have run, while agent ownership is
+        // still available for cross-project recipient scopes.
+        "inbox_delivery_cursor_state",
+        "project_id IN ($ids) OR (scope = 'agent' AND scope_id IN (SELECT id FROM agents WHERE project_id IN ($ids)))",
+        true,
+    ),
     (
         "agent_deregistrations",
         "agent_id IN (SELECT id FROM agents WHERE project_id IN ($ids))",
@@ -265,7 +282,7 @@ mod tests {
             .unwrap()
     }
 
-    fn assert_kept_scope(path: &Path) {
+    fn assert_kept_scope(path: &Path, shared: bool) {
         let conn = Conn::open_file(path.display().to_string()).unwrap();
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM projects"), 1);
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM agents"), 1);
@@ -314,9 +331,10 @@ mod tests {
             .unwrap();
         let routing: serde_json::Value =
             serde_json::from_str(&rows[0].get_named::<String>("recipients_json").unwrap()).unwrap();
+        let cc: &[&str] = if shared { &["project:keep"] } else { &[] };
         assert_eq!(
             routing,
-            serde_json::json!({"to": ["BlueLake"], "cc": [], "bcc": []})
+            serde_json::json!({"to": ["BlueLake"], "cc": cc, "bcc": []})
         );
     }
 
@@ -348,7 +366,273 @@ mod tests {
         let path = fixture(dir.path());
         let result = apply_project_scope(&path, &["keep".to_string()]).unwrap();
         assert_eq!(result.removed_count, 2);
-        assert_kept_scope(&path);
+        assert_kept_scope(&path, false);
+    }
+
+    fn add_cursor_state(path: &Path) {
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        conn.execute_raw(
+            "CREATE TABLE inbox_delivery_cursor_state (
+                project_id INTEGER NOT NULL, scope TEXT NOT NULL, scope_id INTEGER NOT NULL,
+                tail_seq INTEGER NOT NULL, pruned_through_seq INTEGER NOT NULL,
+                PRIMARY KEY(project_id, scope, scope_id));
+             INSERT INTO inbox_delivery_cursor_state VALUES
+                (1,'agent',11,100,17), (1,'project',1,120,0),
+                (1,'agent',22,105,19), (2,'agent',11,110,20),
+                (2,'project',2,130,0), (3,'agent',33,140,21);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cursor_scope_preserves_selected_history_and_unscoped_archives() {
+        for scoped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path());
+            add_cursor_state(&path);
+            let identifiers = if scoped {
+                vec!["keep".to_string()]
+            } else {
+                Vec::new()
+            };
+            apply_project_scope(&path, &identifiers).unwrap();
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            assert_eq!(
+                scalar(&conn, "SELECT COUNT(*) FROM inbox_delivery_cursor_state"),
+                if scoped { 2 } else { 6 }
+            );
+            assert_eq!(
+                scalar(
+                    &conn,
+                    "SELECT tail_seq FROM inbox_delivery_cursor_state
+                     WHERE project_id=1 AND scope='agent' AND scope_id=11"
+                ),
+                100
+            );
+            assert_eq!(
+                scalar(
+                    &conn,
+                    "SELECT pruned_through_seq FROM inbox_delivery_cursor_state
+                     WHERE project_id=1 AND scope='agent' AND scope_id=11"
+                ),
+                17
+            );
+            if scoped {
+                assert_kept_scope(&path, false);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_scope_clears_state_created_by_message_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        add_cursor_state(&path);
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        conn.execute_raw(
+            "CREATE TRIGGER record_deleted_message_cursor AFTER DELETE ON messages
+             BEGIN
+                 INSERT OR REPLACE INTO inbox_delivery_cursor_state
+                 VALUES(OLD.project_id,'agent',OLD.sender_id,900,900);
+             END",
+        )
+        .unwrap();
+        drop(conn);
+        apply_project_scope(&path, &["keep".to_string()]).unwrap();
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM inbox_delivery_cursor_state"),
+            2
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM inbox_delivery_cursor_state WHERE project_id <> 1"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn cursor_scope_refuses_unverifiable_cleanup_and_rolls_back() {
+        for ignored_delete in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path());
+            add_cursor_state(&path);
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            if ignored_delete {
+                conn.execute_raw(
+                    "CREATE TRIGGER preserve_cursor BEFORE DELETE ON inbox_delivery_cursor_state
+                     BEGIN SELECT RAISE(IGNORE); END",
+                )
+                .unwrap();
+            } else {
+                conn.execute_raw(
+                    "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state;
+                     CREATE VIEW inbox_delivery_cursor_state AS SELECT * FROM retained_cursor_state",
+                )
+                .unwrap();
+            }
+            drop(conn);
+            let error = apply_project_scope(&path, &["keep".to_string()]).unwrap_err();
+            assert!(matches!(error, ShareError::Validation { .. }));
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            assert_eq!(
+                scalar(&conn, "SELECT COUNT(*) FROM inbox_delivery_cursor_state"),
+                6
+            );
+            assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM projects"), 3);
+            assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM messages"), 3);
+            assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM agent_links"), 2);
+        }
+    }
+
+    fn add_signal_receipts(path: &Path) {
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        conn.execute_raw("CREATE TABLE message_delivery_signal_receipts(message_id INTEGER NOT NULL REFERENCES messages(id), agent_id INTEGER NOT NULL REFERENCES agents(id), delivery_route TEXT NOT NULL, signal_path_digest TEXT NOT NULL, observed_ts INTEGER NOT NULL, PRIMARY KEY(message_id, agent_id, delivery_route))").unwrap();
+        conn.execute_raw(
+            "INSERT INTO message_delivery_signal_receipts VALUES
+            (101,11,'inbox','kept-inbox',170),
+            (101,11,'notification','kept-notification',171),
+            (101,22,'inbox','excluded-bcc',172),
+            (202,11,'inbox','excluded-message',173),
+            (303,22,'inbox','excluded-both',174)",
+        )
+        .unwrap();
+    }
+
+    type SignalRow = (i64, i64, String, String, i64);
+
+    fn signal_rows(conn: &Conn) -> Vec<SignalRow> {
+        conn.query_sync(
+            "SELECT message_id, agent_id, delivery_route, signal_path_digest, observed_ts FROM message_delivery_signal_receipts ORDER BY message_id, agent_id, delivery_route",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get_named("message_id").unwrap(),
+                row.get_named("agent_id").unwrap(),
+                row.get_named("delivery_route").unwrap(),
+                row.get_named("signal_path_digest").unwrap(),
+                row.get_named("observed_ts").unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn scope_preserves_exact_selected_signals_and_unscoped_history() {
+        for scoped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path());
+            add_signal_receipts(&path);
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            let before = signal_rows(&conn);
+            assert_eq!(before.len(), 5);
+            drop(conn);
+            let identifiers = if scoped {
+                vec!["keep".to_string()]
+            } else {
+                Vec::new()
+            };
+            apply_project_scope(&path, &identifiers).unwrap();
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            let expected: Vec<_> = before
+                .into_iter()
+                .filter(|row| !scoped || (row.0 == 101 && row.1 == 11))
+                .collect();
+            assert_eq!(signal_rows(&conn), expected);
+            assert!(
+                conn.query_sync("PRAGMA foreign_key_check", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            if scoped {
+                assert_kept_scope(&path, false);
+            }
+        }
+    }
+
+    #[test]
+    fn signal_scope_clears_every_chunk_before_deleting_any_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        add_signal_receipts(&path);
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON; BEGIN IMMEDIATE")
+            .unwrap();
+        for id in 4..400 {
+            conn.execute_raw(&format!(
+                "INSERT INTO projects VALUES({id},'p-{id}','/p-{id}')"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id) VALUES(999,399,22);
+            INSERT INTO message_delivery_signal_receipts VALUES(999,11,'inbox','late-message',175),
+            (999,22,'inbox','cross-chunk',176); COMMIT",
+        )
+        .unwrap();
+        drop(conn);
+        let result = apply_project_scope(&path, &["keep".to_string()]).unwrap();
+        assert_eq!(result.removed_count, 398);
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        let rows = signal_rows(&conn);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.0 == 101 && row.1 == 11));
+        assert_kept_scope(&path, false);
+    }
+
+    #[test]
+    fn signal_scope_refuses_ignored_deletions_and_rolls_back_all_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        add_signal_receipts(&path);
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        let before = signal_rows(&conn);
+        conn.execute_raw("CREATE TRIGGER preserve_signal BEFORE DELETE ON message_delivery_signal_receipts WHEN OLD.agent_id = 22 BEGIN SELECT RAISE(IGNORE); END").unwrap();
+        drop(conn);
+        let error = apply_project_scope(&path, &["keep".to_string()]).unwrap_err();
+        assert!(matches!(error, ShareError::Validation { .. }));
+        let conn = Conn::open_file(path.display().to_string()).unwrap();
+        assert_eq!(signal_rows(&conn), before);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM projects"), 3);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM messages"), 3);
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM agent_links"), 2);
+    }
+
+    #[test]
+    fn signal_scope_rejects_uninspectable_authority_without_partial_export() {
+        for malformed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fixture(dir.path());
+            add_signal_receipts(&path);
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            if malformed {
+                conn.execute_raw("ALTER TABLE message_delivery_signal_receipts RENAME COLUMN agent_id TO unavailable_agent_id").unwrap();
+            } else {
+                conn.execute_raw(
+                    "ALTER TABLE message_delivery_signal_receipts RENAME TO retained_signals;
+                    CREATE VIEW message_delivery_signal_receipts AS SELECT * FROM retained_signals",
+                )
+                .unwrap();
+            }
+            drop(conn);
+            assert!(apply_project_scope(&path, &["keep".to_string()]).is_err());
+            let conn = Conn::open_file(path.display().to_string()).unwrap();
+            assert_eq!(
+                scalar(
+                    &conn,
+                    "SELECT COUNT(*) FROM message_delivery_signal_receipts"
+                ),
+                5
+            );
+            assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM projects"), 3);
+            assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM agent_links"), 2);
+        }
     }
 
     #[test]
@@ -381,7 +665,7 @@ mod tests {
         assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM messages"), 33003);
         drop(conn);
         apply_project_scope(&path, &["keep".to_string()]).unwrap();
-        assert_kept_scope(&path);
+        assert_kept_scope(&path, false);
     }
 
     #[test]
@@ -404,7 +688,7 @@ mod tests {
         drop(conn);
         let result = apply_project_scope(&path, &["keep".to_string()]).unwrap();
         assert_eq!(result.removed_count, 398);
-        assert_kept_scope(&path);
+        assert_kept_scope(&path, false);
     }
 
     #[test]
@@ -451,7 +735,7 @@ mod tests {
         let path = fixture(dir.path());
         add_project_mailbox_state(&path);
         apply_project_scope(&path, &["keep".to_string()]).unwrap();
-        assert_kept_scope(&path);
+        assert_kept_scope(&path, true);
         let conn = Conn::open_file(path.display().to_string()).unwrap();
         assert_eq!(
             scalar(&conn, "SELECT COUNT(*) FROM project_mailbox_deliveries"),

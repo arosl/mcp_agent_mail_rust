@@ -7,6 +7,17 @@
 //! test in its own process. Declare new test files below;
 //! `every_test_file_is_linked` fails for any `tests/*.rs` left out.
 
+// Clippy's Send proof traverses the nested FrankenSQLite acquire/initialization
+// futures used by real sidecar tests. Keep the proof enabled with the same
+// compiler recursion budget as the tools integration target.
+#![recursion_limit = "256"]
+
+// Opt in to the same allocator and workspace features as the shipped binaries
+// without creating another integration-test binary or changing the default lane.
+#[cfg(feature = "test-mimalloc")]
+#[global_allocator]
+static TEST_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Shared helpers (tests/common/mod.rs); use them as `crate::common`.
 mod common;
 
@@ -40,6 +51,7 @@ mod pool_exhaustion;
 mod query_assistance_explain;
 mod query_integration;
 mod relevance_harness;
+mod retention_linux;
 mod s3fifo_bug;
 mod schema_invariants;
 mod schema_migration;

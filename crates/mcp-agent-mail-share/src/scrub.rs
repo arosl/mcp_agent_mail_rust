@@ -218,14 +218,80 @@ pub fn clear_registration_tokens(snapshot_path: &Path) -> Result<i64, ShareError
     let conn = Conn::open_file(&path_str).map_err(|e| ShareError::Sqlite {
         message: format!("cannot open snapshot {path_str}: {e}"),
     })?;
-    if !column_exists(&conn, "agents", "registration_token")? {
+    conn.execute_raw("BEGIN IMMEDIATE")
+        .map_err(|_| ShareError::Sqlite {
+            message: "cannot begin registration-token cleanup".to_string(),
+        })?;
+    let result = clear_registration_tokens_from_conn(&conn).and_then(|cleared| {
+        conn.execute_raw("COMMIT").map_err(|_| ShareError::Sqlite {
+            message: "cannot commit registration-token cleanup".to_string(),
+        })?;
+        Ok(cleared)
+    });
+    if result.is_err() {
+        let _ = conn.execute_raw("ROLLBACK");
+    }
+    result
+}
+
+/// The caller owns the transaction, including catalog inspection and readback.
+/// Identifier case is not credential absence. Nor does an affected-row count
+/// prove that a trigger or driver actually removed every token.
+fn clear_registration_tokens_from_conn(conn: &Conn) -> Result<i64, ShareError> {
+    if !private_export_table_exists(conn, "agents")? {
         return Ok(0);
     }
-    exec_count(
-        &conn,
+    let columns = conn
+        .query_sync("PRAGMA table_info(agents)", &[])
+        .map_err(|_| ShareError::Sqlite {
+            message: "cannot inspect registration-token columns".to_string(),
+        })?;
+    if columns.is_empty() {
+        return Err(ShareError::Validation {
+            message: "cannot establish registration-token column authority".to_string(),
+        });
+    }
+    let mut token_columns = 0;
+    for column in columns {
+        let name = column
+            .get_named::<String>("name")
+            .map_err(|_| ShareError::Validation {
+                message: "invalid registration-token column metadata".to_string(),
+            })?;
+        if name.eq_ignore_ascii_case("registration_token") {
+            token_columns += 1;
+        }
+    }
+    if token_columns == 0 {
+        return Ok(0);
+    }
+    if token_columns != 1 {
+        return Err(ShareError::Validation {
+            message: "ambiguous registration-token column authority".to_string(),
+        });
+    }
+    let cleared = exec_count(
+        conn,
         "UPDATE agents SET registration_token = NULL WHERE registration_token IS NOT NULL",
         &[],
     )
+    .map_err(|_| ShareError::Sqlite {
+        message: "registration-token cleanup failed".to_string(),
+    })?;
+    let remaining = conn
+        .query_sync(
+            "SELECT 1 FROM agents WHERE registration_token IS NOT NULL LIMIT 1",
+            &[],
+        )
+        .map_err(|_| ShareError::Sqlite {
+            message: "cannot verify registration-token cleanup".to_string(),
+        })?;
+    if !remaining.is_empty() {
+        return Err(ShareError::Validation {
+            message: "registration tokens were not cleared; export refused".to_string(),
+        });
+    }
+    Ok(cleared)
 }
 
 /// # Errors
@@ -595,24 +661,17 @@ pub fn scrub_snapshot_redacting(
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::AgentTaskDescription)?;
             secrets_replaced +=
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::SiblingSuggestionRationale)?;
-            if column_exists(&conn, "agents", "registration_token")? {
-                // Registration tokens are credentials by definition. Sharing
-                // presets must remove them even when their encoding does not
-                // match a generic secret detector; the full-fidelity archive
-                // preset keeps them so disaster recovery remains lossless.
-                secrets_replaced += exec_count(
-                    &conn,
-                    "UPDATE agents SET registration_token = NULL \
-                     WHERE registration_token IS NOT NULL",
-                    &[],
-                )?;
-            }
+            // Sharing presets clear credentials regardless of their spelling or
+            // encoding. Verify within this transaction so a refused cleanup also
+            // rolls back bodies, recipients, paths, and other scrub mutations.
+            // The private Archive preset never enters this secret-scrub branch.
+            secrets_replaced += clear_registration_tokens_from_conn(&conn)?;
             // The replay cache and recovery envelope retain pre-scrub copies
             // of bodies, recipients, attachments and credentials. They are not
             // viewer data. Full bundle rebuilding already omits these fields;
             // the public scrub API must also remove them when handed a raw
             // snapshot directly. Remove them in this same transaction.
-            clear_private_runtime_state(&conn)?;
+            clear_private_runtime_state(&conn, cfg.drop_recipient_metadata)?;
         }
 
         // Generate a stable salt for pseudonymization reproducibility (matches Python).
@@ -653,12 +712,31 @@ pub fn scrub_snapshot_redacting(
 /// Remove operational payloads when directly scrubbing a raw sharing snapshot.
 /// The caller owns the transaction. Archive scrubbing preserves these values;
 /// this does not change the separate bundle rebuild's known-table projection.
-fn clear_private_runtime_state(conn: &Conn) -> Result<(), ShareError> {
+fn clear_private_runtime_state(
+    conn: &Conn,
+    drop_recipient_metadata: bool,
+) -> Result<(), ShareError> {
+    // Shared receipts are created lazily on reader activity. Even a receipt
+    // whose timestamps are NULL discloses which agent accessed the mailbox,
+    // so sharing presets must remove the rows, not merely clear read/ack times.
+    // Standard retains the shared TO/CC address; strict removes that authority
+    // too. Keep events and receipts before delivery parents for FK safety.
     for table in [
         "idempotency_keys",
         "proof_gate_consumed_nonces",
         "inbox_delivery_events",
+        // This ledger also identifies recipients and retains observation times
+        // and route/path fingerprints after ordinary receipts are scrubbed.
+        "message_delivery_signal_receipts",
+        "project_mailbox_receipts",
+        "project_mailbox_deliveries",
+        // Deleting delivery events can create loss markers. Clear these last:
+        // they expose recipient activity even after the events are gone.
+        "inbox_delivery_cursor_state",
     ] {
+        if table == "project_mailbox_deliveries" && !drop_recipient_metadata {
+            continue;
+        }
         if !private_export_table_exists(conn, table)? {
             continue;
         }
@@ -1421,11 +1499,171 @@ mod tests {
         assert_eq!(message_text(&conn, "attachments"), PRIVATE_ATTACHMENT);
     }
 
+    fn seed_delivery_signal_scrub_state(db: &Path) {
+        seed_shared_mailbox_scrub_state(db);
+        let conn = Conn::open_file(db.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        conn.execute_raw(
+            "CREATE TABLE message_delivery_signal_receipts (\
+             message_id INTEGER NOT NULL REFERENCES messages(id), \
+             agent_id INTEGER NOT NULL REFERENCES agents(id), \
+             delivery_route TEXT NOT NULL, signal_path_digest TEXT NOT NULL, \
+             observed_ts INTEGER NOT NULL, \
+             PRIMARY KEY(message_id, agent_id, delivery_route))",
+        )
+        .unwrap();
+        conn.execute_raw(
+            "INSERT INTO message_delivery_signal_receipts VALUES \
+             (1, 1, 'inbox', 'private-route-one', 1700000000000001), \
+             (1, 1, 'notification', 'private-route-two', 1700000000000002), \
+             (1, 2, 'notification', 'private-route-three', 1700000000000003)",
+        )
+        .unwrap();
+    }
+
+    type DeliverySignalScrubRow = (i64, i64, String, String, i64);
+
+    fn delivery_signal_scrub_rows(conn: &Conn) -> Vec<DeliverySignalScrubRow> {
+        conn.query_sync(
+            "SELECT message_id, agent_id, delivery_route, signal_path_digest, observed_ts \
+             FROM message_delivery_signal_receipts \
+             ORDER BY message_id, agent_id, delivery_route",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get_named("message_id").unwrap(),
+                row.get_named("agent_id").unwrap(),
+                row.get_named("delivery_route").unwrap(),
+                row.get_named("signal_path_digest").unwrap(),
+                row.get_named("observed_ts").unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    fn sharing_scrub_removes_signal_activity_but_archive_preserves_exact_rows() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            seed_delivery_signal_scrub_state(&db);
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let original = delivery_signal_scrub_rows(&conn);
+            assert_eq!(original.len(), 3);
+            drop(conn);
+            for _ in 0..2 {
+                scrub_snapshot(&db, preset).unwrap();
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                let actual = delivery_signal_scrub_rows(&conn);
+                if preset == ScrubPreset::Archive {
+                    assert_eq!(actual, original, "private archive signal fidelity");
+                } else {
+                    assert!(actual.is_empty(), "signal activity survived {preset:?}");
+                }
+                assert_eq!(
+                    count_scalar(&conn, "SELECT COUNT(*) AS cnt FROM messages").unwrap(),
+                    1
+                );
+                assert!(
+                    conn.query_sync("PRAGMA foreign_key_check", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signal_cleanup_refusal_rolls_back_the_entire_sharing_scrub() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            for failure in ["view", "ignore", "abort"] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = create_fixture_db(dir.path());
+                seed_delivery_signal_scrub_state(&db);
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                let original = delivery_signal_scrub_rows(&conn);
+                let sql = match failure {
+                    "view" => {
+                        "ALTER TABLE message_delivery_signal_receipts RENAME TO retained_signals; \
+                         CREATE VIEW message_delivery_signal_receipts AS SELECT * FROM retained_signals"
+                    }
+                    "ignore" => {
+                        "CREATE TRIGGER refuse_signal_cleanup BEFORE DELETE ON \
+                         message_delivery_signal_receipts BEGIN SELECT RAISE(IGNORE); END"
+                    }
+                    _ => {
+                        "CREATE TRIGGER refuse_signal_cleanup BEFORE DELETE ON \
+                         message_delivery_signal_receipts BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+                    }
+                };
+                conn.execute_raw(sql).unwrap();
+                drop(conn);
+                let error = scrub_snapshot(&db, preset).unwrap_err();
+                if failure == "view" {
+                    assert!(error.to_string().contains("must be a table"));
+                } else if failure == "ignore" {
+                    assert!(error.to_string().contains("was not cleared"));
+                }
+                assert!(!error.to_string().contains("private-route-"));
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                assert_eq!(delivery_signal_scrub_rows(&conn), original);
+                assert_eq!(message_text(&conn, "body_md"), "Hello world");
+                assert_eq!(
+                    message_text(&conn, "archive_metadata_json"),
+                    PRIVATE_ATTACHMENT
+                );
+                for (table, expected) in [
+                    ("message_recipients", 1),
+                    ("project_mailbox_deliveries", 1),
+                    ("project_mailbox_receipts", 2),
+                    ("idempotency_keys", 2),
+                    ("proof_gate_consumed_nonces", 1),
+                    ("inbox_delivery_events", 1),
+                ] {
+                    assert_eq!(
+                        count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}"))
+                            .unwrap(),
+                        expected,
+                        "rollback: {preset:?}, {failure}, {table}"
+                    );
+                }
+                assert_eq!(
+                    count_scalar(
+                        &conn,
+                        "SELECT COUNT(*) AS cnt FROM messages WHERE ack_required = 1"
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+        }
+    }
+
     fn seed_private_runtime_state(db: &Path) {
         let conn = Conn::open_file(db.display().to_string()).unwrap();
         conn.execute_raw("CREATE TABLE idempotency_keys (project_id INTEGER NOT NULL, tool TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL, PRIMARY KEY (project_id, tool, idempotency_key))").unwrap();
         conn.execute_raw("CREATE TABLE proof_gate_consumed_nonces (issuer_key TEXT NOT NULL, nonce TEXT NOT NULL, retain_until INTEGER NOT NULL, consumed_at INTEGER NOT NULL, PRIMARY KEY (issuer_key, nonce))").unwrap();
         conn.execute_raw("CREATE TABLE inbox_delivery_events (seq INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, delivered_ts INTEGER)").unwrap();
+        conn.execute_raw(
+            "CREATE TABLE inbox_delivery_cursor_state (
+                project_id INTEGER NOT NULL, scope TEXT NOT NULL, scope_id INTEGER NOT NULL,
+                tail_seq INTEGER NOT NULL, pruned_through_seq INTEGER NOT NULL,
+                PRIMARY KEY(project_id, scope, scope_id));
+             INSERT INTO inbox_delivery_cursor_state VALUES (1,'agent',1,7,3), (1,'project',1,9,0);
+             CREATE TRIGGER record_scrubbed_event_cursor AFTER DELETE ON inbox_delivery_events
+             BEGIN
+                 INSERT OR REPLACE INTO inbox_delivery_cursor_state
+                 VALUES(OLD.project_id,'agent',OLD.agent_id,OLD.seq,OLD.seq);
+             END",
+        )
+        .unwrap();
         conn.execute_raw("ALTER TABLE messages ADD COLUMN archive_metadata_json TEXT")
             .unwrap();
         conn.execute_sync(
@@ -1448,6 +1686,461 @@ mod tests {
     }
 
     #[test]
+    fn cursor_cleanup_refusal_rolls_back_the_entire_sharing_scrub() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            for ignored_delete in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = create_fixture_db(dir.path());
+                seed_private_runtime_state(&db);
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                if ignored_delete {
+                    conn.execute_raw(
+                        "CREATE TRIGGER preserve_cursor BEFORE DELETE ON inbox_delivery_cursor_state
+                         BEGIN SELECT RAISE(IGNORE); END",
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute_raw(
+                        "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state;
+                         CREATE VIEW inbox_delivery_cursor_state AS SELECT * FROM retained_cursor_state",
+                    )
+                    .unwrap();
+                    // Keep event deletion functional so the refusal comes from
+                    // inspecting the cursor authority, not a fixture trigger.
+                    conn.execute_raw("DROP TRIGGER record_scrubbed_event_cursor")
+                        .unwrap();
+                }
+                drop(conn);
+                let error = scrub_snapshot(&db, preset).unwrap_err();
+                assert!(matches!(error, ShareError::Validation { .. }));
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                assert_eq!(
+                    count_scalar(
+                        &conn,
+                        "SELECT COUNT(*) AS cnt FROM inbox_delivery_cursor_state"
+                    )
+                    .unwrap(),
+                    2
+                );
+                assert_eq!(
+                    count_scalar(&conn, "SELECT COUNT(*) AS cnt FROM inbox_delivery_events")
+                        .unwrap(),
+                    1
+                );
+                let rows = conn
+                    .query_sync(
+                        "SELECT tail_seq, pruned_through_seq FROM inbox_delivery_cursor_state
+                         WHERE project_id=1 AND scope='agent' AND scope_id=1",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows[0].get_named::<i64>("tail_seq").unwrap(), 7);
+                assert_eq!(rows[0].get_named::<i64>("pruned_through_seq").unwrap(), 3);
+                assert_eq!(
+                    message_text(&conn, "archive_metadata_json"),
+                    PRIVATE_ATTACHMENT
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registration_token_cleanup_covers_imported_case_and_preserves_private_archives() {
+        for column in [
+            "registration_token",
+            "REGISTRATION_TOKEN",
+            "Registration_Token",
+        ] {
+            for preset in [
+                ScrubPreset::Standard,
+                ScrubPreset::Strict,
+                ScrubPreset::Archive,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = create_fixture_db(dir.path());
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                conn.execute_raw(&format!(
+                    "ALTER TABLE agents ADD COLUMN {column} TEXT; \
+                     UPDATE agents SET {column} = 'opaque-credential-sentinel' WHERE id = 1"
+                ))
+                .unwrap();
+                drop(conn);
+                scrub_snapshot(&db, preset).unwrap();
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT registration_token AS token FROM agents WHERE id = 1",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rows[0]
+                        .get_named::<Option<String>>("token")
+                        .unwrap()
+                        .as_deref(),
+                    if preset == ScrubPreset::Archive {
+                        Some("opaque-credential-sentinel")
+                    } else {
+                        None
+                    },
+                    "column={column}, preset={preset:?}"
+                );
+                drop(conn);
+                // Published Archive exports still call this independent cleanup.
+                // Verify final state, not the driver's affected-row accounting.
+                for _ in 0..2 {
+                    clear_registration_tokens(&db).unwrap();
+                    let conn = Conn::open_file(db.display().to_string()).unwrap();
+                    assert!(
+                        conn.query_sync(
+                            "SELECT 1 FROM agents WHERE registration_token IS NOT NULL",
+                            &[]
+                        )
+                        .unwrap()
+                        .is_empty()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registration_token_cleanup_refusal_restores_all_credential_and_scrub_state() {
+        for preset in [None, Some(ScrubPreset::Standard), Some(ScrubPreset::Strict)] {
+            for refusal in ["ignore", "abort", "restore"] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = create_fixture_db(dir.path());
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                conn.execute_raw(
+                    "ALTER TABLE agents ADD COLUMN registration_token TEXT; \
+                     INSERT INTO agents(id, project_id, name) VALUES (2, 1, 'SecondAgent'); \
+                     UPDATE agents SET registration_token = 'opaque-credential-sentinel'; \
+                     UPDATE messages SET ack_required = 1; \
+                     UPDATE message_recipients SET read_ts = 'read-before', ack_ts = 'ack-before'",
+                )
+                .unwrap();
+                let trigger = match refusal {
+                    "ignore" => {
+                        "CREATE TRIGGER refuse_token_cleanup BEFORE UPDATE OF registration_token ON agents WHEN OLD.id = 2 BEGIN SELECT RAISE(IGNORE); END"
+                    }
+                    "abort" => {
+                        "CREATE TRIGGER refuse_token_cleanup BEFORE UPDATE OF registration_token ON agents WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+                    }
+                    _ => {
+                        "CREATE TRIGGER refuse_token_cleanup AFTER UPDATE OF registration_token ON agents WHEN NEW.id = 2 AND NEW.registration_token IS NULL BEGIN UPDATE agents SET registration_token = 'opaque-credential-sentinel' WHERE id = 2; END"
+                    }
+                };
+                conn.execute_raw(trigger).unwrap();
+                drop(conn);
+                let result = if let Some(preset) = preset {
+                    scrub_snapshot(&db, preset).map(|_| ())
+                } else {
+                    clear_registration_tokens(&db).map(|_| ())
+                };
+                let error = result.unwrap_err();
+                assert!(!error.to_string().contains("opaque-credential-sentinel"));
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT registration_token AS token FROM agents ORDER BY id",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+                assert!(
+                    rows.iter()
+                        .all(|row| row.get_named::<String>("token").unwrap()
+                            == "opaque-credential-sentinel")
+                );
+                assert_eq!(message_text(&conn, "body_md"), "Hello world");
+                assert_eq!(
+                    count_scalar(
+                        &conn,
+                        "SELECT COUNT(*) AS cnt FROM messages WHERE ack_required = 1"
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert_eq!(count_scalar(&conn, "SELECT COUNT(*) AS cnt FROM message_recipients WHERE read_ts = 'read-before' AND ack_ts = 'ack-before'").unwrap(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn registration_token_cleanup_rejects_a_view_and_allows_proven_legacy_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = create_fixture_db(dir.path());
+        assert_eq!(clear_registration_tokens(&db).unwrap(), 0);
+        let conn = Conn::open_file(db.display().to_string()).unwrap();
+        conn.execute_raw(
+            "ALTER TABLE agents ADD COLUMN registration_token TEXT; \
+             UPDATE agents SET registration_token = 'opaque-credential-sentinel'; \
+             ALTER TABLE agents RENAME TO original_agents; \
+             CREATE VIEW agents AS SELECT * FROM original_agents",
+        )
+        .unwrap();
+        drop(conn);
+        let error = clear_registration_tokens(&db).unwrap_err();
+        assert!(error.to_string().contains("must be a table"));
+        let conn = Conn::open_file(db.display().to_string()).unwrap();
+        assert_eq!(
+            conn.query_sync(
+                "SELECT registration_token AS token FROM original_agents",
+                &[]
+            )
+            .unwrap()[0]
+                .get_named::<String>("token")
+                .unwrap(),
+            "opaque-credential-sentinel"
+        );
+    }
+
+    #[test]
+    fn later_private_cleanup_failure_restores_already_cleared_registration_tokens() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            seed_shared_mailbox_scrub_state(&db);
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "ALTER TABLE agents ADD COLUMN REGISTRATION_TOKEN TEXT; \
+                 UPDATE agents SET REGISTRATION_TOKEN = 'opaque-credential-sentinel'; \
+                 CREATE TRIGGER refuse_receipt_cleanup BEFORE DELETE ON \
+                 project_mailbox_receipts BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .unwrap();
+            drop(conn);
+            let error = scrub_snapshot(&db, preset).unwrap_err();
+            assert!(error.to_string().contains("was not cleared"));
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let tokens = conn
+                .query_sync(
+                    "SELECT registration_token AS token FROM agents ORDER BY id",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(tokens.len(), 2);
+            assert!(tokens.iter().all(
+                |row| row.get_named::<String>("token").unwrap() == "opaque-credential-sentinel"
+            ));
+            assert_eq!(message_text(&conn, "body_md"), "Hello world");
+            assert_eq!(
+                message_text(&conn, "archive_metadata_json"),
+                PRIVATE_ATTACHMENT
+            );
+            assert_eq!(
+                count_scalar(
+                    &conn,
+                    "SELECT COUNT(*) AS cnt FROM project_mailbox_receipts"
+                )
+                .unwrap(),
+                2
+            );
+            assert_eq!(
+                count_scalar(&conn, "SELECT COUNT(*) AS cnt FROM message_recipients").unwrap(),
+                1
+            );
+        }
+    }
+
+    fn seed_shared_mailbox_scrub_state(db: &Path) {
+        seed_private_runtime_state(db);
+        let conn = Conn::open_file(db.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = ON").unwrap();
+        for sql in [
+            "INSERT INTO agents (id, project_id, name) VALUES (2, 1, 'SharedReader')",
+            "CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY REFERENCES messages(id), project_id INTEGER NOT NULL REFERENCES projects(id), kind TEXT NOT NULL, delivered_ts INTEGER NOT NULL)",
+            "CREATE TABLE project_mailbox_receipts (message_id INTEGER NOT NULL REFERENCES project_mailbox_deliveries(message_id), agent_id INTEGER NOT NULL REFERENCES agents(id), read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id))",
+            "INSERT INTO project_mailbox_deliveries VALUES (1, 1, 'cc', 100)",
+            "INSERT INTO project_mailbox_receipts VALUES (1, 1, 17, 19), (1, 2, NULL, NULL)",
+            "UPDATE message_recipients SET read_ts = 'read-before', ack_ts = 'ack-before'",
+            "UPDATE messages SET ack_required = 1, recipients_json = '{\"to\":[\"TestAgent\"],\"cc\":[\"project:test\"],\"bcc\":[]}' WHERE id = 1",
+        ] {
+            conn.execute_raw(sql).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_mailbox_scrub_preserves_routing_but_not_reader_activity() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            seed_shared_mailbox_scrub_state(&db);
+            let archive = preset == ScrubPreset::Archive;
+            let strict = preset == ScrubPreset::Strict;
+            // Repeat to prove that clearing lazy receipts is idempotent and
+            // cannot re-create them from the preserved delivery or roster.
+            for _ in 0..2 {
+                scrub_snapshot(&db, preset).unwrap();
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                for (table, expected) in [
+                    ("message_recipients", i64::from(!strict)),
+                    ("project_mailbox_deliveries", i64::from(!strict)),
+                    ("project_mailbox_receipts", if archive { 2 } else { 0 }),
+                    ("inbox_delivery_events", i64::from(archive)),
+                ] {
+                    assert_eq!(
+                        count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}"))
+                            .unwrap(),
+                        expected,
+                        "preset={preset:?}, table={table}"
+                    );
+                }
+                let routing: Value =
+                    serde_json::from_str(&message_text(&conn, "recipients_json")).unwrap();
+                let expected = if strict {
+                    serde_json::json!({"to": [], "cc": [], "bcc": []})
+                } else {
+                    serde_json::json!({"to": ["TestAgent"], "cc": ["project:test"], "bcc": []})
+                };
+                assert_eq!(routing, expected);
+                if !strict {
+                    let rows = conn.query_sync(
+                        "SELECT kind, delivered_ts FROM project_mailbox_deliveries WHERE message_id = 1", &[],
+                    ).unwrap();
+                    assert_eq!(rows[0].get_named::<String>("kind").unwrap(), "cc");
+                    assert_eq!(rows[0].get_named::<i64>("delivered_ts").unwrap(), 100);
+                    let rows = conn
+                        .query_sync(
+                            "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 1",
+                            &[],
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        rows[0]
+                            .get_named::<Option<String>>("read_ts")
+                            .unwrap()
+                            .as_deref(),
+                        if archive { Some("read-before") } else { None }
+                    );
+                    assert_eq!(
+                        rows[0]
+                            .get_named::<Option<String>>("ack_ts")
+                            .unwrap()
+                            .as_deref(),
+                        if archive { Some("ack-before") } else { None }
+                    );
+                }
+                if archive {
+                    let rows = conn.query_sync(
+                        "SELECT agent_id, read_ts, ack_ts FROM project_mailbox_receipts ORDER BY agent_id", &[],
+                    ).unwrap();
+                    assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 1);
+                    assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), 17);
+                    assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), 19);
+                    assert_eq!(rows[1].get_named::<i64>("agent_id").unwrap(), 2);
+                    assert_eq!(rows[1].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                    assert_eq!(rows[1].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                    assert_eq!(
+                        message_text(&conn, "archive_metadata_json"),
+                        PRIVATE_ATTACHMENT
+                    );
+                }
+                assert!(
+                    conn.query_sync("PRAGMA foreign_key_check", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_mailbox_cleanup_refusal_rolls_back_all_scrub_mutations() {
+        for (preset, table) in [
+            (ScrubPreset::Standard, "project_mailbox_receipts"),
+            (ScrubPreset::Strict, "project_mailbox_receipts"),
+            (ScrubPreset::Strict, "project_mailbox_deliveries"),
+        ] {
+            for ignored_delete in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = create_fixture_db(dir.path());
+                seed_shared_mailbox_scrub_state(&db);
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                if ignored_delete {
+                    conn.execute_raw(&format!(
+                        "CREATE TRIGGER ignore_shared_delete BEFORE DELETE ON {table} BEGIN SELECT RAISE(IGNORE); END",
+                    )).unwrap();
+                } else {
+                    conn.execute_raw(&format!("ALTER TABLE {table} RENAME TO private_original"))
+                        .unwrap();
+                    conn.execute_raw(&format!(
+                        "CREATE VIEW {table} AS SELECT * FROM private_original"
+                    ))
+                    .unwrap();
+                }
+                drop(conn);
+                let error = scrub_snapshot(&db, preset).unwrap_err();
+                assert!(matches!(error, ShareError::Validation { .. }));
+                assert!(error.to_string().contains(if ignored_delete {
+                    "was not cleared"
+                } else {
+                    "must be a table"
+                }));
+                let conn = Conn::open_file(db.display().to_string()).unwrap();
+                for (table, expected) in [
+                    ("message_recipients", 1),
+                    ("project_mailbox_deliveries", 1),
+                    ("project_mailbox_receipts", 2),
+                    ("idempotency_keys", 2),
+                    ("proof_gate_consumed_nonces", 1),
+                    ("inbox_delivery_events", 1),
+                ] {
+                    assert_eq!(
+                        count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}"))
+                            .unwrap(),
+                        expected,
+                        "rollback preset={preset:?}, table={table}"
+                    );
+                }
+                assert_eq!(message_text(&conn, "body_md"), "Hello world");
+                assert_eq!(
+                    message_text(&conn, "archive_metadata_json"),
+                    PRIVATE_ATTACHMENT
+                );
+                assert_eq!(
+                    serde_json::from_str::<Value>(&message_text(&conn, "recipients_json")).unwrap(),
+                    serde_json::json!({"to": ["TestAgent"], "cc": ["project:test"], "bcc": []})
+                );
+                assert_eq!(
+                    conn.query_sync("SELECT ack_required FROM messages WHERE id = 1", &[])
+                        .unwrap()[0]
+                        .get_named::<i64>("ack_required")
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.query_sync("SELECT human_key FROM projects WHERE id = 1", &[])
+                        .unwrap()[0]
+                        .get_named::<String>("human_key")
+                        .unwrap(),
+                    "/test"
+                );
+                let rows = conn
+                    .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                    .unwrap();
+                assert_eq!(
+                    rows[0].get_named::<String>("read_ts").unwrap(),
+                    "read-before"
+                );
+                assert_eq!(rows[0].get_named::<String>("ack_ts").unwrap(), "ack-before");
+                let rows = conn
+                    .query_sync(
+                        "SELECT read_ts, ack_ts FROM project_mailbox_receipts WHERE agent_id = 1",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), 17);
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), 19);
+            }
+        }
+    }
+
+    #[test]
     fn direct_scrubbing_clears_private_copies_but_archive_is_lossless() {
         for preset in [
             ScrubPreset::Standard,
@@ -1464,6 +2157,7 @@ mod tests {
                 ("idempotency_keys", 2),
                 ("proof_gate_consumed_nonces", 1),
                 ("inbox_delivery_events", 1),
+                ("inbox_delivery_cursor_state", 2),
             ] {
                 assert_eq!(
                     count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),

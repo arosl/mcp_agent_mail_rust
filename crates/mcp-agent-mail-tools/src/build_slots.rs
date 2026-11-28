@@ -7,6 +7,10 @@
 //! - Conflicts are detected by scanning active (non-expired) leases.
 //! - A per-slot filesystem lock serializes scan/resolve/write transactions.
 //!   Contention is retryable; unreadable lease state never means an empty slot.
+//! - Retired/deregistered identities cannot acquire or renew a lease. An
+//!   authorized inactive holder may still release its existing lease.
+//! - Renew/release update the files actually inspected, including all owned
+//!   active aliases left by older branch-keyed leases. Filenames are not owners.
 
 use fastmcp::prelude::*;
 use mcp_agent_mail_core::Config;
@@ -16,9 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::tool_util::{db_outcome_to_mcp_result, get_db_pool, legacy_tool_error, resolve_project};
+#[cfg(test)]
+use crate::tool_util::get_db_pool;
+use crate::tool_util::{
+    db_outcome_to_mcp_result, get_db_pool_for_request, legacy_tool_error, resolve_project,
+};
 
 static LEASE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+// Leases are small control records, like archived profiles and reservations.
+// Bound every reader and writer alike so a successful write remains readable.
+const MAX_BUILD_SLOT_LEASE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildSlotLease {
@@ -87,12 +98,9 @@ fn lease_path_for_holder(slot_path: &Path, agent_name: &str, _branch: Option<&st
 }
 
 fn lease_matches_holder(lease: &BuildSlotLease, agent_name: &str, _branch: Option<&str>) -> bool {
-    // A slot holds at most one active lease per agent (see
-    // `existing_agent_lease_path` and `collect_slot_conflicts`), so renew/
-    // release must match by agent identity only — the recorded branch on the
-    // lease can drift when the project's current branch changes after
-    // acquire, and strict equality would silently turn renew/release into
-    // no-ops.
+    // Branches can change after acquisition. Older branch-keyed files can
+    // also coexist, so renew/release must handle every matching stored lease
+    // rather than infer ownership or the current path from a branch name.
     lease.agent == agent_name
 }
 
@@ -109,51 +117,54 @@ fn existing_agent_lease_path(
     slot_path: &Path,
     agent_name: &str,
     branch: Option<&str>,
-) -> Option<PathBuf> {
+) -> std::io::Result<Option<PathBuf>> {
     let mut same_agent_paths = Vec::new();
-    let entries = std::fs::read_dir(slot_path).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let entries = match std::fs::read_dir(slot_path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(lease) = serde_json::from_str::<BuildSlotLease>(&text) else {
-            continue;
-        };
+        let lease = read_lease_json(&path)?;
         if lease.agent != agent_name {
             continue;
         }
         if lease.branch.as_deref() == branch {
-            return Some(path);
+            return Ok(Some(path));
         }
         same_agent_paths.push(path);
     }
-    if same_agent_paths.len() == 1 {
+    Ok(if same_agent_paths.len() == 1 {
         same_agent_paths.pop()
     } else {
         None
-    }
+    })
 }
 
-fn resolve_holder_lease_path(slot_path: &Path, agent_name: &str, branch: Option<&str>) -> PathBuf {
+fn resolve_holder_lease_path(
+    slot_path: &Path,
+    agent_name: &str,
+    branch: Option<&str>,
+) -> std::io::Result<PathBuf> {
     let preferred = lease_path_for_holder(slot_path, agent_name, branch);
     if preferred.exists() {
-        return preferred;
+        return Ok(preferred);
     }
 
     let legacy = legacy_lease_path_for_holder(slot_path, agent_name, branch);
     if legacy.exists() {
-        return legacy;
+        return Ok(legacy);
     }
 
-    if let Some(existing) = existing_agent_lease_path(slot_path, agent_name, branch) {
-        return existing;
+    if let Some(existing) = existing_agent_lease_path(slot_path, agent_name, branch)? {
+        return Ok(existing);
     }
 
-    preferred
+    Ok(preferred)
 }
 
 fn compute_branch(repo_path: &str) -> Option<String> {
@@ -162,10 +173,54 @@ fn compute_branch(repo_path: &str) -> Option<String> {
     head.shorthand().ok().map(str::to_string)
 }
 
+#[cfg(test)]
 fn read_active_leases(
     slot_path: &Path,
     now: chrono::DateTime<chrono::Utc>,
 ) -> std::io::Result<Vec<BuildSlotLease>> {
+    Ok(read_active_lease_entries(slot_path, now)?
+        .into_iter()
+        .map(|entry| entry.lease)
+        .collect())
+}
+
+#[derive(Debug)]
+struct ActiveSlotLease {
+    path: PathBuf,
+    lease: BuildSlotLease,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Never wait on a FIFO or follow a lease symlink while holding the slot lock.
+/// The shared opener verifies the opened handle, and the bounded read catches
+/// both oversized metadata and growth during reading. Invalid evidence is an
+/// error even when it might have described an expired or released lease.
+fn read_lease_json(path: &Path) -> std::io::Result<BuildSlotLease> {
+    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        path,
+        MAX_BUILD_SLOT_LEASE_BYTES,
+    )
+    .map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot read build slot lease {}: {error}", path.display()),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid build slot lease {}: {error}", path.display()),
+        )
+    })
+}
+
+/// Retain the exact path alongside the validated record. A second filename
+/// resolution can choose a stale preferred file instead of this active lease,
+/// or even a different holder's file. Callers keep the slot lock throughout.
+fn read_active_lease_entries(
+    slot_path: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> std::io::Result<Vec<ActiveSlotLease>> {
     let mut results = Vec::new();
     let entries = match std::fs::read_dir(slot_path) {
         Ok(entries) => entries,
@@ -177,55 +232,80 @@ fn read_active_leases(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).map_err(|error| {
-            std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        })?;
-        let lease: BuildSlotLease = serde_json::from_str(&text).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("invalid build slot lease {}: {error}", path.display()),
-            )
-        })?;
+        let lease = read_lease_json(&path)?;
         let exp = chrono::DateTime::parse_from_rfc3339(&lease.expires_ts).map_err(|error| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("invalid build slot expiry {}: {error}", path.display()),
             )
         })?;
-        if exp.with_timezone(&chrono::Utc) <= now {
+        let expires_at = exp.with_timezone(&chrono::Utc);
+        if expires_at <= now {
             // Lease expired. We do not delete the file here to prevent a TOCTOU race
             // where another agent just renewed it. The file will be overwritten on next acquire.
             continue;
         }
-        results.push(lease);
+        results.push(ActiveSlotLease {
+            path,
+            lease,
+            expires_at,
+        });
     }
+    results.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(results)
 }
 
-/// Hold one stable lock inode throughout a slot's read/modify/write operation.
-/// Never unlink the lock file: another process may already hold an open handle
-/// to it. File close releases the OS lock, including on errors and unwinding.
-/// `None` means the slot directory is absent and no creation was requested.
-fn try_lock_slot(slot_path: &Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
-    if create {
-        std::fs::create_dir_all(slot_path)?;
+/// Keep the no-follow directory and lock authority together. Holding a flock
+/// on a displaced inode does not serialize a peer that opens its replacement.
+/// Validate before publication and before returning a successful receipt.
+#[derive(Debug)]
+struct BuildSlotLock {
+    directory: mcp_agent_mail_core::journal_io::JournalDirectory,
+    file: std::fs::File,
+}
+
+impl BuildSlotLock {
+    fn validate(&self) -> std::io::Result<()> {
+        self.directory.validate_file(".slot.lock", &self.file)
     }
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(slot_path.join(".slot.lock"))
-    {
-        Ok(file) => file,
-        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
+}
+
+/// Hold one stable lock inode throughout a slot's read/modify/write operation.
+/// Neither a symlink nor a special file may stand in for the slot directory or
+/// lock. Never unlink the lock: another process may hold an open handle to it.
+/// File close releases the OS lock, including on errors and unwinding.
+/// `None` means the slot directory is absent and no creation was requested.
+fn try_lock_slot(slot_path: &Path, create: bool) -> std::io::Result<Option<BuildSlotLock>> {
+    let parent = slot_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = slot_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "build slot directory must have a Unicode final component",
+            )
+        })?;
+    let directory =
+        match mcp_agent_mail_core::journal_io::JournalDirectory::open(parent, name, create) {
+            Ok(directory) => directory,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+    let file = directory.open_file(
+        ".slot.lock",
+        mcp_agent_mail_core::journal_io::JournalFileMode::Lock,
+    )?;
     // Non-blocking: never park an async executor thread behind another process.
     fs2::FileExt::try_lock_exclusive(&file)?;
-    Ok(Some(file))
+    let guard = BuildSlotLock { directory, file };
+    guard.validate()?;
+    Ok(Some(guard))
 }
 
 fn slot_io_error(error: std::io::Error) -> McpError {
@@ -267,11 +347,39 @@ fn unique_tmp_lease_path(path: &Path) -> PathBuf {
 }
 
 fn write_lease_json(path: &Path, lease: &BuildSlotLease) -> std::io::Result<()> {
+    // Production callers hold the slot lock. A preferred or legacy filename
+    // is not ownership evidence, including for an expired or released lease.
+    // Refuse before staging so a failed acquisition preserves the incumbent.
+    match read_lease_json(path) {
+        Ok(existing) => {
+            if !lease_matches_holder(&existing, &lease.agent, lease.branch.as_deref()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "build slot lease {} belongs to another holder",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let text =
+        serde_json::to_string_pretty(lease).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if text.len() as u64 > MAX_BUILD_SLOT_LEASE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "build slot lease {} exceeds the {MAX_BUILD_SLOT_LEASE_BYTES}-byte limit",
+                path.display(),
+            ),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text =
-        serde_json::to_string_pretty(lease).map_err(|e| std::io::Error::other(e.to_string()))?;
 
     // Write atomically to prevent race conditions during read_active_leases
     let tmp_path = unique_tmp_lease_path(path);
@@ -295,16 +403,72 @@ fn compute_renewed_expiry(
     (std::cmp::max(now, current_expiry) + chrono::Duration::seconds(extend_seconds)).to_rfc3339()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SlotOperation {
+    Acquire,
+    Renew,
+    Release,
+}
+
+fn enforce_slot_lifecycle(
+    agent: &mcp_agent_mail_db::AgentRow,
+    deregistered_at: Option<i64>,
+    operation: SlotOperation,
+) -> McpResult<()> {
+    // Withdrawing existing work must remain possible after retirement. This
+    // function does not grant actor authority; the session check runs first.
+    if matches!(operation, SlotOperation::Release) {
+        return Ok(());
+    }
+    let (code, state) = if deregistered_at.is_some()
+        || mcp_agent_mail_db::models::task_description_uses_reserved_deregistered_prefix(
+            &agent.task_description,
+        ) {
+        // Imported Python tombstones need not also carry retired_at.
+        ("AGENT_DEREGISTERED", "deregistered")
+    } else if agent.retired_at.is_some() {
+        ("AGENT_RETIRED", "retired")
+    } else {
+        return Ok(());
+    };
+    let action = match operation {
+        SlotOperation::Acquire => "acquire",
+        SlotOperation::Renew => "renew",
+        SlotOperation::Release => "release",
+    };
+    Err(legacy_tool_error(
+        code,
+        format!(
+            "Agent '{}' is {state} and cannot {action} a build-slot lease. \
+             Use an active identity for new work; existing leases may still be released.",
+            agent.name,
+        ),
+        false,
+        serde_json::json!({
+            "agent": agent.name,
+            "project_id": agent.project_id,
+            "operation": action,
+            "retired_at": agent.retired_at,
+        }),
+    ))
+}
+
 async fn resolve_authorized_agent_name(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::pool::DbPool,
     project_id: i64,
     agent_name: &str,
+    operation: SlotOperation,
 ) -> McpResult<String> {
     let agent_name = mcp_agent_mail_core::models::normalize_agent_name(agent_name)
         .unwrap_or_else(|| agent_name.to_string());
-    let agent = match mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, project_id, &agent_name)
-        .await
+    let mut agent = match mcp_agent_mail_db::queries::get_agent(
+        ctx.cx(),
+        pool,
+        project_id,
+        &agent_name,
+    )
+    .await
     {
         asupersync::Outcome::Ok(agent) => agent,
         asupersync::Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }) => {
@@ -320,6 +484,28 @@ async fn resolve_authorized_agent_name(
         other => db_outcome_to_mcp_result(other)?,
     };
     crate::session_identity::authorize_actor(ctx, &agent, false, "manage build slots")?;
+    let deregistered_at = if !matches!(operation, SlotOperation::Release)
+        && let Some(agent_id) = agent.id
+    {
+        // Resolve the canonical identity as before, but never use its cached
+        // lifecycle to admit new filesystem work. Another process can retire
+        // it without invalidating this process's cache, and a permanent ledger
+        // entry is authoritative even when the profile has no tombstone text.
+        agent = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, agent_id).await,
+        )?;
+        db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::get_agent_deregistered_at(ctx.cx(), pool, agent_id).await,
+        )?
+    } else {
+        // Cleanup stays available to authorized inactive and trusted-local
+        // unregistered holders; it never admits new work.
+        None
+    };
+    // The database reads can yield; keep session authority and cancellation
+    // checks current for the refreshed identity before touching lease files.
+    crate::session_identity::authorize_actor(ctx, &agent, false, "manage build slots")?;
+    enforce_slot_lifecycle(&agent, deregistered_at, operation)?;
     Ok(agent.name)
 }
 
@@ -358,11 +544,17 @@ fn acquire_slot_lease(
     ttl: i64,
     is_exclusive: bool,
 ) -> std::io::Result<AcquireBuildSlotResponse> {
-    let _slot_lock = try_lock_slot(slot_path, true)?;
+    let slot_lock = try_lock_slot(slot_path, true)?
+        .ok_or_else(|| std::io::Error::other("build slot directory was not created"))?;
     let now = chrono::Utc::now();
-    let active = read_active_leases(slot_path, now)?;
-    let conflicts = collect_slot_conflicts(active, agent_name, branch.as_deref(), is_exclusive);
-    let lease_path = resolve_holder_lease_path(slot_path, agent_name, branch.as_deref());
+    let active = read_active_lease_entries(slot_path, now)?;
+    let conflicts = collect_slot_conflicts(
+        active.iter().map(|entry| entry.lease.clone()).collect(),
+        agent_name,
+        branch.as_deref(),
+        is_exclusive,
+    );
+    let lease_path = resolve_holder_lease_path(slot_path, agent_name, branch.as_deref())?;
     let granted = BuildSlotLease {
         slot: slot.to_string(),
         agent: agent_name.to_string(),
@@ -372,7 +564,25 @@ fn acquire_slot_lease(
         expires_ts: (now + chrono::Duration::seconds(ttl)).to_rfc3339(),
         released_ts: None,
     };
+    slot_lock.validate()?;
     write_lease_json(&lease_path, &granted)?;
+    // Branch-keyed versions could leave several files for one logical holder.
+    // Reacquiring replaces that holder's mode and expiry, so an older exclusive
+    // alias must not continue conflicting after a successful shared acquisition.
+    // Publish the replacement first: an interrupted cleanup keeps conservative
+    // coverage, returns an error, and a retry can finish the remaining aliases.
+    for mut entry in active {
+        if entry.path == lease_path
+            || !lease_matches_holder(&entry.lease, agent_name, granted.branch.as_deref())
+            || entry.lease.released_ts.is_some()
+        {
+            continue;
+        }
+        entry.lease.released_ts = Some(granted.acquired_ts.clone());
+        slot_lock.validate()?;
+        write_lease_json(&entry.path, &entry.lease)?;
+    }
+    slot_lock.validate()?;
     Ok(AcquireBuildSlotResponse { granted, conflicts })
 }
 
@@ -386,25 +596,34 @@ fn renew_slot_lease(
         renewed: false,
         expires_ts: String::new(),
     };
-    let Some(_slot_lock) = try_lock_slot(slot_path, false)? else {
+    let Some(slot_lock) = try_lock_slot(slot_path, false)? else {
         return Ok(missing);
     };
     let now = chrono::Utc::now();
-    let active = read_active_leases(slot_path, now)?;
-    for mut current in active {
-        if lease_matches_holder(&current, agent_name, branch) && current.released_ts.is_none() {
-            let lease_path =
-                resolve_holder_lease_path(slot_path, &current.agent, current.branch.as_deref());
-            let new_exp = compute_renewed_expiry(now, &current.expires_ts, extend);
-            current.expires_ts.clone_from(&new_exp);
-            write_lease_json(&lease_path, &current)?;
-            return Ok(RenewBuildSlotResponse {
-                renewed: true,
-                expires_ts: new_exp,
-            });
-        }
+    let owned: Vec<_> = read_active_lease_entries(slot_path, now)?
+        .into_iter()
+        .filter(|entry| {
+            lease_matches_holder(&entry.lease, agent_name, branch)
+                && entry.lease.released_ts.is_none()
+        })
+        .collect();
+    let Some(latest) = owned.iter().map(|entry| entry.expires_at).max() else {
+        slot_lock.validate()?;
+        return Ok(missing);
+    };
+    // One response expiry must describe every active alias. Extend from the
+    // latest existing expiry, never shorten a longer-lived owned lease.
+    let new_exp = compute_renewed_expiry(now, &latest.to_rfc3339(), extend);
+    for mut entry in owned {
+        entry.lease.expires_ts.clone_from(&new_exp);
+        slot_lock.validate()?;
+        write_lease_json(&entry.path, &entry.lease)?;
     }
-    Ok(missing)
+    slot_lock.validate()?;
+    Ok(RenewBuildSlotResponse {
+        renewed: true,
+        expires_ts: new_exp,
+    })
 }
 
 fn release_slot_lease(
@@ -416,31 +635,38 @@ fn release_slot_lease(
         released: false,
         released_at: String::new(),
     };
-    let Some(_slot_lock) = try_lock_slot(slot_path, false)? else {
+    let Some(slot_lock) = try_lock_slot(slot_path, false)? else {
         return Ok(missing);
     };
     let now = chrono::Utc::now();
-    let active = read_active_leases(slot_path, now)?;
-    for mut lease in active {
-        if lease_matches_holder(&lease, agent_name, branch) {
-            if let Some(existing_release) = lease.released_ts {
-                return Ok(ReleaseBuildSlotResponse {
-                    released: true,
-                    released_at: existing_release,
-                });
-            }
-            let lease_path =
-                resolve_holder_lease_path(slot_path, &lease.agent, lease.branch.as_deref());
-            let released_at = now.to_rfc3339();
-            lease.released_ts = Some(released_at.clone());
-            write_lease_json(&lease_path, &lease)?;
-            return Ok(ReleaseBuildSlotResponse {
-                released: true,
-                released_at,
-            });
+    let active = read_active_lease_entries(slot_path, now)?;
+    let released_now = now.to_rfc3339();
+    let mut response = missing;
+    for mut entry in active {
+        if !lease_matches_holder(&entry.lease, agent_name, branch) {
+            continue;
+        }
+        let released_at = if let Some(existing) = &entry.lease.released_ts {
+            existing.clone()
+        } else {
+            entry.lease.released_ts = Some(released_now.clone());
+            slot_lock.validate()?;
+            write_lease_json(&entry.path, &entry.lease)?;
+            released_now.clone()
+        };
+        // A previously released alias must not short-circuit a remaining
+        // active one after an interrupted release. Only successful completion
+        // of the whole inventory reports success; an I/O error can leave a
+        // released prefix for the next retry, never an invented rollback.
+        response.released = true;
+        // Choose a deterministic recorded marker without rewriting old ones.
+        // Repeating a completed release returns the same marker, not "now".
+        if released_at > response.released_at {
+            response.released_at = released_at;
         }
     }
-    Ok(missing)
+    slot_lock.validate()?;
+    Ok(response)
 }
 
 fn worktrees_required() -> McpError {
@@ -472,10 +698,12 @@ pub async fn acquire_build_slot(
         return Err(worktrees_required());
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
-    let agent_name = resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name).await?;
+    let agent_name =
+        resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name, SlotOperation::Acquire)
+            .await?;
     let ttl = ttl_seconds.map_or(3600, |t| t.clamp(60, 31_536_000)); // 1 hour default
     let branch = compute_branch(&project.human_key);
     let project_root = project_archive_root(config, &project.slug);
@@ -510,10 +738,12 @@ pub async fn renew_build_slot(
         return Err(worktrees_required());
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
-    let agent_name = resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name).await?;
+    let agent_name =
+        resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name, SlotOperation::Renew)
+            .await?;
     let extend = extend_seconds.map_or(1800, |t| t.clamp(60, 31_536_000)); // 30 minutes default
     let branch = compute_branch(&project.human_key);
     let project_root = project_archive_root(config, &project.slug);
@@ -542,10 +772,12 @@ pub async fn release_build_slot(
         return Err(worktrees_required());
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
-    let agent_name = resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name).await?;
+    let agent_name =
+        resolve_authorized_agent_name(ctx, &pool, project_id, &agent_name, SlotOperation::Release)
+            .await?;
     let branch = compute_branch(&project.human_key);
     let project_root = project_archive_root(config, &project.slug);
     let slot_path = slot_dir(&project_root, &slot);
@@ -694,7 +926,8 @@ mod tests {
             legacy_lease_path_for_holder(slot_dir.path(), "BlueLake", Some("feature/x"));
         std::fs::write(&legacy_path, "{}").unwrap();
 
-        let resolved = resolve_holder_lease_path(slot_dir.path(), "BlueLake", Some("feature/x"));
+        let resolved =
+            resolve_holder_lease_path(slot_dir.path(), "BlueLake", Some("feature/x")).unwrap();
         assert_eq!(resolved, legacy_path);
     }
 
@@ -705,7 +938,8 @@ mod tests {
         let lease = make_lease("BlueLake", Some("main"), true);
         std::fs::write(&existing_path, serde_json::to_string(&lease).unwrap()).unwrap();
 
-        let resolved = resolve_holder_lease_path(slot_dir.path(), "BlueLake", Some("feature/x"));
+        let resolved =
+            resolve_holder_lease_path(slot_dir.path(), "BlueLake", Some("feature/x")).unwrap();
         assert_eq!(resolved, existing_path);
     }
 
@@ -1060,6 +1294,174 @@ mod tests {
         let _second = try_lock_slot(&dir.path().join("second"), true).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn linked_slot_locks_refuse_all_mutations_without_touching_foreign_authority() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for hard_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let slot = dir.path().join("slot");
+            let owned = lease_path_for_holder(&slot, "BlueLake", None);
+            write_lease_json(&owned, &make_lease("BlueLake", None, true)).unwrap();
+            let before = std::fs::read(&owned).unwrap();
+            let target = dir.path().join("foreign-lock");
+            std::fs::write(&target, b"foreign lock evidence").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let linked = slot.join(".slot.lock");
+            if hard_link {
+                std::fs::hard_link(&target, &linked).unwrap();
+            } else {
+                std::os::unix::fs::symlink(&target, &linked).unwrap();
+            }
+
+            assert!(try_lock_slot(&slot, true).is_err());
+            assert!(acquire_slot_lease(&slot, "slot-a", "GreenPeak", None, 3600, true).is_err());
+            assert!(renew_slot_lease(&slot, "BlueLake", None, 600).is_err());
+            assert!(release_slot_lease(&slot, "BlueLake", None).is_err());
+            assert_eq!(std::fs::read(&owned).unwrap(), before);
+            assert!(!lease_path_for_holder(&slot, "GreenPeak", None).exists());
+            assert_eq!(std::fs::read(&target).unwrap(), b"foreign lock evidence");
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "refusing an aliased lock must not chmod its foreign target"
+            );
+            if !hard_link {
+                assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_slot_directory_refuses_all_mutations_without_entering_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("foreign-slot");
+        acquire_slot_lease(&target, "slot-a", "BlueLake", None, 3600, true).unwrap();
+        let owned = lease_path_for_holder(&target, "BlueLake", None);
+        let before = std::fs::read(&owned).unwrap();
+        let linked = dir.path().join("slot");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        assert!(acquire_slot_lease(&linked, "slot-a", "GreenPeak", None, 3600, true).is_err());
+        assert!(renew_slot_lease(&linked, "BlueLake", None, 600).is_err());
+        assert!(release_slot_lease(&linked, "BlueLake", None).is_err());
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+        assert!(!lease_path_for_holder(&target, "GreenPeak", None).exists());
+        assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+
+        let dangling = dir.path().join("dangling-slot");
+        let missing = dir.path().join("must-stay-absent");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(acquire_slot_lease(&dangling, "slot-a", "GreenPeak", None, 3600, true).is_err());
+        assert!(renew_slot_lease(&dangling, "BlueLake", None, 600).is_err());
+        assert!(release_slot_lease(&dangling, "BlueLake", None).is_err());
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_link(&dangling).unwrap(), missing);
+    }
+
+    #[test]
+    fn directory_slot_lock_refuses_all_mutations_without_changing_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = lease_path_for_holder(dir.path(), "BlueLake", None);
+        write_lease_json(&owned, &make_lease("BlueLake", None, true)).unwrap();
+        let before = std::fs::read(&owned).unwrap();
+        std::fs::create_dir(dir.path().join(".slot.lock")).unwrap();
+
+        assert!(acquire_slot_lease(dir.path(), "slot-a", "GreenPeak", None, 3600, true).is_err());
+        assert!(renew_slot_lease(dir.path(), "BlueLake", None, 600).is_err());
+        assert!(release_slot_lease(dir.path(), "BlueLake", None).is_err());
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+        assert!(!lease_path_for_holder(dir.path(), "GreenPeak", None).exists());
+        assert!(dir.path().join(".slot.lock").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_lock_fifo_is_rejected_without_waiting_for_a_peer() {
+        const CHILD_SLOT: &str = "MCP_AGENT_MAIL_SLOT_LOCK_FIFO_TEST_PATH";
+        const TEST: &str =
+            "build_slots::tests::slot_lock_fifo_is_rejected_without_waiting_for_a_peer";
+        const WITNESS: &str = "build-slot-lock-fifo-refused";
+
+        if let Some(path) = std::env::var_os(CHILD_SLOT) {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                eprintln!("build-slot lock waited on a writerless FIFO");
+                std::process::exit(3);
+            });
+            let slot = Path::new(&path);
+            assert!(try_lock_slot(slot, false).is_err());
+            assert!(acquire_slot_lease(slot, "slot-a", "GreenPeak", None, 3600, true).is_err());
+            assert!(renew_slot_lease(slot, "BlueLake", None, 600).is_err());
+            assert!(release_slot_lease(slot, "BlueLake", None).is_err());
+            println!("{WITNESS}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let owned = lease_path_for_holder(dir.path(), "BlueLake", None);
+        write_lease_json(&owned, &make_lease("BlueLake", None, true)).unwrap();
+        let before = std::fs::read(&owned).unwrap();
+        let fifo = dir.path().join(".slot.lock");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .expect("create real writerless lock FIFO")
+                .success()
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_SLOT, dir.path())
+            .current_dir(dir.path())
+            .output()
+            .expect("run bounded build-slot lock child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains(WITNESS)
+                && stdout.contains("test result: ok. 1 passed;"),
+            "child must pass exactly one test: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+        assert!(!lease_path_for_holder(dir.path(), "GreenPeak", None).exists());
+        use std::os::unix::fs::FileTypeExt as _;
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slot_guard_detects_replaced_lock_and_directory_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        let guard = try_lock_slot(&slot, true).unwrap().unwrap();
+        guard.validate().unwrap();
+        std::fs::rename(slot.join(".slot.lock"), dir.path().join("retained-lock")).unwrap();
+        std::fs::write(slot.join(".slot.lock"), b"replacement").unwrap();
+        assert!(guard.validate().is_err());
+        let replacement = try_lock_slot(&slot, false).unwrap().unwrap();
+        replacement.validate().unwrap();
+
+        std::fs::rename(&slot, dir.path().join("retained-slot")).unwrap();
+        let current = try_lock_slot(&slot, true).unwrap().unwrap();
+        assert!(guard.validate().is_err());
+        assert!(replacement.validate().is_err());
+        current.validate().unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("retained-slot/.slot.lock")).unwrap(),
+            b"replacement"
+        );
+    }
+
     #[test]
     fn missing_slot_renew_and_release_do_not_create_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -1123,6 +1525,119 @@ mod tests {
     }
 
     #[test]
+    fn acquisition_preserves_foreign_owners_at_preferred_and_legacy_paths() {
+        for legacy in [false, true] {
+            for state in ["active", "expired", "released"] {
+                let dir = tempfile::tempdir().unwrap();
+                let occupied = if legacy {
+                    legacy_lease_path_for_holder(dir.path(), "BlueLake", Some("main"))
+                } else {
+                    lease_path_for_holder(dir.path(), "BlueLake", Some("main"))
+                };
+                let mut incumbent = make_lease("GreenPeak", Some("main"), true);
+                if state == "expired" {
+                    incumbent.expires_ts =
+                        (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+                } else if state == "released" {
+                    incumbent.released_ts = Some(chrono::Utc::now().to_rfc3339());
+                }
+                let original = serde_json::to_vec(&incumbent).unwrap();
+                std::fs::write(&occupied, &original).unwrap();
+
+                let error = acquire_slot_lease(
+                    dir.path(),
+                    "slot-a",
+                    "BlueLake",
+                    Some("main".to_string()),
+                    3600,
+                    true,
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(std::fs::read(&occupied).unwrap(), original);
+                assert_eq!(
+                    std::fs::read_dir(dir.path())
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| {
+                            path.extension().and_then(|ext| ext.to_str()) == Some("json")
+                        })
+                        .count(),
+                    1,
+                    "failed acquisition must not publish another lease"
+                );
+                let lock = try_lock_slot(dir.path(), false).unwrap().unwrap();
+                drop(lock);
+
+                // Ordinary acquisition still succeeds and sees the preserved
+                // incumbent whenever it remains active and unreleased.
+                let next =
+                    acquire_slot_lease(dir.path(), "slot-a", "RedStone", None, 3600, true).unwrap();
+                if state == "active" {
+                    assert_eq!(next.conflicts.len(), 1);
+                    assert_eq!(next.conflicts[0].agent, "GreenPeak");
+                } else {
+                    assert!(next.conflicts.is_empty());
+                }
+                assert_eq!(std::fs::read(&occupied).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn acquisition_can_replace_its_own_released_lease_after_a_branch_change() {
+        let dir = tempfile::tempdir().unwrap();
+        acquire_slot_lease(
+            dir.path(),
+            "slot-a",
+            "BlueLake",
+            Some("main".to_string()),
+            3600,
+            true,
+        )
+        .unwrap();
+        assert!(
+            release_slot_lease(dir.path(), "BlueLake", None)
+                .unwrap()
+                .released
+        );
+        let result = acquire_slot_lease(
+            dir.path(),
+            "slot-a",
+            "BlueLake",
+            Some("feature".to_string()),
+            7200,
+            false,
+        )
+        .unwrap();
+        assert!(result.conflicts.is_empty());
+        let stored = stored_lease(&lease_path_for_holder(dir.path(), "BlueLake", None));
+        assert_eq!(stored.agent, "BlueLake");
+        assert_eq!(stored.branch.as_deref(), Some("feature"));
+        assert_eq!(stored.expires_ts, result.granted.expires_ts);
+        assert!(stored.released_ts.is_none());
+        assert!(!stored.exclusive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquisition_preserves_a_linked_destination_and_its_foreign_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        std::fs::create_dir(&slot).unwrap();
+        let target = dir.path().join("foreign.json");
+        let original = serde_json::to_vec(&make_lease("GreenPeak", None, true)).unwrap();
+        std::fs::write(&target, &original).unwrap();
+        let linked = lease_path_for_holder(&slot, "BlueLake", None);
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        assert!(acquire_slot_lease(&slot, "slot-a", "BlueLake", None, 3600, true).is_err());
+        assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        let _lock = try_lock_slot(&slot, false).unwrap().unwrap();
+    }
+
+    #[test]
     fn renewal_after_release_does_not_resurrect_lease() {
         let dir = tempfile::tempdir().unwrap();
         acquire_slot_lease(
@@ -1167,6 +1682,190 @@ mod tests {
     }
 
     #[test]
+    fn lease_reader_accepts_bounded_extensions_and_the_exact_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lease.json");
+        let mut value =
+            serde_json::to_value(make_lease("BlueLake", Some("fêature"), true)).unwrap();
+        value["extension"] = serde_json::json!({"description": "保留"});
+        let mut bytes = serde_json::to_vec(&value).unwrap();
+        bytes.resize(usize::try_from(MAX_BUILD_SLOT_LEASE_BYTES).unwrap(), b' ');
+        std::fs::write(&path, &bytes).unwrap();
+
+        let lease = read_lease_json(&path).unwrap();
+        assert_eq!(lease.agent, "BlueLake");
+        assert_eq!(lease.branch.as_deref(), Some("fêature"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let error = read_lease_json(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("lease.json"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn invalid_or_oversized_evidence_blocks_acquire_renew_release_and_resolution() {
+        for invalid in ["json", "utf8", "expired-oversize", "released-oversize"] {
+            let dir = tempfile::tempdir().unwrap();
+            acquire_slot_lease(dir.path(), "slot-a", "BlueLake", None, 3600, true).unwrap();
+            let owned = lease_path_for_holder(dir.path(), "BlueLake", None);
+            let before = std::fs::read(&owned).unwrap();
+            let obstacle = dir.path().join("unknown-lease.json");
+            let bytes = match invalid {
+                "json" => b"{ invalid".to_vec(),
+                "utf8" => vec![0xff, 0xfe],
+                _ => {
+                    let mut value = serde_json::to_value(make_lease("RedFox", None, true)).unwrap();
+                    if invalid == "expired-oversize" {
+                        value["expires_ts"] = serde_json::json!("2020-01-01T00:00:00Z");
+                    } else {
+                        value["released_ts"] = serde_json::json!("2020-01-01T00:00:00Z");
+                    }
+                    value["extension"] = serde_json::json!(
+                        "x".repeat(usize::try_from(MAX_BUILD_SLOT_LEASE_BYTES).unwrap())
+                    );
+                    serde_json::to_vec(&value).unwrap()
+                }
+            };
+            std::fs::write(&obstacle, &bytes).unwrap();
+
+            assert!(
+                acquire_slot_lease(dir.path(), "slot-a", "GreenPeak", None, 3600, true).is_err()
+            );
+            assert!(renew_slot_lease(dir.path(), "BlueLake", None, 600).is_err());
+            assert!(release_slot_lease(dir.path(), "BlueLake", None).is_err());
+            assert!(resolve_holder_lease_path(dir.path(), "GreenPeak", None).is_err());
+            assert!(write_lease_json(&obstacle, &make_lease("RedFox", None, true)).is_err());
+            assert_eq!(std::fs::read(&owned).unwrap(), before, "case {invalid}");
+            assert_eq!(std::fs::read(&obstacle).unwrap(), bytes, "case {invalid}");
+            assert!(!lease_path_for_holder(dir.path(), "GreenPeak", None).exists());
+            let _lock = try_lock_slot(dir.path(), false).unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn oversized_publication_preserves_incumbent_and_does_not_stage_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        acquire_slot_lease(dir.path(), "slot-a", "BlueLake", None, 3600, true).unwrap();
+        let _lock = try_lock_slot(dir.path(), false).unwrap().unwrap();
+        let path = lease_path_for_holder(dir.path(), "BlueLake", None);
+        let before = std::fs::read(&path).unwrap();
+        let mut lease = read_lease_json(&path).unwrap();
+        lease.branch = Some("x".repeat(usize::try_from(MAX_BUILD_SLOT_LEASE_BYTES).unwrap()));
+
+        let error = write_lease_json(&path, &lease).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let absent_parent = dir.path().join("not-created");
+        assert!(write_lease_json(&absent_parent.join("lease.json"), &lease).is_err());
+        assert!(!absent_parent.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_lease_evidence_blocks_every_mutation_and_preserves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        acquire_slot_lease(&slot, "slot-a", "BlueLake", None, 3600, true).unwrap();
+        let owned = lease_path_for_holder(&slot, "BlueLake", None);
+        let before = std::fs::read(&owned).unwrap();
+        let target = dir.path().join("foreign.json");
+        let contents = serde_json::to_vec(&make_lease("RedFox", None, true)).unwrap();
+        std::fs::write(&target, &contents).unwrap();
+        let linked = slot.join("linked.json");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        assert!(acquire_slot_lease(&slot, "slot-a", "GreenPeak", None, 3600, true).is_err());
+        assert!(renew_slot_lease(&slot, "BlueLake", None, 600).is_err());
+        assert!(release_slot_lease(&slot, "BlueLake", None).is_err());
+        assert!(resolve_holder_lease_path(&slot, "GreenPeak", None).is_err());
+        assert!(write_lease_json(&linked, &make_lease("RedFox", None, true)).is_err());
+        assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+        assert_eq!(std::fs::read(&target).unwrap(), contents);
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+        assert!(!lease_path_for_holder(&slot, "GreenPeak", None).exists());
+        let _lock = try_lock_slot(&slot, false).unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_slot_operations_reject_fifo_without_waiting_for_a_writer() {
+        const CHILD_PATH: &str = "MCP_AGENT_MAIL_SLOT_FIFO_TEST_PATH";
+        const CHILD_OPERATION: &str = "MCP_AGENT_MAIL_SLOT_FIFO_TEST_OPERATION";
+        const TEST: &str =
+            "build_slots::tests::build_slot_operations_reject_fifo_without_waiting_for_a_writer";
+        const WITNESS: &str = "build-slot-fifo-refused";
+
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            // The regression used to block in open while holding the slot
+            // flock. Bound only this private child, never the test runner.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                eprintln!("build-slot operation waited on a writerless FIFO");
+                std::process::exit(3);
+            });
+            let slot = Path::new(&path).parent().unwrap();
+            let operation = std::env::var(CHILD_OPERATION).unwrap();
+            let result = match operation.as_str() {
+                "acquire" => {
+                    acquire_slot_lease(slot, "slot-a", "GreenPeak", None, 3600, true).map(|_| ())
+                }
+                "renew" => renew_slot_lease(slot, "BlueLake", None, 600).map(|_| ()),
+                "release" => release_slot_lease(slot, "BlueLake", None).map(|_| ()),
+                "write" => write_lease_json(Path::new(&path), &make_lease("RedFox", None, true)),
+                _ => panic!("unexpected FIFO test operation"),
+            };
+            assert!(result.is_err(), "writerless FIFO must be refused");
+            let _lock = try_lock_slot(slot, false).unwrap().unwrap();
+            println!("{WITNESS}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        acquire_slot_lease(dir.path(), "slot-a", "BlueLake", None, 3600, true).unwrap();
+        let owned = lease_path_for_holder(dir.path(), "BlueLake", None);
+        let before = std::fs::read(&owned).unwrap();
+        let fifo = dir.path().join("blocked.json");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .expect("create real writerless FIFO")
+                .success()
+        );
+        for operation in ["acquire", "renew", "release", "write"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD_PATH, &fifo)
+                .env(CHILD_OPERATION, operation)
+                .current_dir(dir.path())
+                .output()
+                .expect("run private bounded build-slot child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success()
+                    && stdout.contains(WITNESS)
+                    && stdout.contains("test result: ok. 1 passed;"),
+                "{operation} child must pass exactly one test: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read(&owned).unwrap(), before);
+            assert!(!lease_path_for_holder(dir.path(), "GreenPeak", None).exists());
+        }
+        use std::os::unix::fs::FileTypeExt as _;
+        assert!(
+            std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+    }
+
+    #[test]
     fn directory_read_failure_is_not_an_empty_slot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-a-directory");
@@ -1188,5 +1887,871 @@ mod tests {
         let data = invalid.data.as_ref().unwrap();
         assert_eq!(data["error"]["type"], "BUILD_SLOT_STATE_INVALID");
         assert_eq!(data["error"]["recoverable"], false);
+    }
+
+    #[test]
+    fn lifecycle_admission_preserves_release_and_checks_imported_tombstones() {
+        let mut agent = mcp_agent_mail_db::AgentRow {
+            id: Some(81),
+            project_id: 71,
+            name: "BlueLake".into(),
+            ..Default::default()
+        };
+        for operation in [
+            SlotOperation::Acquire,
+            SlotOperation::Renew,
+            SlotOperation::Release,
+        ] {
+            enforce_slot_lifecycle(&agent, None, operation).unwrap();
+        }
+        agent.retired_at = Some(5_000_000);
+        for operation in [SlotOperation::Acquire, SlotOperation::Renew] {
+            let error = enforce_slot_lifecycle(&agent, None, operation).unwrap_err();
+            assert_eq!(crate::tool_error_code(&error), Some("AGENT_RETIRED"));
+        }
+        enforce_slot_lifecycle(&agent, None, SlotOperation::Release).unwrap();
+        for retired_at in [None, Some(5_000_000)] {
+            agent.retired_at = retired_at;
+            agent.task_description =
+                "[DEREGISTERED at 2026-10-01 00:00:00] imported identity".into();
+            for operation in [SlotOperation::Acquire, SlotOperation::Renew] {
+                let error = enforce_slot_lifecycle(&agent, None, operation).unwrap_err();
+                assert_eq!(crate::tool_error_code(&error), Some("AGENT_DEREGISTERED"));
+            }
+            enforce_slot_lifecycle(&agent, None, SlotOperation::Release).unwrap();
+        }
+    }
+
+    fn stored_lease(path: &Path) -> BuildSlotLease {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn reacquisition_replaces_every_active_alias_with_one_current_holder() {
+        for branch in ["one", "new-branch"] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = legacy_lease_path_for_holder(dir.path(), "BlueLake", Some("one"));
+            let second = legacy_lease_path_for_holder(dir.path(), "BlueLake", Some("two"));
+            write_lease_json(&first, &make_lease("BlueLake", Some("one"), true)).unwrap();
+            write_lease_json(&second, &make_lease("BlueLake", Some("two"), true)).unwrap();
+            let expired_path = dir.path().join("expired.json");
+            let mut expired = make_lease("BlueLake", Some("expired"), true);
+            expired.expires_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+            write_lease_json(&expired_path, &expired).unwrap();
+            let released_path = dir.path().join("released.json");
+            let mut released = make_lease("BlueLake", Some("released"), true);
+            released.released_ts = Some("2000-01-01T00:00:00+00:00".into());
+            write_lease_json(&released_path, &released).unwrap();
+            let peer_path = dir.path().join("peer.json");
+            write_lease_json(&peer_path, &make_lease("RedStone", None, false)).unwrap();
+            let preserved: Vec<_> = [&expired_path, &released_path, &peer_path]
+                .into_iter()
+                .map(|path| (path, std::fs::read(path).unwrap()))
+                .collect();
+
+            let result = acquire_slot_lease(
+                dir.path(),
+                "slot-a",
+                "BlueLake",
+                Some(branch.into()),
+                60,
+                false,
+            )
+            .unwrap();
+
+            assert!(result.conflicts.is_empty());
+            let selected = if branch == "one" {
+                first.clone()
+            } else {
+                lease_path_for_holder(dir.path(), "BlueLake", None)
+            };
+            let current = stored_lease(&selected);
+            assert!(!current.exclusive);
+            assert_eq!(current.branch.as_deref(), Some(branch));
+            assert_eq!(current.expires_ts, result.granted.expires_ts);
+            assert!(current.released_ts.is_none());
+            for path in [&first, &second] {
+                if path != &selected {
+                    let alias = stored_lease(path);
+                    assert!(alias.exclusive, "retain the superseded lease's history");
+                    assert_eq!(alias.released_ts, Some(result.granted.acquired_ts.clone()));
+                }
+            }
+            for (path, bytes) in preserved {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            }
+            let next =
+                acquire_slot_lease(dir.path(), "slot-a", "GreenPeak", None, 3600, false).unwrap();
+            assert!(
+                next.conflicts.is_empty(),
+                "superseded exclusive aliases must not block a shared peer"
+            );
+
+            // The new lease remains authoritative if the same holder switches
+            // back to exclusive; only one current conflict may be reported.
+            acquire_slot_lease(
+                dir.path(),
+                "slot-a",
+                "BlueLake",
+                Some("another-branch".into()),
+                3600,
+                true,
+            )
+            .unwrap();
+            let next =
+                acquire_slot_lease(dir.path(), "slot-a", "GreenPeak", None, 3600, false).unwrap();
+            assert_eq!(next.conflicts.len(), 1);
+            assert_eq!(next.conflicts[0].agent, "BlueLake");
+            assert_eq!(next.conflicts[0].branch.as_deref(), Some("another-branch"));
+        }
+    }
+
+    #[test]
+    fn reacquisition_preserves_aliases_when_inventory_or_destination_is_invalid() {
+        for invalid in ["inventory", "destination"] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("one.json");
+            let second = dir.path().join("two.json");
+            write_lease_json(&first, &make_lease("BlueLake", Some("one"), true)).unwrap();
+            write_lease_json(&second, &make_lease("BlueLake", Some("two"), true)).unwrap();
+            let destination = lease_path_for_holder(dir.path(), "BlueLake", None);
+            let obstacle = if invalid == "inventory" {
+                let path = dir.path().join("invalid.json");
+                std::fs::write(&path, "{ interrupted lease").unwrap();
+                path
+            } else {
+                write_lease_json(&destination, &make_lease("GreenPeak", None, true)).unwrap();
+                destination.clone()
+            };
+            let preserved: Vec<_> = [&first, &second, &obstacle]
+                .into_iter()
+                .map(|path| (path, std::fs::read(path).unwrap()))
+                .collect();
+
+            let error = acquire_slot_lease(
+                dir.path(),
+                "slot-a",
+                "BlueLake",
+                Some("new-branch".into()),
+                3600,
+                false,
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            for (path, bytes) in preserved {
+                assert_eq!(std::fs::read(path).unwrap(), bytes, "case {invalid}");
+            }
+            if invalid == "inventory" {
+                assert!(!destination.exists());
+            }
+            let _lock = try_lock_slot(dir.path(), false).unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn renewal_updates_active_alias_not_expired_preferred_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = lease_path_for_holder(dir.path(), "BlueLake", None);
+        let alias = legacy_lease_path_for_holder(dir.path(), "BlueLake", Some("old-branch"));
+        let mut expired = make_lease("BlueLake", Some("main"), true);
+        expired.expires_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        write_lease_json(&preferred, &expired).unwrap();
+        let untouched = std::fs::read(&preferred).unwrap();
+        let active = make_lease("BlueLake", Some("old-branch"), true);
+        let expected = compute_renewed_expiry(chrono::Utc::now(), &active.expires_ts, 600);
+        write_lease_json(&alias, &active).unwrap();
+
+        let result = renew_slot_lease(dir.path(), "BlueLake", Some("new-branch"), 600).unwrap();
+
+        assert!(result.renewed);
+        assert_eq!(result.expires_ts, expected);
+        assert_eq!(stored_lease(&alias).expires_ts, expected);
+        assert_eq!(stored_lease(&alias).branch, active.branch);
+        assert_eq!(std::fs::read(&preferred).unwrap(), untouched);
+    }
+
+    #[test]
+    fn release_updates_active_alias_and_removes_its_advisory_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = lease_path_for_holder(dir.path(), "BlueLake", None);
+        let alias = legacy_lease_path_for_holder(dir.path(), "BlueLake", Some("old-branch"));
+        let mut expired = make_lease("BlueLake", None, true);
+        expired.expires_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        write_lease_json(&preferred, &expired).unwrap();
+        let untouched = std::fs::read(&preferred).unwrap();
+        write_lease_json(&alias, &make_lease("BlueLake", Some("old-branch"), true)).unwrap();
+
+        let result = release_slot_lease(dir.path(), "BlueLake", Some("new-branch")).unwrap();
+
+        assert!(result.released);
+        assert_eq!(stored_lease(&alias).released_ts, Some(result.released_at));
+        assert_eq!(std::fs::read(&preferred).unwrap(), untouched);
+        let next = acquire_slot_lease(dir.path(), "slot-a", "GreenPeak", None, 3600, true).unwrap();
+        assert!(
+            next.conflicts.is_empty(),
+            "released legacy lease still blocks another holder"
+        );
+    }
+
+    #[test]
+    fn release_settles_every_owned_alias_and_preserves_other_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("branch-one.json");
+        let second = dir.path().join("branch-two.json");
+        let peer = dir.path().join("peer.json");
+        write_lease_json(&first, &make_lease("BlueLake", Some("one"), true)).unwrap();
+        write_lease_json(&second, &make_lease("BlueLake", Some("two"), false)).unwrap();
+        write_lease_json(&peer, &make_lease("GreenPeak", None, true)).unwrap();
+        let peer_before = std::fs::read(&peer).unwrap();
+
+        let result = release_slot_lease(dir.path(), "BlueLake", Some("three")).unwrap();
+
+        assert!(result.released);
+        for path in [&first, &second] {
+            assert_eq!(
+                stored_lease(path).released_ts.as_deref(),
+                Some(result.released_at.as_str())
+            );
+        }
+        assert_eq!(std::fs::read(&peer).unwrap(), peer_before);
+        let first_after = std::fs::read(&first).unwrap();
+        let second_after = std::fs::read(&second).unwrap();
+        let replay = release_slot_lease(dir.path(), "BlueLake", None).unwrap();
+        assert_eq!(replay.released_at, result.released_at);
+        assert_eq!(std::fs::read(&first).unwrap(), first_after);
+        assert_eq!(std::fs::read(&second).unwrap(), second_after);
+        assert!(!lease_path_for_holder(dir.path(), "BlueLake", None).exists());
+    }
+
+    #[test]
+    fn renewal_extends_all_active_aliases_to_one_nonshortening_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("one.json");
+        let second = dir.path().join("two.json");
+        let released_path = dir.path().join("released.json");
+        let peer = dir.path().join("peer.json");
+        let short = make_lease("BlueLake", Some("one"), true);
+        let mut long = make_lease("BlueLake", Some("two"), false);
+        long.expires_ts = (chrono::Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+        let mut released = make_lease("BlueLake", None, true);
+        released.released_ts = Some(chrono::Utc::now().to_rfc3339());
+        let expected = compute_renewed_expiry(chrono::Utc::now(), &long.expires_ts, 600);
+        for (path, lease) in [
+            (&first, &short),
+            (&second, &long),
+            (&released_path, &released),
+        ] {
+            write_lease_json(path, lease).unwrap();
+        }
+        write_lease_json(&peer, &make_lease("GreenPeak", None, true)).unwrap();
+        let released_before = std::fs::read(&released_path).unwrap();
+        let peer_before = std::fs::read(&peer).unwrap();
+
+        let result = renew_slot_lease(dir.path(), "BlueLake", Some("changed"), 600).unwrap();
+
+        assert!(result.renewed);
+        assert_eq!(result.expires_ts, expected);
+        assert_eq!(stored_lease(&first).expires_ts, expected);
+        assert_eq!(stored_lease(&second).expires_ts, expected);
+        assert_eq!(stored_lease(&first).branch, short.branch);
+        assert_eq!(stored_lease(&second).branch, long.branch);
+        assert_eq!(std::fs::read(&released_path).unwrap(), released_before);
+        assert_eq!(std::fs::read(&peer).unwrap(), peer_before);
+    }
+
+    #[test]
+    fn release_resumes_after_an_already_released_alias_without_short_circuiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let completed = dir.path().join("a-completed.json");
+        let pending = dir.path().join("z-pending.json");
+        let mut old = make_lease("BlueLake", Some("one"), true);
+        old.released_ts = Some("2000-01-01T00:00:00+00:00".into());
+        write_lease_json(&completed, &old).unwrap();
+        write_lease_json(&pending, &make_lease("BlueLake", Some("two"), true)).unwrap();
+        let completed_before = std::fs::read(&completed).unwrap();
+
+        let result = release_slot_lease(dir.path(), "BlueLake", None).unwrap();
+
+        assert!(result.released);
+        assert_eq!(
+            stored_lease(&pending).released_ts.as_deref(),
+            Some(result.released_at.as_str())
+        );
+        assert_eq!(std::fs::read(&completed).unwrap(), completed_before);
+        assert_eq!(
+            release_slot_lease(dir.path(), "BlueLake", None)
+                .unwrap()
+                .released_at,
+            result.released_at,
+        );
+        assert!(
+            !renew_slot_lease(dir.path(), "BlueLake", None, 600)
+                .unwrap()
+                .renewed
+        );
+    }
+
+    #[test]
+    fn existing_filename_never_redirects_renewal_or_release_into_another_holder() {
+        for release in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let foreign = lease_path_for_holder(dir.path(), "BlueLake", None);
+            let owned = dir.path().join("actual-owned-lease.json");
+            write_lease_json(&foreign, &make_lease("GreenPeak", None, true)).unwrap();
+            write_lease_json(&owned, &make_lease("BlueLake", Some("old"), true)).unwrap();
+            let foreign_before = std::fs::read(&foreign).unwrap();
+            let owned_before = std::fs::read(&owned).unwrap();
+            if release {
+                assert!(
+                    release_slot_lease(dir.path(), "BlueLake", None)
+                        .unwrap()
+                        .released
+                );
+                assert!(stored_lease(&owned).released_ts.is_some());
+            } else {
+                assert!(
+                    renew_slot_lease(dir.path(), "BlueLake", None, 600)
+                        .unwrap()
+                        .renewed
+                );
+            }
+            assert_eq!(std::fs::read(&foreign).unwrap(), foreign_before);
+            assert_ne!(std::fs::read(&owned).unwrap(), owned_before);
+        }
+    }
+
+    #[test]
+    fn alias_mutations_validate_the_complete_inventory_before_any_write() {
+        for release in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let owned = dir.path().join("owned.json");
+            write_lease_json(&owned, &make_lease("BlueLake", None, true)).unwrap();
+            let original = std::fs::read(&owned).unwrap();
+            let invalid = dir.path().join("invalid.json");
+            std::fs::write(&invalid, "{ interrupted lease").unwrap();
+            let error = if release {
+                release_slot_lease(dir.path(), "BlueLake", None).unwrap_err()
+            } else {
+                renew_slot_lease(dir.path(), "BlueLake", None, 600).unwrap_err()
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(&owned).unwrap(), original);
+            assert_eq!(
+                std::fs::read_to_string(&invalid).unwrap(),
+                "{ interrupted lease"
+            );
+            let _lock = try_lock_slot(dir.path(), false).unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn public_build_slot_calls_reach_the_inventoried_alias() {
+        lifecycle_mailbox(|ctx, _, config, key| {
+            let root = project_archive_root(config, "slot-lifecycle");
+            let slot = slot_dir(&root, "aliases");
+            let preferred = lease_path_for_holder(&slot, "BlueLake", None);
+            let alias = legacy_lease_path_for_holder(&slot, "BlueLake", Some("old"));
+            let mut expired = make_lease("BlueLake", None, true);
+            expired.expires_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+            write_lease_json(&preferred, &expired).unwrap();
+            write_lease_json(&alias, &make_lease("BlueLake", Some("old"), true)).unwrap();
+            let preferred_before = std::fs::read(&preferred).unwrap();
+            crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+            fastmcp_core::block_on(async {
+                let result = renew_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "aliases".into(),
+                    Some(600),
+                )
+                .await
+                .unwrap();
+                let result: RenewBuildSlotResponse = serde_json::from_str(&result).unwrap();
+                assert!(result.renewed);
+                assert_eq!(stored_lease(&alias).expires_ts, result.expires_ts);
+                let result =
+                    release_build_slot(ctx, key.into(), "BlueLake".into(), "aliases".into())
+                        .await
+                        .unwrap();
+                let result: ReleaseBuildSlotResponse = serde_json::from_str(&result).unwrap();
+                assert!(result.released);
+                assert_eq!(stored_lease(&alias).released_ts, Some(result.released_at));
+            });
+            assert_eq!(std::fs::read(&preferred).unwrap(), preferred_before);
+        });
+    }
+
+    fn lifecycle_mailbox(
+        test: impl FnOnce(&McpContext, &mcp_agent_mail_db::DbPool, &Config, &str),
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage_root = temp.path().join("archive");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&storage_root).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let database_url =
+            mcp_agent_mail_core::disk::sqlite_url_from_path(&temp.path().join("mail.sqlite3"));
+        let root = storage_root.to_string_lossy().into_owned();
+        let key = project.to_string_lossy().into_owned();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", database_url.as_str()),
+                ("STORAGE_ROOT", root.as_str()),
+                ("WORKTREES_ENABLED", "true"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+            ],
+            || {
+                Config::reset_cached();
+                let config = Config::get();
+                let pool = get_db_pool().unwrap();
+                let ctx = McpContext::with_state(
+                    asupersync::Cx::for_testing(),
+                    1,
+                    fastmcp_core::SessionState::new(),
+                );
+                let conn = fastmcp_core::block_on(pool.acquire(ctx.cx()))
+                    .into_result()
+                    .unwrap();
+                let escaped_key = key.replace('\'', "''");
+                conn.execute_raw(&format!(
+                    "INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'slot-lifecycle', '{escaped_key}', 1)"
+                )).unwrap();
+                conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 'active', 1, 1), (82, 71, 'RedStone', 'test', 'test', '[DEREGISTERED at 2026-10-01 00:00:00] imported identity', 1, 1)").unwrap();
+                drop(conn);
+                test(&ctx, &pool, &config, &key);
+                drop(pool);
+                Config::reset_cached();
+            },
+        );
+    }
+
+    #[test]
+    fn public_slots_refuse_retired_work_preserve_release_and_resume_after_unretire() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
+            fastmcp_core::block_on(async {
+                crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+                let acquired = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "existing".into(),
+                    Some(3600),
+                    None,
+                )
+                .await
+                .unwrap();
+                let acquired: AcquireBuildSlotResponse = serde_json::from_str(&acquired).unwrap();
+                assert_eq!(acquired.granted.agent, "BlueLake");
+                let root = project_archive_root(config, "slot-lifecycle");
+                let existing = slot_dir(&root, "existing");
+                let path = lease_path_for_holder(&existing, "BlueLake", None);
+                let before = std::fs::read(&path).unwrap();
+                db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::set_agent_retired_at(
+                        ctx.cx(),
+                        pool,
+                        81,
+                        Some(mcp_agent_mail_db::now_micros()),
+                    )
+                    .await,
+                )
+                .unwrap();
+                let acquire_error = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "new-work".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                let renew_error =
+                    renew_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into(), None)
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&acquire_error),
+                    Some("AGENT_RETIRED")
+                );
+                assert_eq!(crate::tool_error_code(&renew_error), Some("AGENT_RETIRED"));
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!slot_dir(&root, "new-work").exists());
+                let released =
+                    release_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into())
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
+                        .unwrap()
+                        .released
+                );
+                db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::set_agent_retired_at(ctx.cx(), pool, 81, None)
+                        .await,
+                )
+                .unwrap();
+                let reacquired = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "existing".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    serde_json::from_str::<AcquireBuildSlotResponse>(&reacquired)
+                        .unwrap()
+                        .granted
+                        .released_ts
+                        .is_none()
+                );
+                let renewed =
+                    renew_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into(), None)
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<RenewBuildSlotResponse>(&renewed)
+                        .unwrap()
+                        .renewed
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn public_slots_recognize_imported_deregistration_without_retirement_timestamp() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
+            let root = project_archive_root(config, "slot-lifecycle");
+            let existing = slot_dir(&root, "imported");
+            acquire_slot_lease(&existing, "imported", "RedStone", None, 3600, true).unwrap();
+            let path = lease_path_for_holder(&existing, "RedStone", None);
+            let before = std::fs::read(&path).unwrap();
+            fastmcp_core::block_on(async {
+                let acquire_error = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "RedStone".into(),
+                    "new-work".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                let renew_error =
+                    renew_build_slot(ctx, key.into(), "RedStone".into(), "imported".into(), None)
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&acquire_error),
+                    Some("AGENT_DEREGISTERED")
+                );
+                assert_eq!(
+                    crate::tool_error_code(&renew_error),
+                    Some("AGENT_DEREGISTERED")
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!slot_dir(&root, "new-work").exists());
+                let released =
+                    release_build_slot(ctx, key.into(), "RedStone".into(), "imported".into())
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
+                        .unwrap()
+                        .released
+                );
+                let row = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "RedStone").await,
+                )
+                .unwrap();
+                assert!(row.retired_at.is_none());
+                assert!(row.task_description.starts_with("[DEREGISTERED "));
+            });
+        });
+    }
+
+    #[test]
+    fn public_slots_refuse_ledger_only_deregistration_and_preserve_release() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
+            fastmcp_core::block_on(async {
+                crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+                acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "existing".into(),
+                    Some(3600),
+                    None,
+                )
+                .await
+                .unwrap();
+                let root = project_archive_root(config, "slot-lifecycle");
+                let path = lease_path_for_holder(&slot_dir(&root, "existing"), "BlueLake", None);
+                let before = std::fs::read(&path).unwrap();
+                let external = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).unwrap();
+                external
+                    .execute_raw("INSERT INTO agent_deregistrations(agent_id, deregistered_at) VALUES(81, 123)")
+                    .unwrap();
+                drop(external);
+
+                // A normal profile is not proof of active lifecycle state.
+                let profile = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "BlueLake").await,
+                )
+                .unwrap();
+                assert!(profile.retired_at.is_none());
+                assert_eq!(profile.task_description, "active");
+                let acquire = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "new-work".into(),
+                    None,
+                    None,
+                )
+                .await;
+                let renew =
+                    renew_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into(), None)
+                        .await;
+                for result in [acquire, renew] {
+                    assert_eq!(
+                        result.as_ref().err().and_then(crate::tool_error_code),
+                        Some("AGENT_DEREGISTERED")
+                    );
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!slot_dir(&root, "new-work").exists());
+                let released =
+                    release_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into())
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
+                        .unwrap()
+                        .released
+                );
+                assert!(stored_lease(&path).released_ts.is_some());
+                assert_eq!(
+                    db_outcome_to_mcp_result(
+                        mcp_agent_mail_db::queries::get_agent_deregistered_at(ctx.cx(), pool, 81)
+                            .await,
+                    )
+                    .unwrap(),
+                    Some(123)
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn public_slots_recheck_external_retirement_before_file_mutation() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
+            fastmcp_core::block_on(async {
+                acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "existing".into(),
+                    Some(3600),
+                    None,
+                )
+                .await
+                .unwrap();
+                let root = project_archive_root(config, "slot-lifecycle");
+                let path = lease_path_for_holder(&slot_dir(&root, "existing"), "BlueLake", None);
+                let before = std::fs::read(&path).unwrap();
+                let external = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).unwrap();
+                external
+                    .execute_raw("UPDATE agents SET retired_at = 123 WHERE id = 81")
+                    .unwrap();
+                drop(external);
+                let cached = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "BlueLake").await,
+                )
+                .unwrap();
+                assert!(
+                    cached.retired_at.is_none(),
+                    "fixture must retain stale cached authority"
+                );
+                let acquire = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "new-work".into(),
+                    None,
+                    None,
+                )
+                .await;
+                let renew =
+                    renew_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into(), None)
+                        .await;
+                for result in [acquire, renew] {
+                    assert_eq!(
+                        result.as_ref().err().and_then(crate::tool_error_code),
+                        Some("AGENT_RETIRED")
+                    );
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                assert!(!slot_dir(&root, "new-work").exists());
+                let released =
+                    release_build_slot(ctx, key.into(), "BlueLake".into(), "existing".into())
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
+                        .unwrap()
+                        .released
+                );
+                assert!(stored_lease(&path).released_ts.is_some());
+            });
+        });
+    }
+
+    #[test]
+    fn public_slots_observe_external_unretirement_despite_cached_retirement() {
+        lifecycle_mailbox(|ctx, pool, _, key| {
+            fastmcp_core::block_on(async {
+                db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::set_agent_retired_at(ctx.cx(), pool, 81, Some(123))
+                        .await,
+                )
+                .unwrap();
+                let external = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).unwrap();
+                external
+                    .execute_raw("UPDATE agents SET retired_at = NULL WHERE id = 81")
+                    .unwrap();
+                drop(external);
+                let cached = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "BlueLake").await,
+                )
+                .unwrap();
+                assert_eq!(cached.retired_at, Some(123));
+                let acquired = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "resumed".into(),
+                    Some(3600),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<AcquireBuildSlotResponse>(&acquired)
+                        .unwrap()
+                        .granted
+                        .agent,
+                    "BlueLake"
+                );
+                let renewed =
+                    renew_build_slot(ctx, key.into(), "BlueLake".into(), "resumed".into(), None)
+                        .await
+                        .unwrap();
+                assert!(
+                    serde_json::from_str::<RenewBuildSlotResponse>(&renewed)
+                        .unwrap()
+                        .renewed
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn public_slot_release_does_not_bypass_session_authority_for_inactive_peers() {
+        lifecycle_mailbox(|ctx, _, config, key| {
+            let root = project_archive_root(config, "slot-lifecycle");
+            let existing = slot_dir(&root, "peer");
+            acquire_slot_lease(&existing, "peer", "RedStone", None, 3600, true).unwrap();
+            let path = lease_path_for_holder(&existing, "RedStone", None);
+            let before = std::fs::read(&path).unwrap();
+            crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+            fastmcp_core::block_on(async {
+                let acquire_error = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "RedStone".into(),
+                    "new-work".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+                let release_error =
+                    release_build_slot(ctx, key.into(), "RedStone".into(), "peer".into())
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&acquire_error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                assert_eq!(
+                    crate::tool_error_code(&release_error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+            });
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!slot_dir(&root, "new-work").exists());
+        });
+    }
+
+    #[test]
+    fn public_slots_preserve_trusted_local_unregistered_callers() {
+        lifecycle_mailbox(|ctx, pool, _, key| {
+            fastmcp_core::block_on(async {
+                let acquired = acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "GreenCastle".into(),
+                    "unregistered".into(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<AcquireBuildSlotResponse>(&acquired)
+                        .unwrap()
+                        .granted
+                        .agent,
+                    "GreenCastle"
+                );
+                let renewed = renew_build_slot(
+                    ctx,
+                    key.into(),
+                    "GreenCastle".into(),
+                    "unregistered".into(),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(
+                    serde_json::from_str::<RenewBuildSlotResponse>(&renewed)
+                        .unwrap()
+                        .renewed
+                );
+                let released = release_build_slot(
+                    ctx,
+                    key.into(),
+                    "GreenCastle".into(),
+                    "unregistered".into(),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
+                        .unwrap()
+                        .released
+                );
+                assert!(matches!(
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "GreenCastle").await,
+                    asupersync::Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }),
+                ));
+            });
+        });
     }
 }

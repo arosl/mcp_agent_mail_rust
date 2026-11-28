@@ -2,8 +2,8 @@
 #
 # Verifies artifact fallback plus the fail-closed release-evidence contract
 # shared by the Unix and Windows installers: exact tag identity, checksum and
-# Sigstore witnesses, exact archive inventory, and exact staged/post-install
-# binary versions.
+# Sigstore/Minisign witnesses, exact archive inventory, and exact
+# staged/post-install binary versions. The Minisign cases use the real verifier.
 
 set -euo pipefail
 
@@ -18,10 +18,23 @@ if [ ! -f "$INSTALL_SH" ] || [ ! -f "$INSTALL_PS1" ] || [ ! -f "$CI_YML" ]; then
     exit 2
 fi
 
+minisign_bin="$(type -P minisign 2>/dev/null || true)"
+if [ -z "$minisign_bin" ] || [ ! -x "$minisign_bin" ]; then
+    echo "FATAL: real minisign is required for installer release replay regressions (apt install minisign or brew install minisign)" >&2
+    exit 2
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "FATAL: real Cargo metadata is required for source dependency boundary regressions" >&2
+    exit 2
+fi
+
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 step() { echo "[ARTIFACT_FALLBACK_TEST $(ts)] $*" >&2; }
 
-tmp="$(mktemp -d)"
+# Lock tests require a physical path, including when macOS uses /var or /tmp
+# aliases for the system temporary directory.
+tmp_parent="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+tmp="$(mktemp -d "$tmp_parent/mcp-agent-mail-artifact-fallback.XXXXXX")"
 cleanup_tmp() {
     if [ "${AM_E2E_KEEP_TMP:-0}" = "1" ] || [ "${AM_E2E_KEEP_TMP:-0}" = "true" ]; then
         step "retaining temporary directory (AM_E2E_KEEP_TMP=1): $tmp"
@@ -59,6 +72,7 @@ extract_function() {
     echo 'ISSUES_URL=https://example.invalid/issues'
     echo 'COSIGN_BIN='
     echo 'MINISIGN_TRUST_MIN_VERSION=0.3.31'
+    sed -n '/^MINISIGN_PUBLIC_KEY=/p' "$INSTALL_SH"
     echo 'RELEASE_TRUST_MODEL='
     echo 'BINARY_TRANSACTION_ACTIVE_INSTALL_DIR='
     echo 'BINARY_TRANSACTION_RECOVERY_ACTIVE=0'
@@ -67,9 +81,7 @@ extract_function() {
     echo 'SOURCE_INSTALL_RECEIPT_ENABLED=0'
     echo 'SOURCE_INSTALL_RELEASE_TAG='
     echo 'SOURCE_INSTALL_COMMIT='
-    echo 'SOURCE_INSTALL_FRANKENSEARCH_COMMIT='
-    echo 'SOURCE_INSTALL_FAST_CMAES_COMMIT='
-    echo 'SOURCE_INSTALL_BEADS_RUST_COMMIT='
+    echo 'SOURCE_INSTALL_CARGO_LOCK_SHA256='
     echo 'TXN_NONCE='
     echo 'TXN_HAD_SERVER='
     echo 'TXN_HAD_CLI='
@@ -90,6 +102,7 @@ extract_function() {
     echo 'verbose() { :; }'
     extract_function establish_release_contract
     extract_function establish_release_trust_model
+    extract_function detect_platform
     extract_function capture_command_with_timeout
     extract_function set_artifact_url
     extract_function artifact_url_for_target_ext
@@ -105,7 +118,12 @@ extract_function() {
     extract_function select_linux_x86_64_gnu_artifact
     extract_function select_linux_x86_64_gnu_artifact_if_available
     extract_function installer_path_owner_uid
-    extract_function remove_installer_lock_dir
+    extract_function installer_directory_identity
+    extract_function installer_lock_fd_identity
+    extract_function installer_kernel_lock
+    extract_function acquire_installer_lock
+    extract_function verify_installer_lock_authorities
+    extract_function release_installer_lock
     extract_function check_existing_install
     extract_function preflight_checks
     extract_function preflight_destination_checks
@@ -115,13 +133,18 @@ extract_function() {
     extract_function resolve_and_verify_archive_checksum
     extract_function require_safe_cosign
     extract_function verify_sigstore_bundle
+    extract_function require_minisign
+    extract_function verify_minisign_signed_checksum
     extract_function verify_release_archive
     extract_function verify_archive_members_exact
+    extract_function extract_release_archive
     extract_function binary_version_matches_exact
     extract_function verify_release_binaries_exact
     extract_function ensure_real_directory_tree
     extract_function ensure_real_file_target_path
     extract_function file_sha256_hex
+    extract_function source_dependency_lock_sha256
+    extract_function validate_source_dependency_paths
     extract_function installer_path_mode
     extract_function installer_path_link_count
     extract_function installer_entry_exists
@@ -156,7 +179,8 @@ extract_function() {
 
 for required in establish_release_contract set_artifact_url check_network \
     select_linux_x86_64_gnu_artifact_if_available verify_release_archive \
-    verify_archive_members_exact verify_release_binaries_exact require_safe_cosign \
+    verify_archive_members_exact extract_release_archive verify_release_binaries_exact require_safe_cosign \
+    require_minisign verify_minisign_signed_checksum \
     install_binary_pair_transactional recover_binary_pair_transaction \
     validate_binary_transaction_source_receipt \
     installer_path_owner_uid preflight_checks \
@@ -403,18 +427,15 @@ if grep -q 'x86_64-unknown-linux-gnu.tar.gz' "$tmp/scenario_d.curl.log"; then
     exit 1
 fi
 
-step "scenario E: stale installer lock cleanup uses pid-file removal plus rmdir"
-if [ "${AM_E2E_KEEP_TMP:-0}" = "1" ] || [ "${AM_E2E_KEEP_TMP:-0}" = "true" ]; then
-    step "SKIP: keep-temp mode forbids the stale-lock case's intentional fixture deletion"
-else
-    lock_dir="$tmp/mcp-agent-mail-install.lock.d"
-    mkdir "$lock_dir"
-    echo 999999 >"$lock_dir/pid"
-    bash -c "source '$extract'; remove_installer_lock_dir '$lock_dir'"
-    if [ -e "$lock_dir" ]; then
-        echo "FAIL: expected stale lock directory to be removed" >&2
-        exit 1
-    fi
+step "scenario E: kernel lock release preserves stale PID evidence and its directory"
+lock_dir="$tmp/mcp-agent-mail-install.lock.d"
+mkdir "$lock_dir"
+echo 999999 >"$lock_dir/pid"
+bash -c 'source "$1"; acquire_installer_lock "$2" initial && release_installer_lock initial' \
+    -- "$extract" "$lock_dir"
+if [ ! -d "$lock_dir" ] || [ "$(cat "$lock_dir/pid")" != 999999 ]; then
+    echo "FAIL: kernel lock acquisition/release changed stale PID evidence" >&2
+    exit 1
 fi
 
 lock_victim_dir="$tmp/installer-lock-victim"
@@ -424,8 +445,8 @@ mkdir "$lock_victim_dir"
 printf '%s\n' 'victim-pid-bytes-must-survive' >"$lock_victim_dir/pid"
 printf '%s\n' 'victim-pid-bytes-must-survive' >"$lock_victim_expected"
 ln -s "$lock_victim_dir" "$symlink_lock_dir"
-if bash -c "source '$extract'; remove_installer_lock_dir '$symlink_lock_dir'"; then
-    echo "FAIL: symlinked installer lock was accepted for cleanup" >&2
+if bash -c 'source "$1"; acquire_installer_lock "$2" initial' -- "$extract" "$symlink_lock_dir"; then
+    echo "FAIL: symlinked installer lock was accepted for acquisition" >&2
     exit 1
 fi
 if [ ! -L "$symlink_lock_dir" ]; then
@@ -433,19 +454,17 @@ if [ ! -L "$symlink_lock_dir" ]; then
     exit 1
 fi
 if [ ! -d "$lock_victim_dir" ] || ! cmp -s "$lock_victim_expected" "$lock_victim_dir/pid"; then
-    echo "FAIL: symlinked installer lock cleanup modified the victim directory" >&2
+    echo "FAIL: refused lock acquisition modified the victim directory" >&2
     exit 1
 fi
 
 changed_owner_lock_dir="$tmp/changed-owner-installer.lock.d"
 mkdir "$changed_owner_lock_dir"
 printf '%s\n' '222222' >"$changed_owner_lock_dir/pid"
-if bash -c "source '$extract'; remove_installer_lock_dir '$changed_owner_lock_dir' 111111"; then
-    echo "FAIL: stale-lock cleanup removed a lock whose observed pid changed" >&2
-    exit 1
-fi
+bash -c 'source "$1"; acquire_installer_lock "$2" initial && release_installer_lock initial' \
+    -- "$extract" "$changed_owner_lock_dir"
 if [ ! -d "$changed_owner_lock_dir" ] || [ "$(cat "$changed_owner_lock_dir/pid")" != '222222' ]; then
-    echo "FAIL: stale-lock cleanup failed to preserve the new lock owner" >&2
+    echo "FAIL: kernel lock release failed to preserve unrelated PID evidence" >&2
     exit 1
 fi
 
@@ -466,6 +485,7 @@ cleanup_probe="$tmp/cleanup-exit-status.sh"
     printf '%s\n' 'dump_verbose_tail() { :; }' \
         'err() { :; }' \
         'trap '\''exit 97'\'' ERR'
+    extract_function release_installer_lock
     extract_function cleanup
     printf '%s\n' 'trap cleanup EXIT' 'exit "${PROBE_RC:?}"'
 } >"$cleanup_probe"
@@ -934,7 +954,7 @@ fi
 no_verify_line=$(grep -nF 'if [ "$NO_VERIFY" -eq 1 ]; then' "$INSTALL_SH" | tail -1 | cut -d: -f1)
 verify_call_line=$(grep -nFx '  elif ! verify_release_archive "$TMP/$TAR" "$URL" "$TAR"; then' "$INSTALL_SH" | cut -d: -f1)
 members_line=$(grep -nF 'verify_archive_members_exact "$TMP/$TAR"' "$INSTALL_SH" | cut -d: -f1)
-extract_line=$(grep -nF 'tar -xf "$TMP/$TAR" -C "$EXTRACT_DIR"' "$INSTALL_SH" | cut -d: -f1)
+extract_line=$(grep -nF 'extract_release_archive "$TMP/$TAR" "$EXTRACT_DIR"' "$INSTALL_SH" | cut -d: -f1)
 verify_gate_end_line=$(awk -v first="$verify_call_line" -v last="$members_line" \
     'NR > first && NR < last && $0 ~ /^[[:space:]]*fi[[:space:]]*$/ { line = NR } END { print line }' "$INSTALL_SH")
 verify_gate_fi_count=$(awk -v first="$verify_call_line" -v last="$members_line" \
@@ -1050,6 +1070,430 @@ for bad_versions in wrong-cli wrong-server extra-lines nul-byte; do
         exit 1
     fi
 done
+
+step "scenario J2: real Minisign binds every supported signed comment to the exact requested release"
+minisign_root="$tmp/minisign-fixtures"
+published_manifest_dir="$REPO_ROOT/crates/mcp-agent-mail-cli/tests/fixtures/release_signing/v0.3.32"
+minisign_artifact_name='mcp-agent-mail-x86_64-unknown-linux-gnu.tar.gz'
+mkdir -p "$minisign_root/old" "$minisign_root/cases"
+make_version_fixture "$minisign_root/old/am" 'am 9.9.8'
+make_version_fixture "$minisign_root/old/mcp-agent-mail" 'mcp-agent-mail 9.9.8'
+
+# This control uses the maintainer key extracted from the installer and the
+# untouched published fixture. A replay rejection must not pass just because
+# the fixture or its cryptographic signature is invalid.
+pinned_minisign_key=$(EXTRACT="$extract" bash -c 'source "$EXTRACT"; printf "%s" "$MINISIGN_PUBLIC_KEY"')
+"$minisign_bin" -Vm "$published_manifest_dir/SHA256SUMS" \
+    -x "$published_manifest_dir/SHA256SUMS.minisig" -P "$pinned_minisign_key" \
+    >"$minisign_root/published-signature.out" 2>&1
+"$minisign_bin" -G -W -p "$minisign_root/test.pub" -s "$minisign_root/test.key" \
+    >"$minisign_root/key-generation.out" 2>&1
+fixture_minisign_key=$(sed -n '2p' "$minisign_root/test.pub")
+
+for fixture_version in 9.9.9 9.9.9-rc.1; do
+    payload_dir="$minisign_root/payload-$fixture_version"
+    mkdir -p "$payload_dir"
+    make_version_fixture "$payload_dir/am" "am $fixture_version"
+    make_version_fixture "$payload_dir/mcp-agent-mail" "mcp-agent-mail $fixture_version"
+    tar -czf "$payload_dir/$minisign_artifact_name" -C "$payload_dir" am mcp-agent-mail
+done
+stable_minisign_archive="$minisign_root/payload-9.9.9/$minisign_artifact_name"
+prerelease_minisign_archive="$minisign_root/payload-9.9.9-rc.1/$minisign_artifact_name"
+
+sign_minisign_fixture() {
+    local fixture_name="$1" archive="$2" trusted_comment="$3"
+    local fixture_dir="$minisign_root/$fixture_name" digest
+    mkdir -p "$fixture_dir"
+    digest=$(EXTRACT="$extract" ARCHIVE_FILE="$archive" bash -c '
+        source "$EXTRACT"
+        file_sha256_hex "$ARCHIVE_FILE"
+    ')
+    printf '%s  %s\n' "$digest" "$minisign_artifact_name" >"$fixture_dir/SHA256SUMS"
+    "$minisign_bin" -Sm "$fixture_dir/SHA256SUMS" -s "$minisign_root/test.key" \
+        -t "$trusted_comment" >"$fixture_dir/signing.out" 2>&1
+}
+
+minisign_harness="$minisign_root/verify-and-install.sh"
+cat >"$minisign_harness" <<'MINISIGN_HARNESS'
+#!/usr/bin/env bash
+set -euo pipefail
+source "${EXTRACT:?}"
+TMP="${CASE_TMP:?}/downloads"
+BIN_CLI=am
+BIN_SERVER=mcp-agent-mail
+CHECKSUM=""
+CHECKSUM_URL=""
+SIGSTORE_BUNDLE_URL=""
+VERSION="${REQUESTED_VERSION:?}"
+establish_release_contract
+if [ -n "${FIXTURE_PUBLIC_KEY:-}" ]; then
+    MINISIGN_PUBLIC_KEY="$FIXTURE_PUBLIC_KEY"
+fi
+
+# Only transport is replaced. The production Minisign verifier, checksum,
+# member/version gates, and durable pair replacement all execute unchanged.
+download_to_file() {
+    case "$3" in
+        sha256sums-download) cp "$MANIFEST_DIR/SHA256SUMS" "$2" ;;
+        minisig-download) cp "$MANIFEST_DIR/SHA256SUMS.minisig" "$2" ;;
+        *) echo "Unexpected download: $1 ($3)" >&2; return 1 ;;
+    esac
+}
+verbose() {
+    case "$1" in
+        verify_checksum:start*) printf '%s\n' checksum >>"$STAGE_LOG" ;;
+    esac
+}
+
+verify_release_archive "$ARCHIVE_FILE" \
+    "https://example.invalid/releases/download/$VERSION/$ARTIFACT_NAME" "$ARTIFACT_NAME"
+verify_archive_members_exact "$ARCHIVE_FILE"
+printf '%s\n' extraction >>"$STAGE_LOG"
+mkdir -p "$CASE_TMP/staged"
+extract_release_archive "$ARCHIVE_FILE" "$CASE_TMP/staged"
+verify_release_binaries_exact "$CASE_TMP/staged/$BIN_SERVER" "$CASE_TMP/staged/$BIN_CLI" Staged
+printf '%s\n' replacement >>"$STAGE_LOG"
+install_binary_pair_transactional \
+    "$CASE_TMP/staged/$BIN_SERVER" "$CASE_TMP/staged/$BIN_CLI" "$CASE_TMP/installed"
+MINISIGN_HARNESS
+
+run_minisign_case() {
+    local requested_version="$2" manifest_dir="$3" archive="$4"
+    local public_key="${5:-}" case_dir="$minisign_root/cases/$1"
+    mkdir -p "$case_dir/downloads" "$case_dir/installed"
+    cp "$minisign_root/old/am" "$case_dir/installed/am"
+    cp "$minisign_root/old/mcp-agent-mail" "$case_dir/installed/mcp-agent-mail"
+    : >"$case_dir/stages"
+    EXTRACT="$extract" CASE_TMP="$case_dir" REQUESTED_VERSION="$requested_version" \
+        MANIFEST_DIR="$manifest_dir" ARCHIVE_FILE="$archive" \
+        ARTIFACT_NAME="$minisign_artifact_name" FIXTURE_PUBLIC_KEY="$public_key" \
+        STAGE_LOG="$case_dir/stages" bash "$minisign_harness" >"$case_dir/output" 2>&1
+}
+
+assert_minisign_rejected_before_checksum() {
+    local case_name="$1" expected_error="$2" case_dir="$minisign_root/cases/$1"
+    if ! grep -Fq "$expected_error" "$case_dir/output" || [ -s "$case_dir/stages" ] || \
+        ! cmp -s "$minisign_root/old/am" "$case_dir/installed/am" || \
+        ! cmp -s "$minisign_root/old/mcp-agent-mail" "$case_dir/installed/mcp-agent-mail"; then
+        echo "FAIL: $case_name must reject before checksum, extraction, or replacement and preserve both installed binaries" >&2
+        cat "$case_dir/output" "$case_dir/stages" >&2
+        exit 1
+    fi
+}
+
+# The old release payload is deliberately absent: the authenticated identity
+# must reject the genuine replay before even consulting archive bytes.
+if run_minisign_case published-replay v0.3.33 "$published_manifest_dir" \
+    "$minisign_root/replayed-archive-not-downloaded.tar.gz"; then
+    echo "FAIL: genuine v0.3.32 signature authenticated a request for v0.3.33" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum published-replay 'does not identify the requested release'
+
+fixture_commit='0123456789abcdef0123456789abcdef01234567'
+sign_minisign_fixture exact-manifest "$stable_minisign_archive" 'mcp_agent_mail_rust v9.9.9 SHA256SUMS'
+sign_minisign_fixture exact-commit "$stable_minisign_archive" "mcp_agent_mail_rust v9.9.9 $fixture_commit"
+sign_minisign_fixture exact-source "$stable_minisign_archive" "mcp_agent_mail_rust v9.9.9 source $fixture_commit SHA256SUMS"
+sign_minisign_fixture exact-prerelease "$prerelease_minisign_archive" 'mcp_agent_mail_rust v9.9.9-rc.1 SHA256SUMS'
+expected_minisign_stages=$(printf '%s\n' checksum extraction replacement)
+for valid_comment in exact-manifest exact-commit exact-source exact-prerelease; do
+    fixture_version=9.9.9
+    if [ "$valid_comment" = exact-prerelease ]; then fixture_version=9.9.9-rc.1; fi
+    payload_dir="$minisign_root/payload-$fixture_version"
+    if ! run_minisign_case "$valid_comment" "$fixture_version" "$minisign_root/$valid_comment" \
+        "$payload_dir/$minisign_artifact_name" "$fixture_minisign_key"; then
+        echo "FAIL: valid $valid_comment did not authenticate and install its exact release" >&2
+        cat "$minisign_root/cases/$valid_comment/output" >&2
+        exit 1
+    fi
+    if [ "$(cat "$minisign_root/cases/$valid_comment/stages")" != "$expected_minisign_stages" ] || \
+        ! cmp -s "$payload_dir/am" "$minisign_root/cases/$valid_comment/installed/am" || \
+        ! cmp -s "$payload_dir/mcp-agent-mail" "$minisign_root/cases/$valid_comment/installed/mcp-agent-mail"; then
+        echo "FAIL: $valid_comment did not execute checksum, extraction, and replacement in order" >&2
+        exit 1
+    fi
+done
+
+# A valid signature and release identity cannot make duplicate archive
+# checksums unambiguous.
+archive_digest=$(cut -d' ' -f1 "$minisign_root/exact-manifest/SHA256SUMS")
+while IFS='|' read -r checksum_case additional_row; do
+    fixture_dir="$minisign_root/$checksum_case"
+    mkdir -p "$fixture_dir"
+    printf '%s\n' "$archive_digest  $minisign_artifact_name" "$additional_row" \
+        >"$fixture_dir/SHA256SUMS"
+    "$minisign_bin" -Sm "$fixture_dir/SHA256SUMS" -s "$minisign_root/test.key" \
+        -t 'mcp_agent_mail_rust v9.9.9 SHA256SUMS' >"$fixture_dir/signing.out" 2>&1
+    if run_minisign_case "$checksum_case" v9.9.9 "$fixture_dir" \
+        "$stable_minisign_archive" "$fixture_minisign_key"; then
+        echo "FAIL: authenticated $checksum_case reached installation" >&2
+        exit 1
+    fi
+    assert_minisign_rejected_before_checksum "$checksum_case" 'multiple checksums for'
+done <<CHECKSUM_CASES
+duplicate-digest|$archive_digest  $minisign_artifact_name
+duplicate-aliased-conflict|$(printf '%064d' 0) *./$minisign_artifact_name
+duplicate-malformed-digest|invalid  ./$minisign_artifact_name
+CHECKSUM_CASES
+
+fixture_dir="$minisign_root/unique-binary-relative"
+mkdir -p "$fixture_dir"
+printf '%s\r\n' "$archive_digest  $minisign_artifact_name.minisig" \
+    "$archive_digest *./$minisign_artifact_name" >"$fixture_dir/SHA256SUMS"
+"$minisign_bin" -Sm "$fixture_dir/SHA256SUMS" -s "$minisign_root/test.key" \
+    -t 'mcp_agent_mail_rust v9.9.9 SHA256SUMS' >"$fixture_dir/signing.out" 2>&1
+run_minisign_case unique-binary-relative v9.9.9 "$fixture_dir" \
+    "$stable_minisign_archive" "$fixture_minisign_key"
+if [ "$(cat "$minisign_root/cases/unique-binary-relative/stages")" != "$expected_minisign_stages" ]; then
+    echo "FAIL: a unique signed binary relative entry did not reach installation" >&2
+    exit 1
+fi
+
+# Every negative below is freshly signed with a real key. The signature is
+# valid; only the authenticated release/comment grammar makes it unacceptable.
+while IFS='|' read -r invalid_comment trusted_comment; do
+    sign_minisign_fixture "$invalid_comment" "$stable_minisign_archive" "$trusted_comment"
+    if run_minisign_case "$invalid_comment" v9.9.9 "$minisign_root/$invalid_comment" \
+        "$stable_minisign_archive" "$fixture_minisign_key"; then
+        echo "FAIL: authenticated $invalid_comment was accepted for v9.9.9" >&2
+        exit 1
+    fi
+    assert_minisign_rejected_before_checksum "$invalid_comment" 'does not identify the requested release'
+done <<COMMENT_CASES
+wrong-tag|mcp_agent_mail_rust v9.9.8 SHA256SUMS
+tag-prefix|mcp_agent_mail_rust v9.9.90 SHA256SUMS
+unexpected-prerelease|mcp_agent_mail_rust v9.9.9-rc.1 SHA256SUMS
+extra-manifest-field|mcp_agent_mail_rust v9.9.9 SHA256SUMS extra
+short-commit|mcp_agent_mail_rust v9.9.9 ${fixture_commit%?}
+long-commit|mcp_agent_mail_rust v9.9.9 ${fixture_commit}8
+extra-commit-field|mcp_agent_mail_rust v9.9.9 $fixture_commit extra
+short-source-commit|mcp_agent_mail_rust v9.9.9 source ${fixture_commit%?} SHA256SUMS
+long-source-commit|mcp_agent_mail_rust v9.9.9 source ${fixture_commit}8 SHA256SUMS
+extra-source-field|mcp_agent_mail_rust v9.9.9 source $fixture_commit SHA256SUMS extra
+COMMENT_CASES
+
+if run_minisign_case prerelease-replay v9.9.9-rc.2 "$minisign_root/exact-prerelease" \
+    "$prerelease_minisign_archive" "$fixture_minisign_key"; then
+    echo "FAIL: signed rc.1 authenticated a request for rc.2" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum prerelease-replay 'does not identify the requested release'
+
+mkdir -p "$minisign_root/tampered-comment"
+cp "$published_manifest_dir/SHA256SUMS" "$minisign_root/tampered-comment/SHA256SUMS"
+sed '3s/v0\.3\.32/v0.3.33/' "$published_manifest_dir/SHA256SUMS.minisig" \
+    >"$minisign_root/tampered-comment/SHA256SUMS.minisig"
+if run_minisign_case tampered-comment v0.3.33 "$minisign_root/tampered-comment" \
+    "$minisign_root/replayed-archive-not-downloaded.tar.gz"; then
+    echo "FAIL: rewriting the signed comment bypassed cryptographic verification" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum tampered-comment 'Minisign verification FAILED'
+
+mkdir -p "$minisign_root/missing-minisig"
+cp "$minisign_root/exact-manifest/SHA256SUMS" "$minisign_root/missing-minisig/SHA256SUMS"
+if run_minisign_case missing-minisig v9.9.9 "$minisign_root/missing-minisig" \
+    "$stable_minisign_archive" "$fixture_minisign_key"; then
+    echo "FAIL: missing SHA256SUMS.minisig was accepted" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum missing-minisig 'Release manifest signature not found'
+
+mkdir -p "$minisign_root/empty-minisig"
+cp "$minisign_root/exact-manifest/SHA256SUMS" "$minisign_root/empty-minisig/SHA256SUMS"
+: >"$minisign_root/empty-minisig/SHA256SUMS.minisig"
+if run_minisign_case empty-minisig v9.9.9 "$minisign_root/empty-minisig" \
+    "$stable_minisign_archive" "$fixture_minisign_key"; then
+    echo "FAIL: empty SHA256SUMS.minisig was accepted" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum empty-minisig 'Release manifest signature not found'
+
+mkdir -p "$minisign_root/tampered-manifest"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' \
+    "$minisign_artifact_name" >"$minisign_root/tampered-manifest/SHA256SUMS"
+cp "$minisign_root/exact-manifest/SHA256SUMS.minisig" \
+    "$minisign_root/tampered-manifest/SHA256SUMS.minisig"
+if run_minisign_case tampered-manifest v9.9.9 "$minisign_root/tampered-manifest" \
+    "$stable_minisign_archive" "$fixture_minisign_key"; then
+    echo "FAIL: tampered SHA256SUMS body bypassed cryptographic verification" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum tampered-manifest 'Minisign verification FAILED'
+
+if run_minisign_case untrusted-signer v9.9.9 "$minisign_root/exact-manifest" \
+    "$stable_minisign_archive"; then
+    echo "FAIL: signature from an untrusted minisign key was accepted by the pinned release key" >&2
+    exit 1
+fi
+assert_minisign_rejected_before_checksum untrusted-signer 'Minisign verification FAILED'
+
+run_transaction_authority_cases() {
+    local authority_root="$tmp/transaction-authority-fixtures"
+    local scenario="" operation="" mode="" case_dir="" failed=0
+    mkdir -p "$authority_root/source"
+    make_version_fixture "$authority_root/source/am" 'am 9.9.9'
+    make_version_fixture "$authority_root/source/mcp-agent-mail" 'mcp-agent-mail 9.9.9'
+
+    for scenario in prepare:unchanged publish:unchanged move:unchanged write:unchanged \
+        prepare:replaced publish:replaced move:replaced write:replaced prepare-copy:replaced; do
+        operation="${scenario%:*}"
+        mode="${scenario#*:}"
+        case_dir="$authority_root/${operation}-${mode}"
+        mkdir "$case_dir"
+        if EXTRACT="$extract" SOURCE_DIR="$authority_root/source" CASE_DIR="$case_dir" \
+            OPERATION="$operation" AUTHORITY_MODE="$mode" bash -c '
+            set -euo pipefail
+            source "$EXTRACT"
+            BIN_CLI=am
+            BIN_SERVER=mcp-agent-mail
+            DEST="$CASE_DIR/destination"
+            mkdir "$DEST"
+            printf "%s\n" preserved-destination >"$DEST/sentinel"
+            case "$OPERATION" in
+                publish)
+                    mkdir -m 700 "$DEST/journal"
+                    cp "$SOURCE_DIR/mcp-agent-mail" "$DEST/journal/new-server"
+                    chmod 600 "$DEST/journal/new-server"
+                    ;;
+                move) printf "%s\n" preserved-source >"$DEST/move-source" ;;
+            esac
+
+            acquire_installer_lock "$DEST" destination
+            trap "release_installer_lock destination || true" EXIT
+            # A real second acquisition must conflict with the retained lock.
+            if bash -c '\''source "$1"; acquire_installer_lock "$2" destination'\'' \
+                -- "$EXTRACT" "$DEST" 7<&- 8<&- >"$CASE_DIR/contender.log" 2>&1; then
+                echo "FAIL: test owner did not hold an exclusive destination lock" >&2
+                exit 1
+            fi
+
+            record_tree() {
+                local root="$1" entry=""
+                find "$root" -print | LC_ALL=C sort | while IFS= read -r entry; do
+                    if [ -d "$entry" ]; then
+                        printf "directory %s %s\n" "${entry#"$root"}" "$(installer_path_mode "$entry")"
+                    elif [ -f "$entry" ] && [ ! -L "$entry" ]; then
+                        printf "file %s %s %s\n" "${entry#"$root"}" \
+                            "$(installer_path_mode "$entry")" "$(file_sha256_hex "$entry")"
+                    else
+                        echo "FAIL: unexpected authority fixture entry: $entry" >&2
+                        return 1
+                    fi
+                done
+            }
+
+            replace_destination() {
+                command mv "$DEST" "$CASE_DIR/held-destination" || return 1
+                command mkdir "$DEST" || return 1
+                printf "%s\n" preserved-destination >"$DEST/sentinel"
+                case "$OPERATION" in
+                    publish)
+                        command mkdir -m 700 "$DEST/journal" || return 1
+                        command cp "$SOURCE_DIR/mcp-agent-mail" "$DEST/journal/new-server" || return 1
+                        command chmod 600 "$DEST/journal/new-server" || return 1
+                        ;;
+                    move) printf "%s\n" preserved-source >"$DEST/move-source" ;;
+                    prepare-copy)
+                        # The first copy holds an already-open output in the
+                        # original inode. Its sibling must not enter this new
+                        # destination when that first copy finishes.
+                        command mkdir -m 700 "$preparing" || return 1
+                        printf "%s\n" replacement-server >"$preparing/new-server"
+                        command chmod 600 "$preparing/new-server" || return 1
+                        ;;
+                esac
+                record_tree "$DEST" >"$CASE_DIR/replacement.before" || return 1
+                record_tree "$CASE_DIR/held-destination" >"$CASE_DIR/held.before"
+            }
+
+            if [ "$OPERATION" = prepare-copy ]; then
+                cat() {
+                    command cat "$@" || return $?
+                    if [ "${1:-}" = "$SOURCE_DIR/mcp-agent-mail" ]; then
+                        replace_destination
+                    fi
+                }
+            elif [ "$AUTHORITY_MODE" = replaced ]; then
+                replace_destination
+            fi
+
+            rc=0
+            case "$OPERATION" in
+                prepare|prepare-copy)
+                    prepare_binary_pair_transaction \
+                        "$SOURCE_DIR/mcp-agent-mail" "$SOURCE_DIR/am" "$DEST" || rc=$?
+                    ;;
+                publish)
+                    expected_hash=$(file_sha256_hex "$SOURCE_DIR/mcp-agent-mail")
+                    publish_binary_transaction_new "$DEST/journal" "$DEST" \
+                        server mcp-agent-mail "$expected_hash" || rc=$?
+                    ;;
+                move)
+                    move_installer_entry_no_replace "$DEST/move-source" \
+                        "$DEST/move-target" "authority test move" || rc=$?
+                    ;;
+                write)
+                    printf "%s\n" receipt-payload \
+                        | write_binary_transaction_file_exclusive "$DEST/receipt" 600 || rc=$?
+                    ;;
+            esac
+
+            if [ "$AUTHORITY_MODE" = replaced ]; then
+                [ -f "$CASE_DIR/replacement.before" ] || {
+                    echo "FAIL: destination replacement did not actually run" >&2
+                    exit 1
+                }
+                [ "$(installer_lock_fd_identity 8)" = "$DESTINATION_LOCK_IDENTITY" ]
+                record_tree "$DEST" >"$CASE_DIR/replacement.after"
+                record_tree "$CASE_DIR/held-destination" >"$CASE_DIR/held.after"
+                if [ "$rc" -eq 0 ] || \
+                    ! cmp -s "$CASE_DIR/replacement.before" "$CASE_DIR/replacement.after" || \
+                    ! cmp -s "$CASE_DIR/held.before" "$CASE_DIR/held.after"; then
+                    echo "FAIL: $OPERATION accepted lost authority or changed preserved files (rc=$rc)" >&2
+                    diff -u "$CASE_DIR/replacement.before" "$CASE_DIR/replacement.after" || true
+                    diff -u "$CASE_DIR/held.before" "$CASE_DIR/held.after" || true
+                    exit 1
+                fi
+            else
+                [ "$rc" -eq 0 ]
+                verify_installer_lock_authorities
+                [ "$(command cat "$DEST/sentinel")" = preserved-destination ]
+                case "$OPERATION" in
+                    prepare)
+                        journal=$(binary_transaction_active_path "$DEST")
+                        cmp -s "$SOURCE_DIR/mcp-agent-mail" "$journal/new-server"
+                        cmp -s "$SOURCE_DIR/am" "$journal/new-cli"
+                        [ -f "$journal/phase.00-prepared" ]
+                        ;;
+                    publish)
+                        cmp -s "$SOURCE_DIR/mcp-agent-mail" "$DEST/mcp-agent-mail"
+                        [ "$(installer_path_mode "$DEST/mcp-agent-mail")" = 755 ]
+                        [ ! -e "$DEST/journal/new-server" ]
+                        ;;
+                    move)
+                        [ "$(command cat "$DEST/move-target")" = preserved-source ]
+                        [ ! -e "$DEST/move-source" ]
+                        ;;
+                    write)
+                        [ "$(command cat "$DEST/receipt")" = receipt-payload ]
+                        [ "$(installer_path_mode "$DEST/receipt")" = 600 ]
+                        ;;
+                esac
+            fi
+        ' >"$case_dir/result.log" 2>&1; then
+            step "transaction authority $scenario: passed"
+        else
+            step "transaction authority $scenario: FAILED"
+            cat "$case_dir/result.log" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+step "scenario J3: real held destination authority fences every binary mutation"
+run_transaction_authority_cases
 
 step "scenario K: Unix pair journal converges old-old or new-new across every durable phase"
 transaction_root="$tmp/transaction-fixtures"
@@ -1258,13 +1702,110 @@ if find "$normal_dir" -maxdepth 2 -name 'source-receipt*' | grep -q .; then
     exit 1
 fi
 
+source_lock_root="$transaction_root/cases/source-lock"
+mkdir -p "$source_lock_root/valid"
+cp "$REPO_ROOT/Cargo.lock" "$source_lock_root/valid/Cargo.lock"
+source_lock_hash=$(EXTRACT="$extract" SOURCE_ROOT="$source_lock_root/valid" bash -c '
+    set -euo pipefail
+    source "$EXTRACT"
+    source_dependency_lock_sha256 "$SOURCE_ROOT"
+')
+if command -v sha256sum >/dev/null 2>&1; then
+    expected_lock_hash=$(sha256sum "$REPO_ROOT/Cargo.lock" | awk '{print $1}')
+else
+    expected_lock_hash=$(shasum -a 256 "$REPO_ROOT/Cargo.lock" | awk '{print $1}')
+fi
+[ "$source_lock_hash" = "$expected_lock_hash" ] || {
+    echo "FAIL: source dependency digest does not bind the actual Cargo.lock bytes" >&2
+    exit 1
+}
+for invalid_lock in missing empty symlink; do
+    mkdir -p "$source_lock_root/$invalid_lock"
+    case "$invalid_lock" in
+        empty) : >"$source_lock_root/$invalid_lock/Cargo.lock" ;;
+        symlink) ln -s "$REPO_ROOT/Cargo.lock" "$source_lock_root/$invalid_lock/Cargo.lock" ;;
+    esac
+    if EXTRACT="$extract" SOURCE_ROOT="$source_lock_root/$invalid_lock" bash -c '
+        set -euo pipefail
+        source "$EXTRACT"
+        source_dependency_lock_sha256 "$SOURCE_ROOT"
+    '; then
+        echo "FAIL: source dependency digest accepted a $invalid_lock lockfile" >&2
+        exit 1
+    fi
+done
+
+source_paths_root="$transaction_root/cases/source-paths space-ü"
+for parser in python perl; do
+    parser_dir="$source_paths_root/parser-$parser"
+    mkdir -p "$parser_dir"
+    case "$parser" in
+        python) ln -s "$(type -P python3)" "$parser_dir/python3" ;;
+        perl) ln -s "$(type -P perl)" "$parser_dir/perl" ;;
+    esac
+done
+for shape in internal external symlink; do
+    source_root="$source_paths_root/$shape"
+    dependency_root="$source_root/dependency"
+    dependency_path=dependency
+    if [ "$shape" != internal ]; then
+        dependency_root="$source_root-sibling"
+        dependency_path="../$shape-sibling"
+    fi
+    mkdir -p "$source_root/src" "$dependency_root/src"
+    if [ "$shape" = symlink ]; then
+        ln -s "$dependency_root" "$source_root/dependency"
+        dependency_path=dependency
+    fi
+    printf '[package]\nname = "source_path_fixture"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\nexclude = ["dependency"]\n[dependencies]\nsource_path_dep = { path = "%s" }\n' \
+        "$dependency_path" >"$source_root/Cargo.toml"
+    printf '[package]\nname = "source_path_dep"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n' \
+        >"$dependency_root/Cargo.toml"
+    printf 'pub fn fixture() {}\n' >"$source_root/src/lib.rs"
+    printf 'pub fn dependency() {}\n' >"$dependency_root/src/lib.rs"
+    cargo generate-lockfile --offline --manifest-path "$source_root/Cargo.toml"
+    cargo metadata --locked --offline --format-version 1 \
+        --manifest-path "$source_root/Cargo.toml" >"$source_root/metadata.json"
+    for parser in python perl; do
+        accepted=0
+        if PATH="$source_paths_root/parser-$parser" EXTRACT="$extract" \
+            SOURCE_ROOT="$source_root" METADATA="$source_root/metadata.json" "$BASH" -c '
+                set -euo pipefail
+                source "$EXTRACT"
+                validate_source_dependency_paths "$SOURCE_ROOT" "$METADATA"
+            '; then accepted=1; fi
+        if { [ "$shape" = internal ] && [ "$accepted" -ne 1 ]; } || \
+            { [ "$shape" != internal ] && [ "$accepted" -ne 0 ]; }; then
+            echo "FAIL: $parser dependency verification returned $accepted for $shape real Cargo graph" >&2
+            exit 1
+        fi
+    done
+done
+for malformed in missing-packages empty-packages; do
+    case "$malformed" in
+        missing-packages) printf '{}\n' >"$source_paths_root/$malformed.json" ;;
+        empty-packages) printf '{"packages":[]}\n' >"$source_paths_root/$malformed.json" ;;
+    esac
+    for parser in python perl; do
+        if PATH="$source_paths_root/parser-$parser" EXTRACT="$extract" \
+            SOURCE_ROOT="$source_paths_root/internal" METADATA="$source_paths_root/$malformed.json" "$BASH" -c '
+                set -euo pipefail
+                source "$EXTRACT"
+                validate_source_dependency_paths "$SOURCE_ROOT" "$METADATA"
+            '; then
+            echo "FAIL: $parser accepted $malformed dependency metadata" >&2
+            exit 1
+        fi
+    done
+done
+
 source_receipt_dir="$transaction_root/cases/source-receipt"
 source_receipt_archive_path_file="$transaction_root/cases/source-receipt-archive-path"
 mkdir -p "$source_receipt_dir"
 cp "$transaction_root/old/am" "$source_receipt_dir/am"
 cp "$transaction_root/old/mcp-agent-mail" "$source_receipt_dir/mcp-agent-mail"
 EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_receipt_dir" \
-    ARCHIVE_PATH_FILE="$source_receipt_archive_path_file" bash -c '
+    SOURCE_LOCK_HASH="$source_lock_hash" ARCHIVE_PATH_FILE="$source_receipt_archive_path_file" bash -c '
         set -euo pipefail
         source "$EXTRACT"
         BIN_CLI=am
@@ -1274,9 +1815,7 @@ EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_recei
         SOURCE_INSTALL_RECEIPT_ENABLED=1
         SOURCE_INSTALL_RELEASE_TAG=v9.9.9
         SOURCE_INSTALL_COMMIT=1111111111111111111111111111111111111111
-        SOURCE_INSTALL_FRANKENSEARCH_COMMIT=2222222222222222222222222222222222222222
-        SOURCE_INSTALL_FAST_CMAES_COMMIT=3333333333333333333333333333333333333333
-        SOURCE_INSTALL_BEADS_RUST_COMMIT=4444444444444444444444444444444444444444
+        SOURCE_INSTALL_CARGO_LOCK_SHA256="$SOURCE_LOCK_HASH"
         install_binary_pair_transactional "$SOURCE_DIR/mcp-agent-mail" "$SOURCE_DIR/am" "$INSTALL_DIR"
         validate_binary_transaction_source_receipt "$BINARY_TRANSACTION_LAST_ARCHIVE_PATH"
         printf "%s\n" "$BINARY_TRANSACTION_LAST_ARCHIVE_PATH" >"$ARCHIVE_PATH_FILE"
@@ -1300,19 +1839,48 @@ source_cli_hash=$(EXTRACT="$extract" SOURCE_PATH="$transaction_root/new/am" bash
 ')
 source_receipt_expected="$transaction_root/cases/source-receipt.expected"
 printf '%s\n' \
-    'schema=1' \
+    'schema=2' \
     'install_method=exact-tag-source' \
     'release_tag=v9.9.9' \
     'source_commit=1111111111111111111111111111111111111111' \
-    'frankensearch_commit=2222222222222222222222222222222222222222' \
-    'fast_cmaes_commit=3333333333333333333333333333333333333333' \
-    'beads_rust_commit=4444444444444444444444444444444444444444' \
+    "cargo_lock_sha256=$source_lock_hash" \
     "server_sha256=$source_server_hash" \
     "cli_sha256=$source_cli_hash" >"$source_receipt_expected"
 if ! cmp -s "$source_receipt_expected" "$source_receipt_archive/source-receipt"; then
-    echo "FAIL: committed source receipt did not bind the exact tag, revisions, and pair hashes" >&2
+    echo "FAIL: committed source receipt did not bind the exact tag, source, lockfile, and pair hashes" >&2
     exit 1
 fi
+
+for malformed_receipt in invalid-lock obsolete-schema; do
+    malformed_dir="$transaction_root/cases/source-receipt-$malformed_receipt"
+    mkdir -p "$malformed_dir"
+    case "$malformed_receipt" in
+        invalid-lock)
+            sed 's/^cargo_lock_sha256=.*/cargo_lock_sha256=invalid/' \
+                "$source_receipt_archive/source-receipt" >"$malformed_dir/source-receipt" ;;
+        obsolete-schema)
+            sed 's/^schema=2$/schema=1/' \
+                "$source_receipt_archive/source-receipt" >"$malformed_dir/source-receipt" ;;
+    esac
+    malformed_hash=$(EXTRACT="$extract" SOURCE_PATH="$malformed_dir/source-receipt" bash -c '
+        source "$EXTRACT"
+        file_sha256_hex "$SOURCE_PATH"
+    ')
+    printf '%s\n' "$malformed_hash" >"$malformed_dir/source-receipt.sha256"
+    chmod 600 "$malformed_dir/source-receipt" "$malformed_dir/source-receipt.sha256"
+    if EXTRACT="$extract" RECEIPT_DIR="$malformed_dir" RECEIPT_HASH="$malformed_hash" \
+        SERVER_HASH="$source_server_hash" CLI_HASH="$source_cli_hash" bash -c '
+            set -euo pipefail
+            source "$EXTRACT"
+            TXN_SOURCE_RECEIPT_HASH="$RECEIPT_HASH"
+            TXN_NEW_SERVER_HASH="$SERVER_HASH"
+            TXN_NEW_CLI_HASH="$CLI_HASH"
+            validate_binary_transaction_source_receipt "$RECEIPT_DIR"
+        '; then
+        echo "FAIL: source receipt accepted $malformed_receipt with a valid hash witness" >&2
+        exit 1
+    fi
+done
 
 source_receipt_extra_dir="$transaction_root/cases/source-receipt-extra-field"
 mkdir -p "$source_receipt_extra_dir"
@@ -1346,7 +1914,7 @@ mkdir -p "$source_receipt_corrupt_dir"
 cp "$transaction_root/old/am" "$source_receipt_corrupt_dir/am"
 cp "$transaction_root/old/mcp-agent-mail" "$source_receipt_corrupt_dir/mcp-agent-mail"
 if EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_receipt_corrupt_dir" \
-    bash -c '
+    SOURCE_LOCK_HASH="$source_lock_hash" bash -c '
         set -euo pipefail
         source "$EXTRACT"
         BIN_CLI=am
@@ -1356,9 +1924,7 @@ if EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_re
         SOURCE_INSTALL_RECEIPT_ENABLED=1
         SOURCE_INSTALL_RELEASE_TAG=v9.9.9
         SOURCE_INSTALL_COMMIT=1111111111111111111111111111111111111111
-        SOURCE_INSTALL_FRANKENSEARCH_COMMIT=2222222222222222222222222222222222222222
-        SOURCE_INSTALL_FAST_CMAES_COMMIT=3333333333333333333333333333333333333333
-        SOURCE_INSTALL_BEADS_RUST_COMMIT=4444444444444444444444444444444444444444
+        SOURCE_INSTALL_CARGO_LOCK_SHA256="$SOURCE_LOCK_HASH"
         install_binary_pair_transactional \
             "$SOURCE_DIR/mcp-agent-mail" "$SOURCE_DIR/am" "$INSTALL_DIR" prepared
     '; then
@@ -1390,7 +1956,7 @@ mkdir -p "$source_receipt_missing_dir"
 cp "$transaction_root/old/am" "$source_receipt_missing_dir/am"
 cp "$transaction_root/old/mcp-agent-mail" "$source_receipt_missing_dir/mcp-agent-mail"
 if EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_receipt_missing_dir" \
-    bash -c '
+    SOURCE_LOCK_HASH="$source_lock_hash" bash -c '
         set -euo pipefail
         source "$EXTRACT"
         BIN_CLI=am
@@ -1400,9 +1966,7 @@ if EXTRACT="$extract" SOURCE_DIR="$transaction_root/new" INSTALL_DIR="$source_re
         SOURCE_INSTALL_RECEIPT_ENABLED=1
         SOURCE_INSTALL_RELEASE_TAG=v9.9.9
         SOURCE_INSTALL_COMMIT=1111111111111111111111111111111111111111
-        SOURCE_INSTALL_FRANKENSEARCH_COMMIT=2222222222222222222222222222222222222222
-        SOURCE_INSTALL_FAST_CMAES_COMMIT=3333333333333333333333333333333333333333
-        SOURCE_INSTALL_BEADS_RUST_COMMIT=4444444444444444444444444444444444444444
+        SOURCE_INSTALL_CARGO_LOCK_SHA256="$SOURCE_LOCK_HASH"
         install_binary_pair_transactional \
             "$SOURCE_DIR/mcp-agent-mail" "$SOURCE_DIR/am" "$INSTALL_DIR" prepared
     '; then
@@ -1643,9 +2207,11 @@ fi
 
 for source_control in \
     'fetch --quiet --depth 1 origin "refs/tags/${release_tag}"' \
-    'release_dependency_pin "$TMP/src" FRANKENSEARCH_COMMIT' \
-    'release_dependency_pin "$TMP/src" FAST_CMAES_COMMIT' \
-    'release_dependency_pin "$TMP/src" BEADS_RUST_COMMIT' \
+    'source_lock_hash=$(source_dependency_lock_sha256 "$TMP/src")' \
+    'built_lock_hash=$(source_dependency_lock_sha256 "$TMP/src")' \
+    '[ "$built_lock_hash" != "$source_lock_hash" ]' \
+    'cargo metadata --locked --format-version 1' \
+    'validate_source_dependency_paths "$TMP/src" "$TMP/source-metadata.json"' \
     'CARGO_TARGET_DIR="$source_target_dir"' \
     'cargo build --locked --release -p mcp-agent-mail -p mcp-agent-mail-cli' \
     'The installer will not silently substitute a source build.'; do
@@ -1654,6 +2220,10 @@ for source_control in \
         exit 1
     fi
 done
+if grep -Eq 'checkout_pinned_dependency|release_dependency_pin|frankensearch-rel-0332' "$INSTALL_SH"; then
+    echo "FAIL: source installation still provisions unused sibling checkouts" >&2
+    exit 1
+fi
 if grep -Fq 'binary-download:fallback_to_source' "$INSTALL_SH"; then
     echo "FAIL: release archive failure still silently changes into a source build" >&2
     exit 1
@@ -1773,5 +2343,44 @@ if [ -z "$ps_pair_start" ] || [ -z "$ps_pair_end" ] || \
     echo "FAIL: PowerShell binary pair path still deletes transaction evidence" >&2
     exit 1
 fi
+
+# GH#394: detect_platform selects aarch64-apple-darwin on Apple Silicon even when
+# invoked inside a Rosetta 2 shell (uname -m == x86_64, hw.optional.arm64 == 1),
+# while keeping x86_64-apple-darwin on Intel Macs (hw.optional.arm64 == 0).
+step "GH#394 Rosetta Apple Silicon vs Intel macOS platform detection"
+(
+    # shellcheck disable=SC1090
+    source "$extract"
+    FROM_SOURCE=0
+    ARTIFACT_URL=""
+    uname() {
+        case "${1:-}" in
+            -s) echo "Darwin" ;;
+            -m) echo "x86_64" ;;
+            *) command uname "$@" ;;
+        esac
+    }
+    sysctl() {
+        if [ "${1:-}" = "-n" ] && [ "${2:-}" = "hw.optional.arm64" ]; then
+            echo "1"
+            return 0
+        fi
+        return 1
+    }
+    detect_platform
+    [ "$ARCH" = "aarch64" ] || { echo "FAIL: Rosetta Apple Silicon expected ARCH=aarch64, got $ARCH" >&2; exit 1; }
+    [ "$TARGET" = "aarch64-apple-darwin" ] || { echo "FAIL: Rosetta Apple Silicon expected TARGET=aarch64-apple-darwin, got $TARGET" >&2; exit 1; }
+
+    sysctl() {
+        if [ "${1:-}" = "-n" ] && [ "${2:-}" = "hw.optional.arm64" ]; then
+            echo "0"
+            return 0
+        fi
+        return 1
+    }
+    detect_platform
+    [ "$ARCH" = "x86_64" ] || { echo "FAIL: Intel Mac expected ARCH=x86_64, got $ARCH" >&2; exit 1; }
+    [ "$TARGET" = "x86_64-apple-darwin" ] || { echo "FAIL: Intel Mac expected TARGET=x86_64-apple-darwin, got $TARGET" >&2; exit 1; }
+)
 
 step "ALL SCENARIOS PASSED"

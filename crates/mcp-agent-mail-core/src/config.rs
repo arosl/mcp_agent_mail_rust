@@ -408,6 +408,8 @@ pub struct Config {
     pub db_maintenance_enabled: bool,
     pub db_checkpoint_interval_secs: u64,
     pub db_analyze_interval_secs: u64,
+    // Compacts only the isolated ATC telemetry sidecar. Main-mailbox VACUUM
+    // requires an explicit offline `am doctor vacuum --yes` (GH#372).
     pub db_vacuum_interval_secs: u64,
     pub db_journal_size_limit_bytes: u64,
 
@@ -1000,12 +1002,17 @@ impl SearchRolloutConfig {
     /// Applies kill switch degradation (e.g., Hybrid -> Lexical if semantic disabled).
     #[must_use]
     pub fn effective_engine(&self, surface: &str) -> SearchEngine {
-        let base = self
-            .surface_overrides
+        self.allowed_engine(self.configured_engine(surface))
+    }
+
+    /// The engine configured for `surface` (its override, else the global
+    /// engine) before the kill switches are applied.
+    #[must_use]
+    pub fn configured_engine(&self, surface: &str) -> SearchEngine {
+        self.surface_overrides
             .get(surface)
             .copied()
-            .unwrap_or(self.engine);
-        self.allowed_engine(base)
+            .unwrap_or(self.engine)
     }
 
     /// `engine` with the kill switches applied: while semantic search is
@@ -1677,7 +1684,7 @@ impl Default for Config {
             db_maintenance_enabled: true,
             db_checkpoint_interval_secs: 300, // passive WAL checkpoint every 5 min
             db_analyze_interval_secs: 21_600, // refresh planner stats every 6 h
-            db_vacuum_interval_secs: 86_400,  // reclaim/defragment daily (0 disables)
+            db_vacuum_interval_secs: 86_400,  // ATC sidecar only, daily (0 disables)
             // 16 MiB WAL truncation cap: an automatic checkpoint over the cap is
             // promoted to TRUNCATE. Every fresh engine connection rescans the whole
             // WAL, so a smaller WAL is cheaper per send (br-v0ucm, br-yzk37).
@@ -3578,6 +3585,14 @@ fn process_env_override_value(key: &str) -> Option<String> {
 static TEST_SERIALIZER: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
+thread_local! {
+    /// Set while this thread is inside an override scope. Locking
+    /// `TEST_SERIALIZER` again from the same thread never returns, and every
+    /// later scope in the binary then queues behind it.
+    static IN_PROCESS_ENV_OVERRIDE_SCOPE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 struct ProcessEnvOverrideGuard {
     previous: Vec<(String, Option<String>)>,
 }
@@ -3600,14 +3615,23 @@ impl Drop for ProcessEnvOverrideGuard {
             }
         }
         global_config_cache_reset();
+        IN_PROCESS_ENV_OVERRIDE_SCOPE.set(false);
     }
 }
 
+/// Panics when called from inside another override scope on the same thread
+/// (including the isolated-storage-root helpers): pass every override to the
+/// outer scope instead.
 #[doc(hidden)]
 pub fn with_process_env_overrides_for_test<R>(
     overrides: &[(&str, &str)],
     f: impl FnOnce() -> R,
 ) -> R {
+    assert!(
+        !IN_PROCESS_ENV_OVERRIDE_SCOPE.get(),
+        "nested env-override scope: this thread already holds one and would deadlock \
+         the test binary; pass these overrides to the outer scope"
+    );
     let _lock = TEST_SERIALIZER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3627,6 +3651,7 @@ pub fn with_process_env_overrides_for_test<R>(
 
     global_config_cache_reset();
     let restore = ProcessEnvOverrideGuard { previous };
+    IN_PROCESS_ENV_OVERRIDE_SCOPE.set(true);
     let result = f();
     drop(restore);
     result
@@ -5834,23 +5859,111 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Index just past the `}` matching the `{` at `open`. Braces inside
-    /// string/char literals are not special-cased; the scanned blocks keep
-    /// them balanced.
+    /// comments and string, raw-string and char literals do not count: the
+    /// server's test module holds unbalanced ones (JSON fragments), and a
+    /// module that never closes is not stripped at all.
     fn matching_brace_end(source: &str, open: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
         let mut depth = 0usize;
-        for (offset, ch) in source[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
+        let mut at = open;
+        while at < bytes.len() {
+            at = match bytes[at] {
+                b'{' => {
+                    depth += 1;
+                    at + 1
+                }
+                b'}' => {
                     depth = depth.checked_sub(1)?;
                     if depth == 0 {
-                        return Some(open + offset + 1);
+                        return Some(at + 1);
+                    }
+                    at + 1
+                }
+                b'/' if bytes.get(at + 1) == Some(&b'/') => source[at..]
+                    .find('\n')
+                    .map_or(bytes.len(), |line| at + line),
+                b'/' if bytes.get(at + 1) == Some(&b'*') => block_comment_end(bytes, at)?,
+                b'"' => string_end(bytes, at + 1)?,
+                b'r' if opens_raw_literal(bytes, at) => {
+                    raw_string_end(source, at + 1).unwrap_or(at + 1)
+                }
+                b'\'' => char_literal_end(source, at).unwrap_or(at + 1),
+                _ => at + 1,
+            };
+        }
+        None
+    }
+
+    /// `r` at `at` starts a raw string (`r"`, `r#"`, `br"`) or a raw
+    /// identifier, not the tail of an identifier such as `bar`.
+    fn opens_raw_literal(bytes: &[u8], at: usize) -> bool {
+        let ends_identifier = at.checked_sub(1).is_some_and(|prev| {
+            let byte = bytes[prev];
+            (byte.is_ascii_alphanumeric() || byte == b'_') && byte != b'b'
+        });
+        !ends_identifier && matches!(bytes.get(at + 1), Some(b'"' | b'#'))
+    }
+
+    /// Past the `*/` closing the (nesting) block comment opened at `at`.
+    fn block_comment_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+        let mut nesting = 0usize;
+        while at + 1 < bytes.len() {
+            match (bytes[at], bytes[at + 1]) {
+                (b'/', b'*') => {
+                    nesting += 1;
+                    at += 2;
+                }
+                (b'*', b'/') => {
+                    nesting -= 1;
+                    at += 2;
+                    if nesting == 0 {
+                        return Some(at);
                     }
                 }
-                _ => {}
+                _ => at += 1,
             }
         }
         None
+    }
+
+    /// Past the unescaped `"` at or after `at`.
+    fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+        while at < bytes.len() {
+            match bytes[at] {
+                b'\\' => at += 2,
+                b'"' => return Some(at + 1),
+                _ => at += 1,
+            }
+        }
+        None
+    }
+
+    /// Past a raw string whose hashes/quote start at `at` (just after `r`),
+    /// or `None` when `r#` is a raw identifier rather than a string.
+    fn raw_string_end(source: &str, at: usize) -> Option<usize> {
+        let hashes = source[at..].bytes().take_while(|b| *b == b'#').count();
+        let body = at + hashes;
+        if source.as_bytes().get(body) != Some(&b'"') {
+            return None;
+        }
+        let close = format!("\"{}", "#".repeat(hashes));
+        source[body + 1..]
+            .find(&close)
+            .map(|end| body + 1 + end + close.len())
+    }
+
+    /// Past the char literal opening at `at`, or `None` for a lifetime/label.
+    fn char_literal_end(source: &str, at: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        if bytes.get(at + 1) == Some(&b'\\') {
+            // Skip the escaped character itself (it may be a quote), then
+            // the rest of the escape (`\u{7b}`) up to the closing quote.
+            let escaped = at + 2 + source[at + 2..].chars().next()?.len_utf8();
+            return source[escaped..].find('\'').map(|end| escaped + end + 1);
+        }
+        let ch = source[at + 1..].chars().next()?;
+        let close = at + 1 + ch.len_utf8();
+        (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
     }
 
     /// `source` without the item that starts at `header` (through the `}`
@@ -6179,6 +6292,31 @@ mod tests {
         assert_eq!(
             raw_rereads(&names, &sources),
             vec![("FOO_KNOB".to_string(), "a.rs".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_module_stripping_skips_braces_in_literals_and_comments() {
+        let source = r##"fn before() { var("KEEP_BEFORE"); }
+#[cfg(test)]
+mod tests {
+    const OPEN: &str = "{\"jsonrpc\"";
+    const RAW: &str = r#"}"{"#;
+    const BYTE: u8 = b'{';
+    const ESC: char = '\u{7b}';
+    const QUOTE: char = '\'';
+    fn life<'a>(x: &'a str) -> &'a str { x } // }
+    /* { /* } */ */
+    fn read() { var("TEST_ONLY"); }
+}
+fn after() { var("KEEP_AFTER"); }
+"##;
+        let stripped = strip_inline_test_modules(source);
+        assert!(stripped.contains("KEEP_BEFORE"), "{stripped}");
+        assert!(!stripped.contains("TEST_ONLY"), "{stripped}");
+        assert!(
+            stripped.contains("KEEP_AFTER"),
+            "the module must end at its own brace: {stripped}"
         );
     }
 
@@ -7491,6 +7629,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_env_override_scope_panics_instead_of_deadlocking() {
+        let nested = std::panic::catch_unwind(|| {
+            with_isolated_default_storage_root_for_test(|_| {
+                with_process_env_overrides_for_test(&[("HTTP_PORT", "48124")], || ());
+            });
+        });
+        let message = nested.expect_err("a nested scope must not proceed");
+        let message = message
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| message.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains("nested env-override scope"), "{message}");
+
+        // The unwound outer scope released the lock and restored its keys.
+        let (port, storage_root) =
+            with_process_env_overrides_for_test(&[("HTTP_PORT", "48125")], || {
+                (
+                    Config::from_env().http_port,
+                    process_env_override_value("STORAGE_ROOT"),
+                )
+            });
+        assert_eq!(port, 48125);
+        assert_eq!(storage_root, None);
+    }
+
     // -----------------------------------------------------------------------
     // C2/C3 — test-mode guard against default storage_root fall-through
     // -----------------------------------------------------------------------
@@ -8545,5 +8710,58 @@ mod tests {
         assert!(log_level_silences_dependency_warnings("off"));
         assert!(!log_level_silences_dependency_warnings("warn"));
         assert!(!log_level_silences_dependency_warnings("debug"));
+    }
+
+    /// br-kp1in.20: auxiliary runtime knobs (`AM_GIT_FLOCK_TIMEOUT_SECS`,
+    /// `AM_GIT_BINARY`, `AM_IDEMPOTENCY_RETENTION_SECS`, `STARTUP_READINESS_BIND_TIMEOUT_SECS`,
+    /// `AM_TUI_THREAD_PAGE_SIZE`, `AM_TUI_FULL_REDRAW_MAX_SECS`) route through
+    /// `env_value` / `infra_env_value` so `config.env` reaches them.
+    #[test]
+    fn user_config_env_reaches_flock_timeout_and_git_binary_overrides() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let xdg_config = tmp.path().join("xdg-config");
+        let app_config_dir = xdg_config.join(XDG_APP_DIR);
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&app_config_dir).expect("create app config dir");
+        std::fs::write(
+            app_config_dir.join("config.env"),
+            "AM_GIT_FLOCK_TIMEOUT_SECS=77\n\
+             AM_GIT_BINARY=/custom/git/from/user/config/env\n\
+             AM_IDEMPOTENCY_RETENTION_SECS=3600\n\
+             STARTUP_READINESS_BIND_TIMEOUT_SECS=45\n\
+             AM_TUI_THREAD_PAGE_SIZE=150\n\
+             AM_TUI_FULL_REDRAW_MAX_SECS=12.5\n",
+        )
+        .expect("write config.env");
+
+        let home_str = home.to_string_lossy().into_owned();
+        let xdg_str = xdg_config.to_string_lossy().into_owned();
+        with_process_env_overrides_for_test(
+            &[
+                ("HOME", home_str.as_str()),
+                ("XDG_CONFIG_HOME", xdg_str.as_str()),
+            ],
+            || {
+                assert_eq!(crate::git_lock::flock_timeout_secs(), 77);
+                assert_eq!(
+                    infra_env_value("AM_GIT_BINARY").as_deref(),
+                    Some("/custom/git/from/user/config/env")
+                );
+                assert_eq!(
+                    env_value("AM_IDEMPOTENCY_RETENTION_SECS").as_deref(),
+                    Some("3600")
+                );
+                assert_eq!(
+                    env_value("STARTUP_READINESS_BIND_TIMEOUT_SECS").as_deref(),
+                    Some("45")
+                );
+                assert_eq!(env_value("AM_TUI_THREAD_PAGE_SIZE").as_deref(), Some("150"));
+                assert_eq!(
+                    env_value("AM_TUI_FULL_REDRAW_MAX_SECS").as_deref(),
+                    Some("12.5")
+                );
+            },
+        );
     }
 }

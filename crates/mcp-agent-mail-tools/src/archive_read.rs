@@ -3,9 +3,11 @@
 //! Degraded mailbox reads are expensive: they replay the Git archive and merge
 //! readable live-only state into a disposable `SQLite` database.  This module
 //! gives every tool and resource in a process one owner for that work.  A
-//! snapshot is published only after indexed archive markers and exact live
-//! database generations taken before and after reconstruction agree, and its
-//! pool is incapable of mutation.
+//! snapshot is published only after indexed archive markers (including
+//! available cross-process epoch tokens) and exact live database generations
+//! taken before and after reconstruction agree, and its pool is incapable of
+//! mutation. These markers detect observed remote changes; they do not hold a
+//! cross-process mutation lease.
 
 use asupersync::Cx;
 use sha2::{Digest, Sha256};
@@ -201,6 +203,15 @@ static WRITER_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static TEST_BUILD_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_LIVE_DECISION_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static LIVE_READ_AFTER_COMPARISON_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn canonicalish(path: &Path) -> Result<PathBuf, AcquireError> {
     if let Ok(canonical) = path.canonicalize() {
         return Ok(canonical);
@@ -279,8 +290,20 @@ pub struct WriteGuard {
 }
 
 impl WriteGuard {
+    #[cfg(test)]
     pub(crate) fn begin(storage_root: &Path, sqlite_path: Option<&Path>) -> Self {
         let write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
+        Self::from_activity(storage_root, sqlite_path, write_activity)
+    }
+
+    /// Attach archive generation tracking to an already admitted live writer.
+    /// The caller retains the same database-promotion exclusion through this
+    /// guard; entering and leaving still invalidate every overlapping build.
+    pub(crate) fn from_activity(
+        storage_root: &Path,
+        sqlite_path: Option<&Path>,
+        write_activity: mcp_agent_mail_db::write_barrier::WriteActivityGuard,
+    ) -> Self {
         WRITERS_ACTIVE.fetch_add(1, Ordering::AcqRel);
         WRITER_EPOCH.fetch_add(1, Ordering::AcqRel);
         let slot = sqlite_path
@@ -583,7 +606,7 @@ fn validate_inventory(
 ) -> Result<(), AcquireError> {
     if inventory.parse_errors != 0 {
         return Err(AcquireError::Failed(format!(
-            "archive inventory found {} malformed canonical message artifact(s); refusing partial publication",
+            "archive inventory found {} unreadable or malformed artifacts or directory entries; refusing partial publication",
             inventory.parse_errors
         )));
     }
@@ -656,11 +679,128 @@ fn private_snapshot_probe(path: &Path) -> Result<mcp_agent_mail_db::DbConn, Stri
     Ok(conn)
 }
 
+#[cfg(unix)]
+fn live_primary_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::symlink_metadata(path).ok()?;
+    // The guarded database connection retains the inode during comparison.
+    // Opening and closing an extra raw fd here could drop this process's
+    // SQLite fcntl locks, so identity sampling must stay descriptor-neutral.
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn live_primary_identity(path: &Path) -> Option<same_file::Handle> {
+    // Retain the Windows file identity with the existing no-follow opener.
+    // Neither size nor timestamps identify a file across ordinary writes.
+    let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path).ok()?;
+    same_file::Handle::from_file(file).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn live_primary_identity(_path: &Path) -> Option<()> {
+    None
+}
+
+/// Compare the archive with one committed live database snapshot. A durable
+/// writer may remain active throughout this read: a deferred transaction
+/// requires no writer lease and keeps the separate inventory queries coherent.
+fn live_snapshot_requires_archive(
+    conn: &mcp_agent_mail_db::GuardedReadOnlyConn,
+    scope: &Scope,
+    database_url: &str,
+    inventory: &mcp_agent_mail_db::ArchiveMessageInventory,
+) -> Result<bool, AcquireError> {
+    conn.execute_raw("BEGIN").map_err(AcquireError::failed)?;
+    let result = (|| {
+        // Opening a SQLite file alone does not prove its message table can be
+        // read. This also pins the snapshot before the multi-query inventory.
+        conn.query_sync("SELECT id FROM messages LIMIT 1", &[])
+            .map_err(AcquireError::failed)?;
+        if crate::tool_util::read_archive_inventory_has_state(inventory)
+            && crate::tool_util::live_db_is_suspect(
+                database_url,
+                &scope.storage_root,
+                &scope.sqlite_path,
+            )
+        {
+            return Ok(true);
+        }
+        crate::tool_util::read_archive_is_ahead(
+            &scope.storage_root,
+            &scope.sqlite_path,
+            conn,
+            inventory,
+        )
+        .map_err(AcquireError::Failed)
+    })();
+    // This owned, query-only connection is never returned to a pool. Finish
+    // its transaction even if a query failed; no caller cancellation can skip
+    // cleanup or turn an incomplete comparison into a positive decision.
+    let finished = conn.execute_raw("ROLLBACK").map_err(AcquireError::failed);
+    result.and_then(|required| finished.map(|()| required))
+}
+
+/// Prove only that the existing live database is sufficient for this read.
+///
+/// GH#388: choosing the live source must not require every unrelated tool to
+/// drop its durable write lease. We still require a stable archive observation
+/// and a real live read snapshot. Missing, suspect or archive-ahead state, and
+/// ambiguous archive/probe results, retain the ordinary reconstruction path.
+/// No result is cached: a later archive publication or database replacement
+/// must be compared afresh rather than inheriting an earlier Live decision.
+fn live_read_is_sufficient(
+    scope: &Scope,
+    database_url: &str,
+    cx: &Cx,
+) -> Result<bool, AcquireError> {
+    if cx.is_cancel_requested() {
+        return Err(AcquireError::Cancelled);
+    }
+    let Ok(before) = archive_generation(scope) else {
+        return Ok(false);
+    };
+    let Some(primary_before) = live_primary_identity(&scope.sqlite_path) else {
+        return Ok(false);
+    };
+    let Ok(conn) = live_probe(&scope.sqlite_path) else {
+        return Ok(false);
+    };
+    if live_primary_identity(&scope.sqlite_path).as_ref() != Some(&primary_before) {
+        return Ok(false);
+    }
+    let inventory = crate::tool_util::read_archive_inventory(&scope.storage_root);
+    if cx.is_cancel_requested() {
+        return Err(AcquireError::Cancelled);
+    }
+    if inventory.parse_errors != 0
+        || !matches!(
+            live_snapshot_requires_archive(&conn, scope, database_url, &inventory),
+            Ok(false)
+        )
+    {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if let Some(hook) = LIVE_READ_AFTER_COMPARISON_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    if cx.is_cancel_requested() {
+        return Err(AcquireError::Cancelled);
+    }
+    Ok(
+        live_primary_identity(&scope.sqlite_path).as_ref() == Some(&primary_before)
+            && archive_generation(scope).is_ok_and(|after| after == before),
+    )
+}
+
 fn snapshot_required(
     scope: &Scope,
     database_url: &str,
     inventory: &mcp_agent_mail_db::ArchiveMessageInventory,
 ) -> Result<bool, AcquireError> {
+    validate_inventory(inventory)?;
     let archive_has_state = crate::tool_util::read_archive_inventory_has_state(inventory);
     match live_probe(&scope.sqlite_path) {
         Ok(conn) => {
@@ -930,7 +1070,12 @@ fn run_build(slot: &Slot, database_url: &str, build: &Build) -> Result<BuildOutp
 }
 
 fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireError>) {
-    mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+    // A last snapshot owner closes its pool and removes its temporary database
+    // family. Carry both displaced and rejected snapshots out of publication
+    // exclusion: cleanup has no authority over the newly published generation.
+    let mut retired = None;
+    let mut rejected = None;
+    let completion = mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
         let mut state = slot
             .state
             .lock()
@@ -940,11 +1085,10 @@ fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireE
             .as_ref()
             .is_none_or(|active| active.token != build.token)
         {
-            drop(state);
-            build.completion.finish(Err(AcquireError::Busy(
+            rejected = Some(result);
+            return Err(AcquireError::Busy(
                 "archive-read snapshot build ownership changed before publication".to_string(),
-            )));
-            return;
+            ));
         }
         let result = match result {
             Ok(output)
@@ -957,7 +1101,7 @@ fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireE
                     && mcp_agent_mail_storage::archive_mutation_epoch() == build.archive_epoch
                     && state.writers == 0 =>
             {
-                state.ready = Some(Ready {
+                retired = state.ready.replace(Ready {
                     generation: output.generation,
                     cheap: output.cheap,
                     decision: output.decision,
@@ -968,7 +1112,8 @@ fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireE
                 });
                 Ok(())
             }
-            Ok(_) => {
+            Ok(output) => {
+                rejected = Some(Ok(output));
                 tracing::debug!(
                     deadline_ok = Instant::now() < build.deadline,
                     invalidation_epoch = slot.invalidation_epoch.load(Ordering::Acquire),
@@ -989,13 +1134,14 @@ fn finish_build(slot: &Slot, build: &Build, result: Result<BuildOutput, AcquireE
             Err(error) => Err(error),
         };
         state.building = None;
-        drop(state);
-        // Finishing outside the state lock keeps lock nesting one-level
-        // (completion has its own mutex); waiters re-check under the state
-        // lock with a bounded wait, so the tiny gap is at most one slice.
-        build.completion.finish(result);
+        result
     });
+    // Publish completion and wake readers before potentially slow destruction,
+    // outside both the slot mutex and the native archive publication fence.
+    build.completion.finish(completion);
     slot.wake.notify_all();
+    drop(retired);
+    drop(rejected);
 }
 
 fn claim_build(slot: &Slot, deadline: Instant) -> Result<Option<Build>, AcquireError> {
@@ -1298,6 +1444,20 @@ pub fn acquire_if_needed(
             }
         }
 
+        // A transient physical archive mutation may have prevented the first
+        // live comparison. Retry it on every acquisition pass: otherwise a
+        // healthy read could remain trapped behind a long-lived durable writer
+        // even after that short archive window has ended.
+        let live = live_read_is_sufficient(&slot.scope, database_url, cx)?;
+        #[cfg(test)]
+        TEST_LIVE_DECISION_ATTEMPTS.fetch_add(1, Ordering::Release);
+        if cx.is_cancel_requested() {
+            return Err(AcquireError::Cancelled);
+        }
+        if live {
+            return Ok(None);
+        }
+
         let build = if let Some(build) = building {
             build
         } else {
@@ -1344,6 +1504,7 @@ pub fn reset_for_test() {
     registry.slots.clear();
     drop(registry);
     TEST_BUILD_DELAY_MS.store(0, Ordering::Release);
+    TEST_LIVE_DECISION_ATTEMPTS.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -1355,9 +1516,352 @@ pub fn writer_epoch_for_test() -> u64 {
 mod tests {
     use super::*;
     use asupersync::runtime::RuntimeBuilder;
-    use std::sync::Barrier;
+    use std::cell::RefCell;
+    use std::sync::{Barrier, mpsc};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SnapshotDropObserver {
+        path: PathBuf,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    std::thread_local! {
+        static SNAPSHOT_DROP_OBSERVER: RefCell<Option<SnapshotDropObserver>> =
+            const { RefCell::new(None) };
+    }
+
+    // Observe the real SharedSnapshot's last-owner destruction, immediately
+    // before its actual pool and temporary directory are dropped. No database,
+    // publication fence, or cleanup implementation is substituted by this hook.
+    impl Drop for SharedSnapshot {
+        fn drop(&mut self) {
+            let observer = SNAPSHOT_DROP_OBSERVER
+                .try_with(|slot| slot.borrow_mut().take())
+                .ok()
+                .flatten();
+            if let Some(observer) = observer {
+                assert_eq!(self.path(), observer.path);
+                observer.entered.send(()).expect("observe snapshot drop");
+                observer
+                    .release
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("release snapshot cleanup after bounded observations");
+            }
+        }
+    }
+
+    fn isolated_retirement_test() -> bool {
+        const CHILD: &str = "AM_TEST_ARCHIVE_SNAPSHOT_RETIREMENT_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("named libtest thread");
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .expect("run isolated snapshot retirement test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated {name} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        true
+    }
+
+    fn retirement_fixture() -> (tempfile::TempDir, Arc<Slot>, String) {
+        reset_for_test();
+        let directory = tempfile::tempdir().expect("snapshot retirement fixture");
+        let root = directory.path().canonicalize().expect("canonical fixture");
+        let storage_root = root.join("archive");
+        let sqlite_path = root.join("missing-live.sqlite3");
+        write_archive_fixture(&storage_root);
+        let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&sqlite_path);
+        let slot = slot_for(scope(&storage_root, &sqlite_path).expect("snapshot scope"))
+            .expect("snapshot slot");
+        (directory, slot, database_url)
+    }
+
+    fn retirement_build(slot: &Slot, database_url: &str) -> (Build, BuildOutput) {
+        let build = claim_build(slot, Instant::now() + BUILD_TIMEOUT)
+            .expect("claim snapshot build")
+            .expect("snapshot build owner");
+        let output = run_build(slot, database_url, &build).expect("build actual archive snapshot");
+        assert!(matches!(&output.decision, Decision::Snapshot(_)));
+        (build, output)
+    }
+
+    fn snapshot_decision_path(decision: &Decision) -> Option<PathBuf> {
+        match decision {
+            Decision::Live => None,
+            Decision::Snapshot(snapshot) => Some(snapshot.path().to_path_buf()),
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum RetirementCase {
+        Replacement,
+        Superseded,
+        StaleToken,
+    }
+
+    fn assert_snapshot_retirement_outside_publication(case: RetirementCase) {
+        let (_directory, slot, database_url) = retirement_fixture();
+        let live_before = snapshot_family(&slot.scope.sqlite_path);
+        let (first, output) = retirement_build(&slot, &database_url);
+        let first_path = snapshot_decision_path(&output.decision).expect("first snapshot path");
+        finish_build(&slot, &first, Ok(output));
+        assert_eq!(first.completion.result(), Some(Ok(())));
+
+        // Use the ordinary writer invalidation protocol to force a genuinely
+        // new reconstruction instead of cloning the existing ready decision.
+        drop(WriteGuard::begin(
+            &slot.scope.storage_root,
+            Some(&slot.scope.sqlite_path),
+        ));
+        let (build, output) = retirement_build(&slot, &database_url);
+        let output_path = snapshot_decision_path(&output.decision).expect("new snapshot path");
+        assert_ne!(output_path, first_path);
+        let (retiring_path, ready_path, newer_owner) = match case {
+            RetirementCase::Replacement => (first_path, output_path, None),
+            RetirementCase::Superseded => {
+                drop(WriteGuard::begin(
+                    &slot.scope.storage_root,
+                    Some(&slot.scope.sqlite_path),
+                ));
+                (output_path, first_path, None)
+            }
+            RetirementCase::StaleToken => {
+                fail_claimed_build(
+                    &slot,
+                    &build,
+                    AcquireError::Busy("fixture advanced build ownership".into()),
+                );
+                let newer = claim_build(&slot, Instant::now() + BUILD_TIMEOUT)
+                    .expect("claim newer build")
+                    .expect("newer build owner");
+                (output_path, first_path, Some(newer))
+            }
+        };
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let publisher_slot = Arc::clone(&slot);
+        let publisher_build = build.clone();
+        let observed_path = retiring_path.clone();
+        let publisher = std::thread::spawn(move || {
+            SNAPSHOT_DROP_OBSERVER.with(|observer| {
+                *observer.borrow_mut() = Some(SnapshotDropObserver {
+                    path: observed_path,
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            });
+            finish_build(&publisher_slot, &publisher_build, Ok(output));
+        });
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+        let completion_before_cleanup = build.completion.result();
+        let state_before_cleanup = slot.state.try_lock().ok().map(|state| {
+            (
+                state
+                    .ready
+                    .as_ref()
+                    .and_then(|ready| snapshot_decision_path(&ready.decision)),
+                state.building.as_ref().map(|active| active.token),
+            )
+        });
+        let file_exists_during_cleanup = retiring_path.is_file();
+        let newer_completion_untouched = newer_owner
+            .as_ref()
+            .is_none_or(|newer| newer.completion.result().is_none());
+
+        let (fence_tx, fence_rx) = mpsc::channel();
+        let contender = std::thread::spawn(move || {
+            mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+                let _ = fence_tx.send(());
+            });
+        });
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let waiter_slot = Arc::clone(&slot);
+        let mut waiter_build = build;
+        waiter_build.deadline = waiter_build
+            .deadline
+            .min(Instant::now() + Duration::from_secs(5));
+        let waiter = std::thread::spawn(move || {
+            let result = wait_for_build(&waiter_slot, &waiter_build, &Cx::for_testing());
+            let _ = waiter_tx.send(result);
+        });
+        let fence_before_cleanup = fence_rx.recv_timeout(Duration::from_secs(2));
+        let waiter_before_cleanup = waiter_rx.recv_timeout(Duration::from_secs(2));
+
+        // Release and join even against the old implementation, which keeps
+        // the native fence (and, for replacement, the slot) inside this drop.
+        let _ = release_tx.send(());
+        let publisher_result = publisher.join();
+        let contender_result = contender.join();
+        let waiter_result = waiter.join();
+        let expected_token = newer_owner.as_ref().map(|newer| newer.token);
+        if let Some(newer) = &newer_owner {
+            fail_claimed_build(&slot, newer, AcquireError::Busy("fixture finished".into()));
+        }
+        let retired_file_removed = !retiring_path.exists();
+        let live_after = snapshot_family(&slot.scope.sqlite_path);
+        reset_for_test();
+
+        assert!(
+            entered.is_ok(),
+            "the last snapshot owner must reach cleanup"
+        );
+        assert!(publisher_result.is_ok(), "snapshot publisher panicked");
+        assert!(contender_result.is_ok(), "native fence contender panicked");
+        assert!(waiter_result.is_ok(), "snapshot waiter panicked");
+        assert!(
+            fence_before_cleanup.is_ok(),
+            "snapshot retirement held the native publication fence"
+        );
+        assert_eq!(
+            state_before_cleanup,
+            Some((Some(ready_path), expected_token)),
+            "retirement must release the slot without replacing a newer build owner"
+        );
+        let build_succeeded = matches!(case, RetirementCase::Replacement);
+        assert_eq!(
+            completion_before_cleanup.as_ref().map(Result::is_ok),
+            Some(build_succeeded),
+            "build completion must precede snapshot cleanup"
+        );
+        assert_eq!(
+            waiter_before_cleanup.as_ref().ok().map(Result::is_ok),
+            Some(build_succeeded),
+            "a real build waiter must finish while cleanup remains blocked"
+        );
+        assert!(newer_completion_untouched);
+        assert!(file_exists_during_cleanup);
+        assert!(
+            retired_file_removed,
+            "the actual temporary family must retire"
+        );
+        assert_eq!(live_after, live_before);
+    }
+
+    #[test]
+    fn snapshot_replacement_releases_publication_before_retirement() {
+        if !isolated_retirement_test() {
+            assert_snapshot_retirement_outside_publication(RetirementCase::Replacement);
+        }
+    }
+
+    #[test]
+    fn superseded_snapshot_releases_publication_before_retirement() {
+        if !isolated_retirement_test() {
+            assert_snapshot_retirement_outside_publication(RetirementCase::Superseded);
+        }
+    }
+
+    #[test]
+    fn stale_snapshot_result_releases_publication_before_retirement() {
+        if !isolated_retirement_test() {
+            assert_snapshot_retirement_outside_publication(RetirementCase::StaleToken);
+        }
+    }
+
+    #[test]
+    fn retired_snapshot_remains_queryable_until_its_last_reader_releases_it() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = retirement_fixture();
+        let (first, output) = retirement_build(&slot, &database_url);
+        let reader = output.decision.snapshot().expect("reader owns snapshot");
+        let reader_path = reader.path().to_path_buf();
+        finish_build(&slot, &first, Ok(output));
+        drop(WriteGuard::begin(
+            &slot.scope.storage_root,
+            Some(&slot.scope.sqlite_path),
+        ));
+        let (replacement, output) = retirement_build(&slot, &database_url);
+        let replacement_path =
+            snapshot_decision_path(&output.decision).expect("replacement snapshot path");
+        finish_build(&slot, &replacement, Ok(output));
+        assert_eq!(replacement.completion.result(), Some(Ok(())));
+        assert_eq!(Arc::strong_count(&reader), 1);
+        assert!(
+            reader_path.is_file(),
+            "the old reader still owns its family"
+        );
+
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("query retained snapshot");
+        let cx = Cx::for_testing();
+        let conn = match runtime.block_on(reader.pool.acquire(&cx)) {
+            asupersync::Outcome::Ok(conn) => conn,
+            asupersync::Outcome::Err(error) => {
+                panic!("retired snapshot reader could not acquire its pool: {error}")
+            }
+            asupersync::Outcome::Cancelled(_) => panic!("retired snapshot reader was cancelled"),
+            asupersync::Outcome::Panicked(_) => panic!("retired snapshot reader panicked"),
+        };
+        let rows = conn
+            .query_sync("SELECT subject FROM messages WHERE id = 1", &[])
+            .expect("query old immutable snapshot after replacement");
+        assert_eq!(
+            rows[0].get_named::<String>("subject").expect("subject"),
+            "hello"
+        );
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[])
+                .expect("query-only reader")[0]
+                .get_named::<i64>("query_only")
+                .expect("query-only flag"),
+            1
+        );
+        drop(conn);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let observed_path = reader_path.clone();
+        let last_reader = std::thread::spawn(move || {
+            SNAPSHOT_DROP_OBSERVER.with(|observer| {
+                *observer.borrow_mut() = Some(SnapshotDropObserver {
+                    path: observed_path,
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            });
+            drop(reader);
+        });
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+        let ready_while_reader_retires = slot.state.try_lock().ok().and_then(|state| {
+            state
+                .ready
+                .as_ref()
+                .and_then(|ready| snapshot_decision_path(&ready.decision))
+        });
+        let (fence_tx, fence_rx) = mpsc::channel();
+        let contender = std::thread::spawn(move || {
+            mcp_agent_mail_storage::with_archive_snapshot_publication_fence(|| {
+                let _ = fence_tx.send(());
+            });
+        });
+        let fence_before_cleanup = fence_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let reader_result = last_reader.join();
+        let contender_result = contender.join();
+        let retired_file_removed = !reader_path.exists();
+        reset_for_test();
+
+        assert!(entered.is_ok(), "the last reader must own actual cleanup");
+        assert!(reader_result.is_ok());
+        assert!(contender_result.is_ok());
+        assert!(fence_before_cleanup.is_ok());
+        assert_eq!(ready_while_reader_retires, Some(replacement_path));
+        assert!(retired_file_removed);
+    }
 
     /// Proves the configured stack actually carries a frame depth that would
     /// abort on the 2 MiB default, i.e. that `.stack_size()` is really applied.
@@ -1395,6 +1899,10 @@ mod tests {
             ..mcp_agent_mail_core::Config::default()
         };
         mcp_agent_mail_storage::ensure_archive_root(&config).expect("initialize archive root");
+        write_archive_fixture_files(root);
+    }
+
+    fn write_archive_fixture_files(root: &Path) {
         let project = root.join("projects").join("single-flight-project");
         let agent = project.join("agents").join("Alice");
         let messages = project.join("messages").join("2026").join("07");
@@ -1415,6 +1923,378 @@ mod tests {
             "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[],\"cc\":[],\"bcc\":[],\"subject\":\"hello\",\"body_md\":\"body\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-07-19T00:00:00Z\",\"attachments\":[]}\n---\n\nbody\n",
         )
         .expect("write message");
+    }
+
+    fn live_read_fixture() -> (tempfile::TempDir, Arc<Slot>, String) {
+        let (directory, slot, database_url) = retirement_fixture();
+        let stats = mcp_agent_mail_db::reconstruct_from_archive(
+            &slot.scope.sqlite_path,
+            &slot.scope.storage_root,
+        )
+        .expect("seed a real database matching the archive");
+        assert_eq!(stats.messages, 1);
+        (directory, slot, database_url)
+    }
+
+    fn add_second_archive_message(storage_root: &Path) {
+        let config = mcp_agent_mail_core::Config {
+            storage_root: storage_root.to_path_buf(),
+            ..mcp_agent_mail_core::Config::default()
+        };
+        let archive = mcp_agent_mail_storage::ensure_archive(&config, "single-flight-project")
+            .expect("open the existing project archive");
+        mcp_agent_mail_storage::write_message_bundle(
+            &archive,
+            &config,
+            &serde_json::json!({
+                "id": 2,
+                "from": "Alice",
+                "to": [],
+                "cc": [],
+                "bcc": [],
+                "subject": "later",
+                "importance": "normal",
+                "ack_required": false,
+                "created_ts": "2026-07-19T00:00:01Z",
+                "attachments": [],
+            }),
+            "archive-only body",
+            "Alice",
+            &[],
+            &[],
+            None,
+        )
+        .expect("publish a later canonical archive message");
+    }
+
+    #[test]
+    fn live_read_decision_ignores_same_and_unrelated_durable_writers() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        for same_mailbox in [true, false] {
+            let other_root = slot.scope.storage_root.with_file_name("other-archive");
+            let other_path = slot.scope.sqlite_path.with_file_name("other.sqlite3");
+            let writer = if same_mailbox {
+                WriteGuard::begin(&slot.scope.storage_root, Some(&slot.scope.sqlite_path))
+            } else {
+                WriteGuard::begin(&other_root, Some(&other_path))
+            };
+            let cx = Cx::for_testing();
+            let cancelled = cx.clone();
+            let (finished, completion) = mpsc::channel();
+            let watchdog = std::thread::spawn(move || {
+                if completion.recv_timeout(Duration::from_secs(10)).is_err() {
+                    cancelled.set_cancel_requested(true);
+                }
+            });
+            let result = acquire_if_needed(
+                &slot.scope.storage_root,
+                &slot.scope.sqlite_path,
+                &database_url,
+                &cx,
+            );
+            let _ = finished.send(());
+            watchdog.join().expect("join bounded read watchdog");
+            let returned_while_writer_active = WRITERS_ACTIVE.load(Ordering::Acquire) != 0;
+            drop(writer);
+            assert!(returned_while_writer_active);
+            assert!(
+                matches!(result, Ok(None)),
+                "a current live database must remain readable with same_mailbox={same_mailbox}: {:?}",
+                result.err()
+            );
+            assert_eq!(slot.reconstructions.load(Ordering::Acquire), 0);
+            let state = slot.state.lock().unwrap();
+            assert!(state.building.is_none());
+            assert!(
+                state.ready.is_none(),
+                "the positive live proof is not cached"
+            );
+            drop(state);
+        }
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_retries_after_physical_archive_contention() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let writer = WriteGuard::begin(&slot.scope.storage_root, Some(&slot.scope.sqlite_path));
+        let index_lock = slot.scope.storage_root.join(".git").join("index.lock");
+        let lock_file = File::create_new(&index_lock).expect("hold a real Git index lock");
+        let cx = Cx::for_testing();
+        let reader_cx = cx.clone();
+        let reader_scope = slot.scope.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = acquire_if_needed(
+                &reader_scope.storage_root,
+                &reader_scope.sqlite_path,
+                &database_url,
+                &reader_cx,
+            );
+            let _ = result_tx.send(result);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) == 0 && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let attempted_while_archive_busy = TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) != 0;
+        let premature = result_rx.try_recv();
+        drop(lock_file);
+        fs::rename(
+            &index_lock,
+            index_lock.with_file_name("retained-index-lock"),
+        )
+        .expect("release the Git index lock without deleting its evidence");
+        let result = result_rx.recv_timeout(Duration::from_secs(10));
+        cx.set_cancel_requested(true);
+        reader.join().expect("join live decision reader");
+        let returned_while_writer_active = WRITERS_ACTIVE.load(Ordering::Acquire) != 0;
+        drop(writer);
+        assert!(attempted_while_archive_busy);
+        assert!(
+            premature.is_err(),
+            "physical archive ambiguity must not certify Live"
+        );
+        assert!(returned_while_writer_active);
+        assert!(
+            matches!(result, Ok(Ok(None))),
+            "the live read must complete before the durable writer releases its lease"
+        );
+        assert!(TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) >= 2);
+        assert_eq!(slot.reconstructions.load(Ordering::Acquire), 0);
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_retries_after_physical_mutation_window() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let writer = WriteGuard::begin(&slot.scope.storage_root, Some(&slot.scope.sqlite_path));
+        let cx = Cx::for_testing();
+        let reader_cx = cx.clone();
+        let reader_scope = slot.scope.clone();
+        let (result_tx, result_rx) = mpsc::channel();
+        let (reader, attempted_while_archive_busy, premature) =
+            mcp_agent_mail_storage::with_archive_mutation_for_test(
+                &slot.scope.storage_root,
+                || {
+                    let reader = std::thread::spawn(move || {
+                        let result = acquire_if_needed(
+                            &reader_scope.storage_root,
+                            &reader_scope.sqlite_path,
+                            &database_url,
+                            &reader_cx,
+                        );
+                        let _ = result_tx.send(result);
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) == 0
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    let attempted = TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) != 0;
+                    (reader, attempted, result_rx.try_recv())
+                },
+            );
+        let result = result_rx.recv_timeout(Duration::from_secs(10));
+        cx.set_cancel_requested(true);
+        reader.join().expect("join live decision reader");
+        let returned_while_writer_active = WRITERS_ACTIVE.load(Ordering::Acquire) != 0;
+        drop(writer);
+        assert!(attempted_while_archive_busy);
+        assert!(
+            premature.is_err(),
+            "physical archive ambiguity must not certify Live"
+        );
+        assert!(returned_while_writer_active);
+        assert!(
+            matches!(result, Ok(Ok(None))),
+            "the live read must complete before the durable writer releases its lease"
+        );
+        assert!(TEST_LIVE_DECISION_ATTEMPTS.load(Ordering::Acquire) >= 2);
+        assert_eq!(slot.reconstructions.load(Ordering::Acquire), 0);
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_rechecks_archive_after_a_cached_live_choice() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let build = claim_build(&slot, Instant::now() + BUILD_TIMEOUT)
+            .expect("claim the original live decision")
+            .expect("own the original live decision");
+        let output = run_build(&slot, &database_url, &build).expect("original live decision");
+        assert!(matches!(output.decision, Decision::Live));
+        finish_build(&slot, &build, Ok(output));
+        assert!(matches!(build.completion.result(), Some(Ok(()))));
+
+        // Advance the native epoch without committing Git. A previous Live
+        // decision must not hide durable archive-only mail at the next read.
+        add_second_archive_message(&slot.scope.storage_root);
+        let writer = WriteGuard::begin(&slot.scope.storage_root, Some(&slot.scope.sqlite_path));
+        let cx = Cx::for_testing();
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        assert!(matches!(
+            claim_build(&slot, Instant::now() + BUILD_TIMEOUT),
+            Err(AcquireError::Busy(_))
+        ));
+        drop(writer);
+        let snapshot = acquire_if_needed(
+            &slot.scope.storage_root,
+            &slot.scope.sqlite_path,
+            &database_url,
+            &cx,
+        )
+        .expect("archive-ahead recovery read")
+        .expect("archive-ahead evidence must still reconstruct");
+        let rows = private_snapshot_probe(snapshot.path())
+            .unwrap()
+            .query_sync("SELECT id FROM messages ORDER BY id", &[])
+            .unwrap();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|row| row.get_named::<i64>("id").unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2]);
+        let live_rows = live_probe(&slot.scope.sqlite_path)
+            .unwrap()
+            .query_sync("SELECT id FROM messages ORDER BY id", &[])
+            .unwrap();
+        assert_eq!(
+            live_rows.len(),
+            1,
+            "read fallback must not repair the live database"
+        );
+        drop(snapshot);
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_read_decision_rejects_replacement_epoch_change_and_cancellation() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let cx = Cx::for_testing();
+        let cancelled = cx.clone();
+        LIVE_READ_AFTER_COMPARISON_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || cancelled.set_cancel_requested(true)));
+        });
+        assert!(matches!(
+            live_read_is_sufficient(&slot.scope, &database_url, &cx),
+            Err(AcquireError::Cancelled)
+        ));
+
+        let cx = Cx::for_testing();
+        let replacement = slot.scope.sqlite_path.with_extension("replacement.sqlite3");
+        let retained = slot.scope.sqlite_path.with_extension("retained.sqlite3");
+        let replacement_conn = mcp_agent_mail_db::CanonicalDbConn::open_file(
+            replacement.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        replacement_conn
+            .execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        drop(replacement_conn);
+        let primary = slot.scope.sqlite_path.clone();
+        let retained_for_hook = retained.clone();
+        LIVE_READ_AFTER_COMPARISON_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::rename(&primary, &retained_for_hook).unwrap();
+                fs::rename(&replacement, &primary).unwrap();
+            }));
+        });
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        assert!(retained.exists(), "the earlier live family is retained");
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+
+        // Restore by moving the smaller family aside, then change the archive
+        // during the comparison. The second archive marker must reject it.
+        fs::rename(
+            &slot.scope.sqlite_path,
+            slot.scope.sqlite_path.with_extension("smaller.sqlite3"),
+        )
+        .unwrap();
+        fs::rename(&retained, &slot.scope.sqlite_path).unwrap();
+        let archive_root = slot.scope.storage_root.clone();
+        LIVE_READ_AFTER_COMPARISON_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || add_second_archive_message(&archive_root)));
+        });
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_refuses_malformed_inventory_and_incomplete_live_schema() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        fs::write(
+            slot.scope.storage_root.join(
+                "projects/single-flight-project/messages/2026/07/2026-07-19T00-00-02Z__malformed__3.md",
+            ),
+            "---json\n{malformed\n---\n\nretained evidence\n",
+        )
+        .unwrap();
+        let cx = Cx::for_testing();
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        let inventory = crate::tool_util::read_archive_inventory(&slot.scope.storage_root);
+        assert!(
+            matches!(
+                snapshot_required(&slot.scope, &database_url, &inventory),
+                Err(AcquireError::Failed(_))
+            ),
+            "the fallback path must not admit a partial archive inventory either"
+        );
+        reset_for_test();
+
+        // A readable SQLite file with no message table is not a positive Live
+        // proof, but remains recoverable by the original archive path.
+        let (_incomplete_directory, incomplete_slot, incomplete_url) = retirement_fixture();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(
+            incomplete_slot
+                .scope
+                .sqlite_path
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .unwrap();
+        conn.execute_raw("CREATE TABLE retained_evidence(value TEXT)")
+            .unwrap();
+        drop(conn);
+        assert!(live_probe(&incomplete_slot.scope.sqlite_path).is_ok());
+        assert!(!live_read_is_sufficient(&incomplete_slot.scope, &incomplete_url, &cx).unwrap());
+        let snapshot = acquire_if_needed(
+            &incomplete_slot.scope.storage_root,
+            &incomplete_slot.scope.sqlite_path,
+            &incomplete_url,
+            &cx,
+        )
+        .expect("recover the incomplete live schema")
+        .expect("retained archive truth still requires a snapshot");
+        let rows = private_snapshot_probe(snapshot.path())
+            .unwrap()
+            .query_sync("SELECT id FROM messages", &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
+        drop(snapshot);
+        reset_for_test();
     }
 
     fn snapshot_family(path: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -1542,8 +2422,12 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_for_test();
         let directory = tempfile::tempdir().expect("tempdir");
-        let storage_root = directory.path().join("archive");
-        let sqlite_path = directory.path().join("missing-live.sqlite3");
+        let fixture_root = directory
+            .path()
+            .canonicalize()
+            .expect("canonical fixture root");
+        let storage_root = fixture_root.join("archive");
+        let sqlite_path = fixture_root.join("missing-live.sqlite3");
         write_archive_fixture(&storage_root);
         let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&sqlite_path);
         let slot = slot_for(scope(&storage_root, &sqlite_path).expect("scope")).expect("slot");
@@ -1611,6 +2495,171 @@ mod tests {
         let moved = exact_generation(&scope, Instant::now() + Duration::from_secs(5))
             .expect("moved generation");
         assert_ne!(moved, first);
+    }
+
+    #[test]
+    fn cached_snapshot_refreshes_after_remote_uncommitted_native_profile_write() {
+        const CHILD_ROOT: &str = "AM_TEST_REMOTE_ARCHIVE_PROFILE_ROOT";
+        const CHILD_COMPLETE: &str = "remote native profile write complete";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            use std::io::Write as _;
+
+            let config = mcp_agent_mail_core::Config {
+                storage_root: PathBuf::from(root),
+                ..mcp_agent_mail_core::Config::default()
+            };
+            let archive = mcp_agent_mail_storage::open_archive(&config, "single-flight-project")
+                .expect("open child archive")
+                .expect("existing child project");
+            mcp_agent_mail_storage::write_agent_profile_with_config(
+                &archive,
+                &config,
+                &serde_json::json!({
+                    "name": "Alice",
+                    "program": "remote-native",
+                    "model": "test",
+                    "registered_ts": "2026-07-19T00:00:00Z",
+                }),
+            )
+            .expect("complete native profile mutation in another process");
+            println!("{CHILD_COMPLETE}");
+            std::io::stdout().flush().expect("flush child completion");
+            // The physical write has completed, but its queued Git commit is
+            // deliberately left pending, as after a CLI exits or a crash.
+            std::process::exit(0);
+        }
+
+        fn index_signature(git_dir: &Path) -> [u8; 32] {
+            let mut hasher = Sha256::new();
+            for exact in [false, true] {
+                hash_tree(
+                    git_dir,
+                    &git_dir.join("index"),
+                    &mut hasher,
+                    exact,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .expect("sample index metadata and bytes");
+            }
+            hasher.finalize().into()
+        }
+
+        fn snapshot_program(snapshot: &SharedSnapshot) -> String {
+            private_snapshot_probe(snapshot.path())
+                .expect("open immutable snapshot")
+                .query_sync("SELECT program FROM agents WHERE name = 'Alice'", &[])
+                .expect("read reconstructed profile")[0]
+                .get_named::<String>("program")
+                .expect("profile program")
+        }
+
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_for_test();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage_root = directory.path().join("archive");
+        let sqlite_path = directory.path().join("missing-live.sqlite3");
+        // Bootstrap directly so the parent's storage index-sync worker cannot
+        // invalidate the snapshot and hide a missing remote epoch observation.
+        let repo = git2::Repository::init(&storage_root).expect("initialize fixture repo");
+        write_archive_fixture_files(&storage_root);
+        let mut index = repo.index().expect("fixture index");
+        let tree_id = index.write_tree().expect("empty initial tree");
+        index.write().expect("write initial shared index");
+        let tree = repo.find_tree(tree_id).expect("initial tree");
+        let signature = git2::Signature::now("Test", "test@example.com").expect("fixture author");
+        let head_before = repo
+            .commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+            .expect("initial HEAD");
+        fs::write(
+            repo.path()
+                .join(mcp_agent_mail_storage::ARCHIVE_EPOCH_FILE_NAME),
+            format!("1{}", "ab".repeat(16)),
+        )
+        .expect("seed existing archive epoch protocol");
+
+        let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&sqlite_path);
+        let cx = Cx::for_testing();
+        let acquire = || {
+            acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
+                .expect("acquire degraded read")
+                .expect("missing live database requires a snapshot")
+        };
+        let first = acquire();
+        assert_eq!(snapshot_program(&first), "test");
+        assert!(
+            Arc::ptr_eq(&first, &acquire()),
+            "warm reads must use the cache"
+        );
+        let slot = slot_for(scope(&storage_root, &sqlite_path).expect("scope")).expect("slot");
+        assert_eq!(slot.reconstructions.load(Ordering::Acquire), 1);
+        let archive_before = mcp_agent_mail_storage::archive_read_generation(&storage_root)
+            .expect("archive generation before child");
+        let index_before = index_signature(repo.path());
+        let local_epoch_before = mcp_agent_mail_storage::archive_mutation_epoch();
+        let writer_epoch_before = WRITER_EPOCH.load(Ordering::Acquire);
+        let live_before = snapshot_family(&sqlite_path);
+
+        // The real ref lock prevents the child coalescer from advancing HEAD
+        // even if it runs before process::exit. Native commits build private
+        // indexes under that lock, leaving the shared index unchanged too.
+        let refname = repo
+            .head()
+            .expect("fixture HEAD")
+            .name()
+            .expect("HEAD ref")
+            .to_string();
+        let mut transaction = repo.transaction().expect("reference transaction");
+        transaction.lock_ref(&refname).expect("hold HEAD ref");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "archive_read::tests::cached_snapshot_refreshes_after_remote_uncommitted_native_profile_write",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, &storage_root)
+            .env("AM_ARCHIVE_BATCH_MS", "5000")
+            .output()
+            .expect("run remote native writer");
+        drop(transaction);
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE),
+            "remote writer must execute and complete:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            repo.head().expect("unchanged HEAD").target(),
+            Some(head_before)
+        );
+        assert_eq!(index_signature(repo.path()), index_before);
+        assert_eq!(
+            mcp_agent_mail_storage::archive_mutation_epoch(),
+            local_epoch_before
+        );
+        assert_eq!(WRITER_EPOCH.load(Ordering::Acquire), writer_epoch_before);
+        assert_eq!(snapshot_family(&sqlite_path), live_before);
+        assert_ne!(
+            mcp_agent_mail_storage::archive_read_generation(&storage_root)
+                .expect("archive generation after child"),
+            archive_before,
+            "only the persisted epoch can expose this completed remote write"
+        );
+
+        let refreshed = acquire();
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+        assert_eq!(snapshot_program(&refreshed), "remote-native");
+        assert_eq!(
+            snapshot_program(&first),
+            "test",
+            "prior snapshots stay immutable"
+        );
+        assert_eq!(slot.reconstructions.load(Ordering::Acquire), 2);
+        assert_eq!(snapshot_family(&sqlite_path), live_before);
+        drop((first, refreshed));
+        reset_for_test();
     }
 
     #[test]
@@ -1783,13 +2832,32 @@ mod tests {
         )
         .expect("write recipient-bearing message");
         let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&sqlite_path);
+        let signals = directory.path().join("signals");
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.to_str().expect("storage path")),
+                ("NOTIFICATIONS_ENABLED", "1"),
+                ("NOTIFICATIONS_DEBOUNCE_MS", "0"),
+                (
+                    "NOTIFICATIONS_SIGNALS_DIR",
+                    signals.to_str().expect("signals path"),
+                ),
             ],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
+                let config = mcp_agent_mail_core::Config::get();
+                assert_eq!(
+                    mcp_agent_mail_storage::emit_notification_signal(
+                        &config,
+                        "single-flight-project",
+                        "Alice",
+                        None,
+                    ),
+                    mcp_agent_mail_storage::SignalEmitOutcome::Emitted
+                );
+                let signal = signals.join("projects/single-flight-project/agents/Alice.signal");
+                let signal_before = fs::read(&signal).expect("seeded wakeup");
                 let cx = Cx::for_testing();
                 let snapshot = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
                     .expect("acquire snapshot")
@@ -1800,16 +2868,21 @@ mod tests {
                     .expect("build runtime");
                 runtime.block_on(async {
                     let ctx = fastmcp::prelude::McpContext::new(cx.clone(), 1);
-                    for mark_read in [Some(false), None, Some(true)] {
+                    for (mark_read, limit, unread_only) in [
+                        (Some(false), Some(10), Some(true)),
+                        (None, Some(10), Some(true)),
+                        (Some(true), Some(10), Some(true)),
+                        (None, None, None),
+                    ] {
                         let response = crate::fetch_inbox(
                             &ctx,
                             "/single-flight-project".to_string(),
                             "Alice".to_string(),
                             None,
                             None,
-                            Some(10),
+                            limit,
                             Some(true),
-                            Some(true),
+                            unread_only,
                             None,
                             None,
                             mark_read,
@@ -1832,6 +2905,10 @@ mod tests {
                             "snapshot reads must not invent durable read receipts: {response}"
                         );
                         assert!(messages[0]["ack_ts"].is_null());
+                        assert_eq!(
+                            fs::read(&signal).expect("archive read preserves the wakeup"),
+                            signal_before
+                        );
                         assert_eq!(
                             snapshot_family(snapshot.path()),
                             family_before,

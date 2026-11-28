@@ -16,8 +16,8 @@ use crate::messaging::{
     enqueue_agent_semantic_index, enqueue_message_semantic_index, try_write_message_archive,
 };
 use crate::tool_util::{
-    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool, legacy_tool_error,
-    resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
+    db_outcome_to_mcp_result, get_coalescer_bypass_read_db_pool, get_db_pool_for_request,
+    legacy_tool_error, resolve_agent, resolve_existing_project, resolve_project, tool_error_code,
 };
 
 /// Contact link state (tool-facing).
@@ -90,6 +90,65 @@ pub struct RespondContactResponse {
 
 /// Valid contact policy values.
 pub const VALID_CONTACT_POLICIES: &[&str] = &["open", "auto", "contacts_only", "block_all"];
+
+/// Contact links are authorization state. Inactive identities must not create,
+/// approve, block, or refresh that state.
+fn require_active_contact_participant(
+    agent: &mcp_agent_mail_db::AgentRow,
+    role: &'static str,
+) -> McpResult<()> {
+    // Imported Python tombstones need not also carry retired_at. Transaction
+    // admission separately checks the authoritative deregistration ledger.
+    if mcp_agent_mail_db::models::task_description_uses_reserved_deregistered_prefix(
+        &agent.task_description,
+    ) {
+        return Err(legacy_tool_error(
+            "AGENT_DEREGISTERED",
+            format!(
+                "{role} agent {} is deregistered and cannot change contact authorization",
+                agent.name
+            ),
+            false,
+            serde_json::json!({ "agent": agent.name, "role": role }),
+        ));
+    }
+    if let Some(retired_at) = agent.retired_at {
+        return Err(legacy_tool_error(
+            "AGENT_RETIRED",
+            format!(
+                "{role} agent {} is retired; unretire the identity before changing contact authorization",
+                agent.name
+            ),
+            false,
+            serde_json::json!({
+                "agent": agent.name,
+                "role": role,
+                "retired_at": micros_to_iso(retired_at),
+            }),
+        ));
+    }
+    Ok(())
+}
+
+fn require_distinct_contact_participants(
+    requester: &mcp_agent_mail_db::AgentRow,
+    target: &mcp_agent_mail_db::AgentRow,
+    requester_project_key: &str,
+) -> McpResult<()> {
+    let same_agent = match (requester.id, target.id) {
+        (Some(from), Some(to)) => from == to,
+        _ => requester.name.eq_ignore_ascii_case(&target.name),
+    };
+    if requester.project_id == target.project_id && same_agent {
+        return Err(legacy_tool_error(
+            "INVALID_ARGUMENT",
+            "Self-contact within the same project is unnecessary. You can message yourself without contact approval.",
+            true,
+            serde_json::json!({ "project_key": requester_project_key, "agent_name": requester.name }),
+        ));
+    }
+    Ok(())
+}
 
 /// Normalize a contact policy string.
 ///
@@ -382,7 +441,7 @@ pub(crate) async fn request_contact_with_intro(
         Some(resolve_existing_project(ctx, &read_pool, &project_key).await?)
     };
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = if existing_source_project.is_some() {
         resolve_existing_project(ctx, &pool, &project_key).await?
@@ -423,6 +482,9 @@ pub(crate) async fn request_contact_with_intro(
         &target_project_row.human_key,
     )
     .await?;
+    require_active_contact_participant(&from_row, "requester")?;
+    require_active_contact_participant(&to_row, "target")?;
+    require_distinct_contact_participants(&from_row, &to_row, &project.human_key)?;
     let from_agent_name = from_row.name.clone();
     let target_agent_name = to_row.name.clone();
 
@@ -559,24 +621,15 @@ async fn send_contact_notice(
 
     // Write message to archive
     let config = mcp_agent_mail_core::Config::get();
-    let message_id = message.id.unwrap_or(0);
     let all_recipient_names = vec![to_row.name.clone()];
 
-    let msg_json = serde_json::json!({
-        "id": message_id,
-        "from": &from_row.name,
-        "to": &all_recipient_names,
-        "cc": [],
-        "bcc": [],
-        "subject": &message.subject,
-        "created": micros_to_iso(message.created_ts),
-        "thread_id": &message.thread_id,
-        "project": &target_project.human_key,
-        "project_slug": &target_project.slug,
-        "importance": &message.importance,
-        "ack_required": message.ack_required != 0,
-        "attachments": [],
-    });
+    let msg_json = crate::messaging::notice_archive_json(
+        &message,
+        &from_row.name,
+        &all_recipient_names,
+        &target_project.human_key,
+        &target_project.slug,
+    );
 
     try_write_message_archive(
         &config,
@@ -608,7 +661,7 @@ pub(crate) async fn send_contact_approved_notice(
     target_project_key: &str,
     target_agent: &str,
 ) -> McpResult<()> {
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let source_project = resolve_project(ctx, &pool, source_project_key).await?;
     let target_project = resolve_project(ctx, &pool, target_project_key).await?;
     let from_row = resolve_agent(
@@ -681,12 +734,66 @@ pub async fn respond_contact(
     accept: bool,
     ttl_seconds: Option<i64>,
 ) -> McpResult<String> {
+    respond_contact_with_mode(
+        ctx,
+        project_key,
+        to_agent,
+        from_agent,
+        from_project,
+        ContactResponseMode::Explicit { accept },
+        ttl_seconds,
+    )
+    .await
+}
+
+/// The handshake has already requested contact, but only the recipient's
+/// explicit decision may lift a block committed before automatic approval.
+pub(crate) async fn approve_contact_unless_blocked(
+    ctx: &McpContext,
+    project_key: String,
+    to_agent: String,
+    from_agent: String,
+    from_project: Option<String>,
+    ttl_seconds: Option<i64>,
+) -> McpResult<String> {
+    respond_contact_with_mode(
+        ctx,
+        project_key,
+        to_agent,
+        from_agent,
+        from_project,
+        ContactResponseMode::Automatic,
+        ttl_seconds,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum ContactResponseMode {
+    Explicit { accept: bool },
+    Automatic,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn respond_contact_with_mode(
+    ctx: &McpContext,
+    project_key: String,
+    to_agent: String,
+    from_agent: String,
+    from_project: Option<String>,
+    mode: ContactResponseMode,
+    ttl_seconds: Option<i64>,
+) -> McpResult<String> {
+    let accept = match mode {
+        ContactResponseMode::Explicit { accept } => accept,
+        ContactResponseMode::Automatic => true,
+    };
     // Normalize names
     let to_agent = mcp_agent_mail_core::models::normalize_agent_name(&to_agent).unwrap_or(to_agent);
     let from_agent =
         mcp_agent_mail_core::models::normalize_agent_name(&from_agent).unwrap_or(from_agent);
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
@@ -717,6 +824,13 @@ pub async fn respond_contact(
         &source_project_row.human_key,
     )
     .await?;
+    // Validate both identities before the contact-link mutation. In particular,
+    // a retired requester must not be approved/blocked and a retired recipient
+    // must not mutate authorization merely because an old session still has a
+    // valid binding.
+    require_active_contact_participant(&to_row, "recipient")?;
+    require_active_contact_participant(&from_row, "requester")?;
+    require_distinct_contact_participants(&from_row, &to_row, &source_project_row.human_key)?;
     // Mirror request_contact: clamp caller-supplied TTL to [60s, 1 year] so the DB's
     // expires_ts = now + ttl*1_000_000 cannot be driven past a reasonable horizon.
     let ttl = match ttl_seconds {
@@ -730,17 +844,33 @@ pub async fn respond_contact(
         }
         _ => 2_592_000, // 30 days default
     };
-    let respond_out = mcp_agent_mail_db::queries::respond_contact(
-        ctx.cx(),
-        &pool,
-        source_project_id,
-        from_row.id.unwrap_or(0),
-        project_id,
-        to_row.id.unwrap_or(0),
-        accept,
-        ttl,
-    )
-    .await;
+    let respond_out = match mode {
+        ContactResponseMode::Explicit { accept } => {
+            mcp_agent_mail_db::queries::respond_contact(
+                ctx.cx(),
+                &pool,
+                source_project_id,
+                from_row.id.unwrap_or(0),
+                project_id,
+                to_row.id.unwrap_or(0),
+                accept,
+                ttl,
+            )
+            .await
+        }
+        ContactResponseMode::Automatic => {
+            mcp_agent_mail_db::queries::approve_contact_unless_blocked(
+                ctx.cx(),
+                &pool,
+                source_project_id,
+                from_row.id.unwrap_or(0),
+                project_id,
+                to_row.id.unwrap_or(0),
+                ttl,
+            )
+            .await
+        }
+    };
     if let Outcome::Err(ref err) = respond_out {
         tracing::error!(
             from_agent = %from_agent,
@@ -779,7 +909,7 @@ pub async fn respond_contact(
     let response = RespondContactResponse {
         from: from_agent,
         to: to_agent,
-        approved: accept,
+        approved: link_row.status.eq_ignore_ascii_case("approved"),
         expires_ts: link_row.expires_ts.map(micros_to_iso),
         updated,
     };
@@ -934,7 +1064,7 @@ pub async fn set_contact_policy(
     let agent_name =
         mcp_agent_mail_core::models::normalize_agent_name(&agent_name).unwrap_or(agent_name);
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
 
@@ -980,6 +1110,33 @@ pub async fn set_contact_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_lifecycle_rejects_retirement_and_imported_deregistration() {
+        let mut agent = mcp_agent_mail_db::AgentRow {
+            id: Some(81),
+            project_id: 71,
+            name: "BlueLake".into(),
+            ..Default::default()
+        };
+        for role in ["requester", "target", "recipient"] {
+            require_active_contact_participant(&agent, role).unwrap();
+        }
+        agent.retired_at = Some(5_000_000);
+        for role in ["requester", "target", "recipient"] {
+            let error = require_active_contact_participant(&agent, role).unwrap_err();
+            assert_eq!(tool_error_code(&error), Some("AGENT_RETIRED"));
+        }
+        for retired_at in [None, Some(5_000_000)] {
+            agent.retired_at = retired_at;
+            agent.task_description =
+                "[DEREGISTERED at 2026-10-01 00:00:00] imported identity".into();
+            for role in ["requester", "target", "recipient"] {
+                let error = require_active_contact_participant(&agent, role).unwrap_err();
+                assert_eq!(tool_error_code(&error), Some("AGENT_DEREGISTERED"));
+            }
+        }
+    }
 
     // ── normalize_contact_policy ──
 

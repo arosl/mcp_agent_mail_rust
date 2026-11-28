@@ -2695,6 +2695,292 @@ fn run_rust_native_fixtures_against_rust_server_router() {
     }
 }
 
+fn assert_self_contact_router_rejection(tool_name: &str) {
+    let _lock = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = setup_fixture_env();
+    let project_path = env.tmp.path().join("self-contact-project");
+    std::fs::create_dir_all(&project_path).expect("create self-contact fixture project");
+    let project_key = project_path.to_string_lossy().into_owned();
+    let cx = Cx::for_testing();
+    let budget = Budget::INFINITE;
+    let mut req_id = 20_000;
+    let invoke = |tool: &str, input: Value, req_id: &mut u64| {
+        execute_tool(
+            &env.router,
+            &cx,
+            &budget,
+            req_id,
+            tool,
+            args_from_value(&input),
+        )
+        .unwrap_or_else(|error| panic!("{tool} router failure: {error}"))
+    };
+    let project = invoke(
+        "ensure_project",
+        serde_json::json!({ "human_key": &project_key }),
+        &mut req_id,
+    )
+    .expect("create self-contact project through router");
+    let slug = project["slug"].as_str().expect("project slug");
+    let canonical_key = project["human_key"].as_str().expect("project human key");
+    let agent = invoke(
+        "register_agent",
+        serde_json::json!({
+            "project_key": &project_key,
+            "program": "conformance",
+            "model": "contact-contract",
+            "name": "BlueLake"
+        }),
+        &mut req_id,
+    )
+    .expect("register real self-contact participant");
+    assert_eq!(agent["name"], "BlueLake");
+
+    // Project aliases and name normalization must resolve identity before the
+    // refusal. Literal input equality would miss these same-identity calls.
+    let mut inputs = vec![match tool_name {
+        "request_contact" => serde_json::json!({
+            "project_key": &project_key,
+            "from_agent": "bluelake",
+            "to_agent": "BlueLake",
+            "to_project": slug
+        }),
+        "respond_contact" => serde_json::json!({
+            "project_key": slug,
+            "from_project": &project_key,
+            "from_agent": "BlueLake",
+            "to_agent": "bluelake",
+            "accept": true
+        }),
+        "macro_contact_handshake" => serde_json::json!({
+            "project_key": &project_key,
+            "requester": "bluelake",
+            "target": "BlueLake",
+            "to_project": slug,
+            "auto_accept": true,
+            "welcome_subject": "Must not deliver a self-contact welcome",
+            "welcome_body": "A refused handshake must have no durable side effects."
+        }),
+        _ => panic!("unexpected contact contract tool: {tool_name}"),
+    }];
+    if tool_name == "macro_contact_handshake" {
+        inputs.push(serde_json::json!({
+            "project_key": &project_key,
+            "agent_name": "BlueLake",
+            "to_agent": format!("project:{slug}#BlueLake"),
+            "auto_accept": true,
+            "welcome_subject": "Must not deliver an aliased self-contact welcome",
+            "welcome_body": "Alias parameters preserve the same refusal contract."
+        }));
+    }
+
+    for input in inputs {
+        let error_text = invoke(tool_name, input, &mut req_id)
+            .expect_err("same-project self-contact must be a tool error");
+        let error: Value = serde_json::from_str(&error_text)
+            .unwrap_or_else(|error| panic!("structured contact error: {error}: {error_text}"));
+        assert_eq!(error["error"]["type"], "INVALID_ARGUMENT", "{error}");
+        assert_eq!(error["error"]["recoverable"], true, "{error}");
+        assert_eq!(
+            error["error"]["data"],
+            serde_json::json!({ "project_key": canonical_key, "agent_name": "BlueLake" }),
+            "{error}"
+        );
+        let contacts = invoke(
+            "list_contacts",
+            serde_json::json!({ "project_key": &project_key, "agent_name": "BlueLake" }),
+            &mut req_id,
+        )
+        .expect("read real contact links after refusal");
+        assert_eq!(
+            contacts,
+            serde_json::json!([]),
+            "{tool_name} created a link"
+        );
+        let inbox = invoke(
+            "fetch_inbox",
+            serde_json::json!({
+                "project_key": &project_key,
+                "agent_name": "BlueLake",
+                "include_bodies": true
+            }),
+            &mut req_id,
+        )
+        .expect("read real inbox after refusal");
+        assert_eq!(inbox, serde_json::json!([]), "{tool_name} emitted a notice");
+    }
+    crate::drain_shared_storage();
+    let archive_files = collect_archive_files(&env.tmp.path().join("archive"));
+    assert!(
+        archive_files
+            .iter()
+            .any(|path| path.ends_with("/profile.json")),
+        "real registration must produce an archive profile: {archive_files:?}"
+    );
+    assert!(
+        archive_files.iter().all(|path| {
+            !path.contains("/messages/") && !path.contains("/inbox/") && !path.contains("/outbox/")
+        }),
+        "{tool_name} archived a notice despite refusing self-contact: {archive_files:?}"
+    );
+}
+
+#[test]
+fn self_contact_request_is_typed_and_side_effect_free() {
+    assert_self_contact_router_rejection("request_contact");
+}
+
+#[test]
+fn self_contact_response_is_typed_and_side_effect_free() {
+    assert_self_contact_router_rejection("respond_contact");
+}
+
+#[test]
+fn self_contact_macro_and_aliases_are_typed_and_side_effect_free() {
+    assert_self_contact_router_rejection("macro_contact_handshake");
+}
+
+#[test]
+fn self_contact_guard_preserves_same_name_cross_project_contacts_and_self_messaging() {
+    let _lock = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = setup_fixture_env();
+    let cx = Cx::for_testing();
+    let budget = Budget::INFINITE;
+    let mut req_id = 30_000;
+    let invoke = |tool: &str, input: Value, req_id: &mut u64| {
+        execute_tool(
+            &env.router,
+            &cx,
+            &budget,
+            req_id,
+            tool,
+            args_from_value(&input),
+        )
+        .unwrap_or_else(|error| panic!("{tool} router failure: {error}"))
+        .unwrap_or_else(|error| panic!("{tool} tool failure: {error}"))
+    };
+    let mut projects = Vec::new();
+    let mut agent_ids = Vec::new();
+    for directory in ["contact-source", "contact-target"] {
+        let path = env.tmp.path().join(directory);
+        std::fs::create_dir_all(&path).expect("create cross-project contact fixture");
+        let project = invoke(
+            "ensure_project",
+            serde_json::json!({ "human_key": path.to_string_lossy() }),
+            &mut req_id,
+        );
+        let agent = invoke(
+            "register_agent",
+            serde_json::json!({
+                "project_key": &project["human_key"],
+                "program": "conformance",
+                "model": "contact-contract",
+                "name": "BlueLake"
+            }),
+            &mut req_id,
+        );
+        assert_eq!(agent["name"], "BlueLake");
+        agent_ids.push(agent["id"].as_i64().expect("real registered agent id"));
+        projects.push(project);
+    }
+    assert_ne!(
+        agent_ids[0], agent_ids[1],
+        "same names are distinct identities"
+    );
+    let source = &projects[0];
+    let target = &projects[1];
+    let requested = invoke(
+        "request_contact",
+        serde_json::json!({
+            "project_key": &source["human_key"],
+            "from_agent": "BlueLake",
+            "to_agent": "BlueLake",
+            "to_project": &target["slug"]
+        }),
+        &mut req_id,
+    );
+    assert_eq!(requested["from_project"], source["human_key"]);
+    assert_eq!(requested["to_project"], target["human_key"]);
+    assert_eq!(requested["status"], "pending");
+    let approved = invoke(
+        "respond_contact",
+        serde_json::json!({
+            "project_key": &target["human_key"],
+            "from_project": &source["slug"],
+            "from_agent": "BlueLake",
+            "to_agent": "BlueLake",
+            "accept": true
+        }),
+        &mut req_id,
+    );
+    assert_eq!(approved["approved"], true);
+    let handshake = invoke(
+        "macro_contact_handshake",
+        serde_json::json!({
+            "project_key": &target["human_key"],
+            "requester": "BlueLake",
+            "target": "BlueLake",
+            "to_project": &source["slug"],
+            "auto_accept": true,
+            "welcome_subject": "Same-name cross-project welcome",
+            "welcome_body": "The project distinguishes these two identities."
+        }),
+        &mut req_id,
+    );
+    assert_eq!(handshake["response"]["approved"], true);
+    assert_eq!(
+        handshake["welcome_message"]["deliveries"][0]["payload"]["project_id"],
+        source["id"]
+    );
+    let self_message = invoke(
+        "send_message",
+        serde_json::json!({
+            "project_key": &source["human_key"],
+            "sender_name": "BlueLake",
+            "to": ["BlueLake"],
+            "subject": "Ordinary self-message",
+            "body_md": "Self-messaging needs no self-contact link."
+        }),
+        &mut req_id,
+    );
+    assert_eq!(self_message["count"], 1);
+    let self_message_id = self_message["deliveries"][0]["payload"]["id"]
+        .as_i64()
+        .expect("real self-message id");
+    let inbox = invoke(
+        "fetch_inbox",
+        serde_json::json!({
+            "project_key": &source["human_key"],
+            "agent_name": "BlueLake",
+            "include_bodies": true
+        }),
+        &mut req_id,
+    );
+    assert!(
+        inbox
+            .as_array()
+            .expect("real source inbox")
+            .iter()
+            .any(|message| {
+                message["id"].as_i64() == Some(self_message_id)
+                    && message["subject"] == "Ordinary self-message"
+                    && message["body_md"] == "Self-messaging needs no self-contact link."
+            }),
+        "self-message must reach its own inbox: {inbox}"
+    );
+    crate::drain_shared_storage();
+    assert!(
+        collect_archive_files(&env.tmp.path().join("archive"))
+            .iter()
+            .any(|path| path.contains("/messages/") && path.ends_with(".md")),
+        "positive contact and message paths must write real archive messages"
+    );
+}
+
 #[test]
 fn lifecycle_tools_preserve_authorization_roster_and_permanent_deregistration_contract() {
     let _lock = env_lock()
@@ -4128,6 +4414,13 @@ fn llm_mode_parameter_accepted_by_tools() {
         ("TOON_TRU_BIN", ""),
         ("MCP_AGENT_MAIL_OUTPUT_FORMAT", ""),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
+        // The conformance fixture switch, as the fixture runner sets it.
+        ("LLM_ENABLED", "1"),
+        ("LLM_DEFAULT_MODEL", "conformance-stub"),
+        ("MCP_AGENT_MAIL_LLM_STUB", "1"),
+        ("AM_TEST_MODE", "1"),
+        // The product bus (summarize_thread_product) is gated on worktrees.
+        ("WORKTREES_ENABLED", "1"),
     ]);
     initialize_runtime_mailbox(&db_url);
 
@@ -4188,6 +4481,16 @@ fn llm_mode_parameter_accepted_by_tools() {
         "Testing llm_mode=false parameter.",
         Some("llm-test-thread"),
     );
+    insert_test_message(
+        &cx,
+        &pool,
+        project_id,
+        "GreenCastle",
+        "BlueLake",
+        "LLM mode second thread",
+        "A second thread for the multi-thread digest.",
+        Some("llm-test-thread-2"),
+    );
 
     // summarize_thread with llm_mode=false should succeed (no LLM call attempted).
     let params = CallToolParams {
@@ -4219,6 +4522,10 @@ fn llm_mode_parameter_accepted_by_tools() {
         Some("llm-test-thread"),
         "thread_id should match"
     );
+    // br-kp1in.21 negative: the fixture switch is on, but llm_mode=false never
+    // reaches it, so the heuristic summary carries neither marker nor canned text.
+    assert!(json.get("llm_stub").is_none(), "{json}");
+    assert!(!json.to_string().contains(LLM_FIXTURE_KEY_POINT), "{json}");
 
     // macro_prepare_thread with llm_mode=false should succeed.
     let params = CallToolParams {
@@ -4235,16 +4542,130 @@ fn llm_mode_parameter_accepted_by_tools() {
         meta: None,
     };
     let result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx, req_id),
+        &McpContext::new(cx.clone(), req_id),
         params,
         SessionState::new(),
         None,
         None,
     ));
+    req_id += 1;
     let call_result = result.expect("macro_prepare_thread should not fail with llm_mode=false");
     assert!(
         !call_result.is_error,
         "macro_prepare_thread should succeed with llm_mode=false: {:?}",
         call_result.content
     );
+    let json = decode_json_from_tool_content(&call_result.content)
+        .expect("macro_prepare_thread should return JSON");
+    assert!(json["thread"].get("llm_stub").is_none(), "{json}");
+
+    // br-kp1in.21: every response refined with the fixture's canned text says
+    // so, on each LLM-refined path, next to the canned text itself.
+    let call = |name: &str, arguments: Value, id: u64| -> Value {
+        let result = fastmcp_core::block_on(router.handle_tools_call(
+            &McpContext::new(cx.clone(), id),
+            CallToolParams {
+                name: name.to_string(),
+                arguments: Some(arguments),
+                meta: None,
+            },
+            SessionState::new(),
+            None,
+            None,
+        ));
+        let call_result = result.unwrap_or_else(|e| panic!("{name} failed: {e}"));
+        assert!(
+            !call_result.is_error,
+            "{name} returned an error: {:?}",
+            call_result.content
+        );
+        decode_json_from_tool_content(&call_result.content)
+            .unwrap_or_else(|e| panic!("{name} should return JSON: {e}"))
+    };
+
+    let single = call(
+        "summarize_thread",
+        serde_json::json!({
+            "project_key": project_key.as_str(),
+            "thread_id": "llm-test-thread",
+            "llm_mode": true
+        }),
+        req_id,
+    );
+    assert!(
+        single.to_string().contains(LLM_FIXTURE_KEY_POINT),
+        "{single}"
+    );
+    assert_eq!(single["llm_stub"], Value::Bool(true), "{single}");
+
+    let multi = call(
+        "summarize_thread",
+        serde_json::json!({
+            "project_key": project_key.as_str(),
+            "thread_id": "llm-test-thread,llm-test-thread-2",
+            "llm_mode": true
+        }),
+        req_id + 1,
+    );
+    assert!(
+        multi.to_string().contains(LLM_FIXTURE_DIGEST_KEY_POINT),
+        "{multi}"
+    );
+    assert_eq!(multi["llm_stub"], Value::Bool(true), "{multi}");
+
+    let prepared = call(
+        "macro_prepare_thread",
+        serde_json::json!({
+            "project_key": project_key.as_str(),
+            "agent_name": "GreenCastle",
+            "thread_id": "llm-test-thread",
+            "program": "test",
+            "model": "test-model",
+            "register_if_missing": false,
+            "llm_mode": true
+        }),
+        req_id + 2,
+    );
+    assert!(
+        prepared.to_string().contains(LLM_FIXTURE_KEY_POINT),
+        "{prepared}"
+    );
+    assert_eq!(
+        prepared["thread"]["llm_stub"],
+        Value::Bool(true),
+        "{prepared}"
+    );
+
+    let product_key = "0123456789abcdef0123";
+    call(
+        "ensure_product",
+        serde_json::json!({ "product_key": product_key, "name": "LlmStubBus" }),
+        req_id + 3,
+    );
+    call(
+        "products_link",
+        serde_json::json!({ "product_key": product_key, "project_key": project_key.as_str() }),
+        req_id + 4,
+    );
+    let product = call(
+        "summarize_thread_product",
+        serde_json::json!({
+            "product_key": product_key,
+            "thread_id": "llm-test-thread",
+            "llm_mode": true
+        }),
+        req_id + 5,
+    );
+    assert!(
+        product.to_string().contains(LLM_FIXTURE_KEY_POINT),
+        "{product}"
+    );
+    assert_eq!(product["llm_stub"], Value::Bool(true), "{product}");
 }
+
+/// Key points that only the conformance fixture completion produces
+/// (`mcp_agent_mail_tools::llm`'s fixture text for single-thread summaries and
+/// multi-thread digests).
+const LLM_FIXTURE_KEY_POINT: &str = "API migration planned for next sprint";
+const LLM_FIXTURE_DIGEST_KEY_POINT: &str =
+    "API schema and DB migration are the two main workstreams";

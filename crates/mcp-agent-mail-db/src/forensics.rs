@@ -76,28 +76,97 @@ pub(crate) struct PreparedRecoveryReceipt {
     receipt_bytes_sha256: String,
 }
 
-/// Finalization error annotated with whether the `.json` promotion marker has
-/// already replaced `.pending`, making rollback unsafe.
+/// Stage reached when receipt finalization fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryReceiptPublicationStage {
+    /// Failed before `.pending` was renamed to `.json`; caller must roll back
+    /// the candidate and abort the `.pending` intent.
+    BeforeMarkerMove,
+    /// `.pending` was renamed to `.json`, reaching the namespace point of no
+    /// return, but the parent-directory durability sync failed.
+    MarkerMovedDirectoryUnsynced,
+    /// `.pending` was renamed to `.json` and the parent directory was synced,
+    /// but post-sync chain or in-database marker verification failed.
+    DirectorySyncedVerificationFailed,
+}
+
+/// Finalization error annotated with the exact publication stage reached.
 ///
-/// Callers may restore the old database only when this is `false`. Once the
-/// marker rename succeeds, restoring the old database would make a valid
-/// finalized receipt attest the wrong live generation. A `true` value records
-/// the namespace point of no return; a later parent-directory sync or
-/// verification failure can still mean durability was not fully proven.
+/// Callers may restore the old database only when
+/// [`Self::promotion_marker_committed`] is `false`
+/// ([`RecoveryReceiptPublicationStage::BeforeMarkerMove`]). Once the marker
+/// rename succeeds, restoring the old database would make a finalized receipt
+/// attest the wrong live generation.
 #[derive(Debug)]
 pub(crate) struct RecoveryReceiptFinalizeError {
     error: SqlError,
-    promotion_marker_committed: bool,
+    publication_stage: RecoveryReceiptPublicationStage,
 }
 
 impl RecoveryReceiptFinalizeError {
     #[must_use]
+    pub(crate) const fn publication_stage(&self) -> RecoveryReceiptPublicationStage {
+        self.publication_stage
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(crate) const fn promotion_marker_committed(&self) -> bool {
-        self.promotion_marker_committed
+        !matches!(
+            self.publication_stage,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn directory_durability_synced(&self) -> bool {
+        matches!(
+            self.publication_stage,
+            RecoveryReceiptPublicationStage::DirectorySyncedVerificationFailed
+        )
     }
 }
 
 impl std::fmt::Display for RecoveryReceiptFinalizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+/// Stage reached when aborting a `.pending` recovery receipt fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecoveryReceiptAbortStage {
+    /// `.pending` was not renamed and still blocks readiness admission.
+    BeforeAbortMove,
+    /// `.pending` was renamed to `aborted_path`, consuming the singleton
+    /// pending filename, before the parent-directory sync failed.
+    AbortMovedDirectoryUnsynced { aborted_path: PathBuf },
+}
+
+#[derive(Debug)]
+pub(crate) struct RecoveryReceiptAbortError {
+    error: SqlError,
+    stage: RecoveryReceiptAbortStage,
+}
+
+impl RecoveryReceiptAbortError {
+    #[must_use]
+    pub(crate) const fn stage(&self) -> &RecoveryReceiptAbortStage {
+        &self.stage
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn pending_marker_consumed(&self) -> bool {
+        matches!(
+            self.stage,
+            RecoveryReceiptAbortStage::AbortMovedDirectoryUnsynced { .. }
+        )
+    }
+}
+
+impl std::fmt::Display for RecoveryReceiptAbortError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.error.fmt(f)
     }
@@ -749,6 +818,133 @@ fn recovery_receipts_dir(_storage_root: &Path, db_path: &Path) -> Result<PathBuf
         .join(forensic_bundle_dir_component(&authority_path)))
 }
 
+/// A crashed promotion can release its process lock while its durable intent
+/// still references recovery generations. Retention must preserve those bytes
+/// until recovery resolves the intent; verifying the entire receipt chain or
+/// opening the live database is unnecessary for this admission check.
+#[cfg(any(unix, windows))]
+pub(crate) fn ensure_no_pending_recovery_receipts(db_path: &Path) -> std::io::Result<()> {
+    let directory = recovery_receipts_dir(Path::new(""), db_path).map_err(std::io::Error::other)?;
+    ensure_no_pending_recovery_receipts_in(&directory, 16_384)
+}
+
+#[cfg(windows)]
+fn ensure_no_pending_recovery_receipts_in(path: &Path, entry_limit: usize) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::fs::MetadataExt as _;
+
+    // Hold every ancestor against rename and reject reparse points before
+    // enumerating. Recovery and retention share the same per-mailbox election.
+    let parents = match crate::snapshot::pin_windows_parents(path) {
+        Ok(parents) => parents,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let (_, directory) = parents
+        .last()
+        .ok_or_else(|| Error::other("missing receipt directory"))?;
+    let before = directory.metadata()?.last_write_time();
+    for (index, entry) in std::fs::read_dir(path)?.enumerate() {
+        let name = entry?.file_name();
+        if index >= entry_limit {
+            return Err(Error::other(
+                "recovery receipt inventory is incomplete; preserving recovery evidence",
+            ));
+        }
+        if name
+            .as_encoded_bytes()
+            .last_chunk::<8>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".pending"))
+        {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "unfinalized recovery intent remains; preserving recovery evidence",
+            ));
+        }
+    }
+    if directory.metadata()?.last_write_time() != before {
+        return Err(Error::other(
+            "recovery receipt authority changed during retention",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_no_pending_recovery_receipts_in(path: &Path, entry_limit: usize) -> std::io::Result<()> {
+    use rustix::fs::{Dir, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !path.is_absolute() {
+        return Err(std::io::Error::other(
+            "recovery receipt authority must be absolute",
+        ));
+    }
+    let open_directory = || -> std::io::Result<Option<std::fs::File>> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut directory = std::fs::File::from(rustix::fs::open("/", flags, Mode::empty())?);
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir | std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    match rustix::fs::openat(&directory, name, flags, Mode::empty()) {
+                        Ok(next) => directory = std::fs::File::from(next),
+                        Err(rustix::io::Errno::NOENT) => return Ok(None),
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                _ => {
+                    return Err(std::io::Error::other(
+                        "invalid recovery receipt authority path",
+                    ));
+                }
+            }
+        }
+        Ok(Some(directory))
+    };
+    let Some(directory) = open_directory()? else {
+        return Ok(());
+    };
+    let before = directory.metadata()?;
+    let mut observed = 0;
+    for entry in Dir::read_from(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
+            continue;
+        }
+        observed += 1;
+        if observed > entry_limit {
+            return Err(std::io::Error::other(
+                "recovery receipt inventory is incomplete; preserving recovery evidence",
+            ));
+        }
+        // Inspect names, not targets: malformed records, directories, and even
+        // dangling symlinks ending in .pending are all unresolved authority.
+        if name.ends_with(b".pending") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "unfinalized recovery intent remains; preserving recovery evidence",
+            ));
+        }
+    }
+    let current = open_directory()?
+        .ok_or_else(|| std::io::Error::other("recovery receipt authority disappeared"))?
+        .metadata()?;
+    if current.dev() != before.dev()
+        || current.ino() != before.ino()
+        || current.mtime() != before.mtime()
+        || current.mtime_nsec() != before.mtime_nsec()
+        || current.ctime() != before.ctime()
+        || current.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err(std::io::Error::other(
+            "recovery receipt authority changed during retention",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn sync_recovery_directory(path: &Path) -> std::io::Result<()> {
     std::fs::File::open(path)?.sync_all()
@@ -854,6 +1050,25 @@ fn receipt_table_names(
     .map(|row| {
         row.get_named::<String>("name")
             .map_err(|error| recovery_receipt_error("schema inventory row decode", db_path, error))
+    })
+    .collect()
+}
+
+fn receipt_column_names(
+    conn: &crate::CanonicalDbConn,
+    db_path: &Path,
+    table: &str,
+) -> Result<BTreeSet<String>, SqlError> {
+    conn.query_sync(
+        "SELECT name FROM pragma_table_info(?)",
+        &[Value::Text(table.to_string())],
+    )
+    .map_err(|error| recovery_receipt_error("column inventory", db_path, error))?
+    .into_iter()
+    .map(|row| {
+        row.get_named::<String>("name")
+            .map(|name| name.to_ascii_lowercase())
+            .map_err(|error| recovery_receipt_error("column inventory row decode", db_path, error))
     })
     .collect()
 }
@@ -1222,15 +1437,30 @@ fn collect_recovery_continuity_sets_with_overrides(
                 "agents table exists without projects table",
             ));
         }
+        // GH#384: a healthy Python-era source can predate these Rust-only
+        // lifecycle columns. Inventory the read-only snapshot and project the
+        // schema migration defaults only for absent columns; required identity
+        // columns and malformed values must still fail closed.
+        let columns = receipt_column_names(&conn, db_path, "agents")?;
+        let reaper_exempt = if columns.contains("reaper_exempt") {
+            "CAST(a.reaper_exempt AS INTEGER)"
+        } else {
+            "0"
+        };
+        let registration_token = if columns.contains("registration_token") {
+            "a.registration_token"
+        } else {
+            "NULL"
+        };
+        let agent_snapshot_sql = format!(
+            "SELECT p.slug AS project_slug, p.human_key AS project_human_key, a.name AS agent_name, \
+                    {reaper_exempt} AS reaper_exempt, \
+                    {registration_token} AS registration_token \
+             FROM agents AS a NOT INDEXED \
+             JOIN projects AS p NOT INDEXED ON p.id = a.project_id"
+        );
         let rows = conn
-            .query_sync(
-                "SELECT p.slug AS project_slug, p.human_key AS project_human_key, a.name AS agent_name, \
-                        CAST(a.reaper_exempt AS INTEGER) AS reaper_exempt, \
-                        a.registration_token AS registration_token \
-                 FROM agents AS a NOT INDEXED \
-                 JOIN projects AS p NOT INDEXED ON p.id = a.project_id",
-                &[],
-            )
+            .query_sync(&agent_snapshot_sql, &[])
             .map_err(|error| recovery_receipt_error("agent snapshot query", db_path, error))?;
         let table_count = conn
             .query_sync(
@@ -1584,23 +1814,32 @@ fn collect_recovery_continuity_sets_with_overrides(
                 "messages table exists without projects and agents tables",
             ));
         }
+        // v15 added this denormalized payload with an empty-object backfill.
+        // Legacy recipient identities remain verified independently through
+        // message_recipients; absence of this column must not discard them.
+        let columns = receipt_column_names(&conn, db_path, "messages")?;
+        let recipients_json = if columns.contains("recipients_json") {
+            "m.recipients_json"
+        } else {
+            "'{}'"
+        };
+        let message_snapshot_sql = format!(
+            "SELECT m.id AS message_id, \
+                    p.slug AS project_slug, p.human_key AS project_human_key, \
+                    sender.name AS sender_name, \
+                    CAST(m.thread_id AS TEXT) AS thread_id, \
+                    m.subject AS subject, m.body_md AS body_md, \
+                    m.importance AS importance, \
+                    CAST(m.ack_required AS INTEGER) AS ack_required, \
+                    CAST(m.created_ts AS INTEGER) AS created_ts, \
+                    {recipients_json} AS recipients_json, m.attachments AS attachments \
+             FROM messages AS m NOT INDEXED \
+             JOIN projects AS p NOT INDEXED ON p.id = m.project_id \
+             JOIN agents AS sender NOT INDEXED \
+               ON sender.id = m.sender_id"
+        );
         let rows = conn
-            .query_sync(
-                "SELECT m.id AS message_id, \
-                        p.slug AS project_slug, p.human_key AS project_human_key, \
-                        sender.name AS sender_name, \
-                        CAST(m.thread_id AS TEXT) AS thread_id, \
-                        m.subject AS subject, m.body_md AS body_md, \
-                        m.importance AS importance, \
-                        CAST(m.ack_required AS INTEGER) AS ack_required, \
-                        CAST(m.created_ts AS INTEGER) AS created_ts, \
-                        m.recipients_json AS recipients_json, m.attachments AS attachments \
-                 FROM messages AS m NOT INDEXED \
-                 JOIN projects AS p NOT INDEXED ON p.id = m.project_id \
-                 JOIN agents AS sender NOT INDEXED \
-                   ON sender.id = m.sender_id",
-                &[],
-            )
+            .query_sync(&message_snapshot_sql, &[])
             .map_err(|error| recovery_receipt_error("message snapshot query", db_path, error))?;
         let table_count = conn
             .query_sync(
@@ -2259,27 +2498,50 @@ fn pending_recovery_receipt_paths(receipts_dir: &Path) -> Result<Vec<PathBuf>, S
 /// before activation), an atomic no-replace move to `.aborted` records that
 /// terminal outcome without deleting forensic evidence and releases singleton
 /// admission for a future recovery.
-fn abort_pending_recovery_receipt_path(pending_path: &Path) -> Result<PathBuf, SqlError> {
-    abort_pending_recovery_receipt_path_with_mover(
+fn abort_pending_recovery_receipt_path(
+    pending_path: &Path,
+) -> Result<PathBuf, RecoveryReceiptAbortError> {
+    abort_pending_recovery_receipt_path_with_mover_and_sync(
         pending_path,
         crate::pool::rename_noreplace_preserving_source,
+        sync_recovery_directory,
     )
 }
 
+#[cfg(test)]
 fn abort_pending_recovery_receipt_path_with_mover<M>(
     pending_path: &Path,
-    mut move_noreplace: M,
-) -> Result<PathBuf, SqlError>
+    move_noreplace: M,
+) -> Result<PathBuf, RecoveryReceiptAbortError>
 where
     M: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    let receipts_dir = pending_path.parent().ok_or_else(|| {
-        recovery_receipt_error(
-            "abort parent resolution",
-            pending_path,
-            "pending receipt has no parent directory",
-        )
-    })?;
+    abort_pending_recovery_receipt_path_with_mover_and_sync(
+        pending_path,
+        move_noreplace,
+        sync_recovery_directory,
+    )
+}
+
+fn abort_pending_recovery_receipt_path_with_mover_and_sync<M, S>(
+    pending_path: &Path,
+    mut move_noreplace: M,
+    sync_dir: S,
+) -> Result<PathBuf, RecoveryReceiptAbortError>
+where
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+    S: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let receipts_dir = pending_path
+        .parent()
+        .ok_or_else(|| RecoveryReceiptAbortError {
+            error: recovery_receipt_error(
+                "abort parent resolution",
+                pending_path,
+                "pending receipt has no parent directory",
+            ),
+            stage: RecoveryReceiptAbortStage::BeforeAbortMove,
+        })?;
     let aborted_at_us = mcp_agent_mail_core::timestamps::now_micros();
     for suffix in 0_u32..10_000 {
         let aborted_path = receipts_dir.join(format!(
@@ -2288,8 +2550,15 @@ where
         ));
         match move_noreplace(pending_path, &aborted_path) {
             Ok(()) => {
-                sync_recovery_directory(receipts_dir).map_err(|error| {
-                    recovery_receipt_error("abort directory sync", receipts_dir, error)
+                sync_dir(receipts_dir).map_err(|error| RecoveryReceiptAbortError {
+                    error: recovery_receipt_error(
+                        "abort directory sync after consuming pending marker",
+                        &aborted_path,
+                        error,
+                    ),
+                    stage: RecoveryReceiptAbortStage::AbortMovedDirectoryUnsynced {
+                        aborted_path: aborted_path.clone(),
+                    },
                 })?;
                 return Ok(aborted_path);
             }
@@ -2298,19 +2567,21 @@ where
             // singleton pending name and therefore keeps readiness fail-closed.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(recovery_receipt_error(
-                    "abort no-replace rename",
-                    &aborted_path,
-                    error,
-                ));
+                return Err(RecoveryReceiptAbortError {
+                    error: recovery_receipt_error("abort no-replace rename", &aborted_path, error),
+                    stage: RecoveryReceiptAbortStage::BeforeAbortMove,
+                });
             }
         }
     }
-    Err(recovery_receipt_error(
-        "abort filename allocation",
-        receipts_dir,
-        "exhausted 10,000 aborted receipt suffixes",
-    ))
+    Err(RecoveryReceiptAbortError {
+        error: recovery_receipt_error(
+            "abort filename allocation",
+            receipts_dir,
+            "exhausted 10,000 aborted receipt suffixes",
+        ),
+        stage: RecoveryReceiptAbortStage::BeforeAbortMove,
+    })
 }
 
 fn verify_recovery_receipt_document(
@@ -2650,10 +2921,10 @@ pub(crate) fn sync_activated_recovery_database(db_path: &Path) -> Result<(), Sql
 
 /// Refuse startup/recovery if a prior promotion was not durably receipted, or
 /// if any finalized receipt's self-hash/chain link is invalid.
-pub(crate) fn verify_recovery_receipt_state(
-    storage_root: &Path,
-    db_path: &Path,
-) -> Result<(), SqlError> {
+///
+/// Public only for the tools and server crates' recovery tests.
+#[doc(hidden)]
+pub fn verify_recovery_receipt_state(storage_root: &Path, db_path: &Path) -> Result<(), SqlError> {
     let receipts_dir = recovery_receipts_dir(storage_root, db_path)?;
     let pending = pending_recovery_receipt_paths(&receipts_dir)?;
     if !pending.is_empty() {
@@ -3381,10 +3652,19 @@ pub(crate) fn prepare_recovery_receipt(
                 );
                 Err(error)
             }
-            Err(abort_error) => Err(SqlError::Custom(format!(
-                "{error}; additionally failed to durably abort singleton recovery intent {}: {abort_error}; readiness remains fail-closed",
-                pending_path.display()
-            ))),
+            Err(abort_error) => match abort_error.stage() {
+                RecoveryReceiptAbortStage::BeforeAbortMove => Err(SqlError::Custom(format!(
+                    "{error}; additionally failed to abort singleton recovery intent {}: {abort_error}; readiness remains fail-closed",
+                    pending_path.display()
+                ))),
+                RecoveryReceiptAbortStage::AbortMovedDirectoryUnsynced { aborted_path } => {
+                    Err(SqlError::Custom(format!(
+                        "{error}; singleton recovery intent {} was moved to {}, but syncing the receipts directory failed: {abort_error}",
+                        pending_path.display(),
+                        aborted_path.display()
+                    )))
+                }
+            },
         },
     }
 }
@@ -3392,11 +3672,11 @@ pub(crate) fn prepare_recovery_receipt(
 /// Durably mark a prepared, uncommitted promotion as aborted.
 ///
 /// Call this only after proving the old database generation is again the live
-/// authority. If this operation fails, the `.pending` intent deliberately
-/// remains and readiness stays fail-closed.
+/// authority. If this operation fails before the rename, the `.pending` intent
+/// deliberately remains and readiness stays fail-closed.
 pub(crate) fn abort_recovery_receipt(
     prepared: &PreparedRecoveryReceipt,
-) -> Result<PathBuf, SqlError> {
+) -> Result<PathBuf, RecoveryReceiptAbortError> {
     abort_pending_recovery_receipt_path(&prepared.pending_path)
 }
 
@@ -3405,45 +3685,50 @@ pub(crate) fn abort_recovery_receipt(
 pub(crate) fn finalize_recovery_receipt(
     prepared: &PreparedRecoveryReceipt,
 ) -> Result<(), RecoveryReceiptFinalizeError> {
-    finalize_recovery_receipt_with_post_rename(prepared, |receipts_dir, document| {
-        sync_recovery_directory(receipts_dir)
-            .map_err(|error| recovery_receipt_error("directory sync", receipts_dir, error))?;
-        let chain = verify_finalized_recovery_receipt_chain(receipts_dir)?.ok_or_else(|| {
-            recovery_receipt_error(
-                "final chain-tip check",
-                receipts_dir,
-                "finalized receipt chain is unexpectedly empty",
-            )
-        })?;
-        if chain.tip_bytes_sha256 != prepared.receipt_bytes_sha256
-            || chain.latest.body.receipt_id != document.body.receipt_id
-        {
-            return Err(recovery_receipt_error(
-                "final chain-tip check",
-                &prepared.final_path,
-                format!(
-                    "chain tip {} / {} does not match finalized receipt {} / {}",
-                    chain.tip_bytes_sha256,
-                    chain.latest.body.receipt_id,
-                    prepared.receipt_bytes_sha256,
-                    document.body.receipt_id
-                ),
-            ));
-        }
-        verify_live_recovery_marker(Path::new(&document.body.db_path), document)
-    })
+    finalize_recovery_receipt_with_mover_sync_and_verify(
+        prepared,
+        crate::pool::rename_noreplace_preserving_source,
+        sync_recovery_directory,
+        |receipts_dir, document| {
+            let chain =
+                verify_finalized_recovery_receipt_chain(receipts_dir)?.ok_or_else(|| {
+                    recovery_receipt_error(
+                        "final chain-tip check",
+                        receipts_dir,
+                        "finalized receipt chain is unexpectedly empty",
+                    )
+                })?;
+            if chain.tip_bytes_sha256 != prepared.receipt_bytes_sha256
+                || chain.latest.body.receipt_id != document.body.receipt_id
+            {
+                return Err(recovery_receipt_error(
+                    "final chain-tip check",
+                    &prepared.final_path,
+                    format!(
+                        "chain tip {} / {} does not match finalized receipt {} / {}",
+                        chain.tip_bytes_sha256,
+                        chain.latest.body.receipt_id,
+                        prepared.receipt_bytes_sha256,
+                        document.body.receipt_id
+                    ),
+                ));
+            }
+            verify_live_recovery_marker(Path::new(&document.body.db_path), document)
+        },
+    )
 }
 
 fn recovery_finalize_error(
     error: SqlError,
-    promotion_marker_committed: bool,
+    publication_stage: RecoveryReceiptPublicationStage,
 ) -> RecoveryReceiptFinalizeError {
     RecoveryReceiptFinalizeError {
         error,
-        promotion_marker_committed,
+        publication_stage,
     }
 }
 
+#[cfg(test)]
 fn finalize_recovery_receipt_with_post_rename<F>(
     prepared: &PreparedRecoveryReceipt,
     post_rename: F,
@@ -3458,6 +3743,7 @@ where
     )
 }
 
+#[cfg(test)]
 fn finalize_recovery_receipt_with_mover_and_post_rename<M, F>(
     prepared: &PreparedRecoveryReceipt,
     move_noreplace: M,
@@ -3467,10 +3753,29 @@ where
     M: FnOnce(&Path, &Path) -> std::io::Result<()>,
     F: FnOnce(&Path, &RecoveryReceiptDocument) -> Result<(), SqlError>,
 {
+    finalize_recovery_receipt_with_mover_sync_and_verify(
+        prepared,
+        move_noreplace,
+        sync_recovery_directory,
+        post_rename,
+    )
+}
+
+fn finalize_recovery_receipt_with_mover_sync_and_verify<M, S, V>(
+    prepared: &PreparedRecoveryReceipt,
+    move_noreplace: M,
+    sync_dir: S,
+    verify_after_sync: V,
+) -> Result<(), RecoveryReceiptFinalizeError>
+where
+    M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    S: FnOnce(&Path) -> std::io::Result<()>,
+    V: FnOnce(&Path, &RecoveryReceiptDocument) -> Result<(), SqlError>,
+{
     let bytes = std::fs::read(&prepared.pending_path).map_err(|error| {
         recovery_finalize_error(
             recovery_receipt_error("pending read", &prepared.pending_path, error),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         )
     })?;
     let actual_hash = recovery_sha256(&bytes);
@@ -3484,11 +3789,13 @@ where
                     prepared.receipt_bytes_sha256
                 ),
             ),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         ));
     }
-    let document = verify_recovery_receipt_document(&prepared.pending_path, &bytes)
-        .map_err(|error| recovery_finalize_error(error, false))?;
+    let document =
+        verify_recovery_receipt_document(&prepared.pending_path, &bytes).map_err(|error| {
+            recovery_finalize_error(error, RecoveryReceiptPublicationStage::BeforeMarkerMove)
+        })?;
     if document.body.receipt_id.is_empty() {
         return Err(recovery_finalize_error(
             recovery_receipt_error(
@@ -3496,7 +3803,7 @@ where
                 &prepared.pending_path,
                 "empty receipt id",
             ),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         ));
     }
     let receipts_dir = prepared.final_path.parent().ok_or_else(|| {
@@ -3506,11 +3813,12 @@ where
                 &prepared.final_path,
                 "final receipt has no parent directory",
             ),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         )
     })?;
-    let current_chain = verify_finalized_recovery_receipt_chain(receipts_dir)
-        .map_err(|error| recovery_finalize_error(error, false))?;
+    let current_chain = verify_finalized_recovery_receipt_chain(receipts_dir).map_err(|error| {
+        recovery_finalize_error(error, RecoveryReceiptPublicationStage::BeforeMarkerMove)
+    })?;
     let current_tip = current_chain
         .as_ref()
         .map(|chain| chain.tip_bytes_sha256.as_str());
@@ -3524,16 +3832,18 @@ where
                     document.body.previous_receipt_bytes_sha256, current_tip
                 ),
             ),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         ));
     }
     // The candidate has already been activated by the caller. Prove its
     // in-database marker matches these exact receipt bytes before committing
     // the filename transition.
-    verify_live_recovery_marker(Path::new(&document.body.db_path), &document)
-        .map_err(|error| recovery_finalize_error(error, false))?;
-    verify_live_recovery_candidate_snapshot(Path::new(&document.body.db_path), &document)
-        .map_err(|error| recovery_finalize_error(error, false))?;
+    verify_live_recovery_marker(Path::new(&document.body.db_path), &document).map_err(|error| {
+        recovery_finalize_error(error, RecoveryReceiptPublicationStage::BeforeMarkerMove)
+    })?;
+    verify_live_recovery_candidate_snapshot(Path::new(&document.body.db_path), &document).map_err(
+        |error| recovery_finalize_error(error, RecoveryReceiptPublicationStage::BeforeMarkerMove),
+    )?;
     move_noreplace(&prepared.pending_path, &prepared.final_path).map_err(|error| {
         let context = if error.kind() == std::io::ErrorKind::AlreadyExists {
             "promotion-marker destination collision"
@@ -3542,13 +3852,25 @@ where
         };
         recovery_finalize_error(
             recovery_receipt_error(context, &prepared.final_path, error),
-            false,
+            RecoveryReceiptPublicationStage::BeforeMarkerMove,
         )
     })?;
     // The atomic no-replace move is the namespace point of no return. Any
     // subsequent error must leave the activated candidate in place; callers
-    // use the typed flag to avoid rolling it back beneath a finalized receipt.
-    post_rename(receipts_dir, &document).map_err(|error| recovery_finalize_error(error, true))
+    // use the publication stage to distinguish an unsynced directory from a
+    // post-sync verification failure without rolling back beneath `.json`.
+    sync_dir(receipts_dir).map_err(|error| {
+        recovery_finalize_error(
+            recovery_receipt_error("directory sync", receipts_dir, error),
+            RecoveryReceiptPublicationStage::MarkerMovedDirectoryUnsynced,
+        )
+    })?;
+    verify_after_sync(receipts_dir, &document).map_err(|error| {
+        recovery_finalize_error(
+            error,
+            RecoveryReceiptPublicationStage::DirectorySyncedVerificationFailed,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -3563,6 +3885,22 @@ pub(crate) fn finalize_recovery_receipt_with_injected_post_rename_failure(
 }
 
 #[cfg(test)]
+pub(crate) fn finalize_recovery_receipt_with_injected_directory_sync_failure(
+    prepared: &PreparedRecoveryReceipt,
+) -> Result<(), RecoveryReceiptFinalizeError> {
+    finalize_recovery_receipt_with_mover_sync_and_verify(
+        prepared,
+        crate::pool::rename_noreplace_preserving_source,
+        |_receipts_dir| {
+            Err(std::io::Error::other(
+                "injected post-rename directory sync failure",
+            ))
+        },
+        |_receipts_dir, _document| Ok(()),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn finalize_recovery_receipt_with_injected_pre_rename_failure(
     prepared: &PreparedRecoveryReceipt,
 ) -> Result<(), RecoveryReceiptFinalizeError> {
@@ -3572,7 +3910,7 @@ pub(crate) fn finalize_recovery_receipt_with_injected_pre_rename_failure(
             &prepared.pending_path,
             "injected before promotion marker commit",
         ),
-        false,
+        RecoveryReceiptPublicationStage::BeforeMarkerMove,
     ))
 }
 
@@ -4558,6 +4896,81 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     use std::os::unix::ffi::OsStringExt;
 
+    #[cfg(unix)]
+    #[test]
+    fn retention_pending_scan_preserves_malformed_and_dangling_intents() {
+        for shape in ["malformed", "directory", "dangling"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let primary = root.join("storage.sqlite3");
+            let receipts = super::recovery_receipts_dir(&root, &primary).unwrap();
+            std::fs::create_dir_all(&receipts).unwrap();
+            let pending = receipts.join("recovery-admission.receipt.pending");
+            match shape {
+                "malformed" => std::fs::write(&pending, b"truncated intent").unwrap(),
+                "directory" => std::fs::create_dir(&pending).unwrap(),
+                _ => std::os::unix::fs::symlink(root.join("missing"), &pending).unwrap(),
+            }
+            assert!(
+                super::ensure_no_pending_recovery_receipts(&primary).is_err(),
+                "{shape}"
+            );
+            assert!(std::fs::symlink_metadata(&pending).is_ok(), "{shape}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retention_parks_for_pending_receipts_and_incomplete_inventory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let primary = root.join("storage.sqlite3");
+        let receipts = super::recovery_receipts_dir(&root, &primary).unwrap();
+        super::ensure_no_pending_recovery_receipts(&primary).unwrap();
+        assert!(!receipts.exists());
+        std::fs::create_dir_all(&receipts).unwrap();
+        let settled = receipts.join("old.receipt.json");
+        std::fs::write(&settled, b"retained receipt").unwrap();
+        assert!(super::ensure_no_pending_recovery_receipts_in(&receipts, 0).is_err());
+        super::ensure_no_pending_recovery_receipts_in(&receipts, 1).unwrap();
+        let pending = receipts.join("crash.receipt.PENDING");
+        std::fs::create_dir(&pending).unwrap();
+        assert_eq!(
+            super::ensure_no_pending_recovery_receipts(&primary)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        assert!(crate::snapshot::SnapshotRetentionGuard::acquire(&primary).is_err());
+        assert!(pending.is_dir());
+        assert_eq!(std::fs::read(&settled).unwrap(), b"retained receipt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_pending_scan_is_bounded_and_refuses_symlinked_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let primary = root.join("storage.sqlite3");
+        let receipts = super::recovery_receipts_dir(&root, &primary).unwrap();
+        super::ensure_no_pending_recovery_receipts(&primary).unwrap();
+        assert!(
+            !receipts.exists(),
+            "admission must not construct a receipt directory"
+        );
+        std::fs::create_dir_all(&receipts).unwrap();
+        for index in 0..3 {
+            std::fs::write(receipts.join(format!("{index}.receipt.json")), b"evidence").unwrap();
+        }
+        assert!(super::ensure_no_pending_recovery_receipts_in(&receipts, 2).is_err());
+        super::ensure_no_pending_recovery_receipts_in(&receipts, 3).unwrap();
+        let preserved = root.join("preserved-receipts");
+        std::fs::rename(&receipts, &preserved).unwrap();
+        std::os::unix::fs::symlink(&preserved, &receipts).unwrap();
+        assert!(super::ensure_no_pending_recovery_receipts(&primary).is_err());
+        assert_eq!(std::fs::read_dir(&preserved).unwrap().count(), 3);
+    }
+
     /// br-r6awv: reduced multiplicity of a SURVIVING identity is
     /// deduplication of replayed rows and must not count as identity loss —
     /// only a fully absent identity does. Without this, a duplicate-polluted
@@ -4705,6 +5118,166 @@ mod tests {
             .expect("seed receipt fixture proof-gate nonce");
         }
         drop(conn);
+    }
+
+    #[test]
+    fn recovery_receipt_promotes_legacy_columns_without_mutating_source() {
+        // Exercise Python-era schemas after timestamp normalization as well
+        // as partially upgraded Rust schemas. Existing columns must retain
+        // their actual payload; only absent columns get migration defaults.
+        for absent_columns in 0u8..8 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = dir.path().join("source.sqlite3");
+            let candidate = dir.path().join("candidate.sqlite3");
+            let primary = dir.path().join("storage.sqlite3");
+            let storage_root = dir.path().join("mail-root");
+            seed_recovery_receipt_db(&source, true);
+            seed_recovery_receipt_db(&candidate, true);
+            let source_conn = crate::CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+            let candidate_conn =
+                crate::CanonicalDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+            for (bit, (table, column, default)) in [
+                ("agents", "reaper_exempt", "0"),
+                ("agents", "registration_token", "NULL"),
+                ("messages", "recipients_json", "'{}'"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if absent_columns & (1 << bit) != 0 {
+                    source_conn
+                        .execute_raw(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                        .expect("restore legacy schema");
+                    candidate_conn
+                        .execute_raw(&format!("UPDATE {table} SET {column} = {default}"))
+                        .expect("apply migration default to candidate");
+                } else {
+                    source_conn
+                        .execute_raw(&format!(
+                            "ALTER TABLE {table} RENAME COLUMN {column} TO {}",
+                            column.to_ascii_uppercase()
+                        ))
+                        .expect("column inventory must respect SQLite identifier casing");
+                }
+            }
+            drop(source_conn);
+            drop(candidate_conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let source_sets = collect_recovery_continuity_sets(&source).unwrap();
+            let candidate_sets = collect_recovery_continuity_sets(&candidate).unwrap();
+            assert_eq!(source_sets.agents, candidate_sets.agents);
+            assert_eq!(source_sets.messages, candidate_sets.messages);
+            assert_eq!(
+                source_sets.message_recipients,
+                candidate_sets.message_recipients
+            );
+
+            let preview = super::validate_recovery_candidate_continuity(
+                &storage_root,
+                &primary,
+                Some(&source),
+                &candidate,
+                false,
+            )
+            .expect("legacy source must remain verified promotion authority");
+            assert!(preview.source_verified);
+            assert_eq!(
+                (preview.agents, preview.messages, preview.recipients),
+                (2, 1, 1)
+            );
+            let prepared =
+                prepare_recovery_receipt(&storage_root, &primary, Some(&source), &candidate)
+                    .expect("prepare promotion from legacy schema");
+            let document: super::RecoveryReceiptDocument =
+                serde_json::from_slice(&std::fs::read(&prepared.pending_path).unwrap()).unwrap();
+            assert!(document.body.source_snapshot_failure_sha256.is_none());
+            assert_eq!(document.body.delta.agents.lost_count, 0);
+            assert_eq!(document.body.delta.messages.lost_count, 0);
+            assert_eq!(document.body.delta.message_recipients.lost_count, 0);
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn recovery_receipt_legacy_schema_still_refuses_identity_loss() {
+        for (mutation, expected_loss) in [
+            (
+                "UPDATE agents SET name = 'GreenField' WHERE id = 41",
+                "agents=1",
+            ),
+            (
+                "UPDATE messages SET subject = 'Changed identity' WHERE id = 73",
+                "messages=1",
+            ),
+            (
+                "DELETE FROM message_recipients WHERE message_id = 73",
+                "message_recipients=1",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = dir.path().join("source.sqlite3");
+            let candidate = dir.path().join("candidate.sqlite3");
+            let primary = dir.path().join("storage.sqlite3");
+            let storage_root = dir.path().join("mail-root");
+            seed_recovery_receipt_db(&source, true);
+            seed_recovery_receipt_db(&candidate, true);
+            let conn = crate::CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+            for statement in [
+                "ALTER TABLE agents DROP COLUMN reaper_exempt",
+                "ALTER TABLE agents DROP COLUMN registration_token",
+                "ALTER TABLE messages DROP COLUMN recipients_json",
+            ] {
+                conn.execute_raw(statement).unwrap();
+            }
+            drop(conn);
+            let conn = crate::CanonicalDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+            conn.execute_raw(mutation).unwrap();
+            drop(conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let error =
+                prepare_recovery_receipt(&storage_root, &primary, Some(&source), &candidate)
+                    .expect_err("legacy schema must not bypass identity continuity");
+            assert!(
+                error
+                    .to_string()
+                    .contains("would lose stable coordination keys")
+            );
+            assert!(error.to_string().contains(expected_loss), "{error}");
+            verify_recovery_receipt_state(&storage_root, &primary)
+                .expect("refusal must not leave a pending promotion intent");
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn recovery_receipt_schema_compatibility_does_not_mask_invalid_evidence() {
+        for (mutation, expected_error) in [
+            (
+                "ALTER TABLE agents RENAME COLUMN name TO missing_name",
+                "agent snapshot query",
+            ),
+            (
+                "UPDATE messages SET recipients_json = X'00FF'",
+                "message recipients_json decode",
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = dir.path().join("source.sqlite3");
+            let candidate = dir.path().join("candidate.sqlite3");
+            let primary = dir.path().join("storage.sqlite3");
+            let storage_root = dir.path().join("mail-root");
+            seed_recovery_receipt_db(&source, true);
+            seed_recovery_receipt_db(&candidate, true);
+            let conn = crate::CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+            conn.execute_raw(mutation).unwrap();
+            drop(conn);
+            let error =
+                prepare_recovery_receipt(&storage_root, &primary, Some(&source), &candidate)
+                    .expect_err("healthy source with invalid evidence must refuse promotion");
+            assert!(error.to_string().contains(expected_error), "{error}");
+            verify_recovery_receipt_state(&storage_root, &primary)
+                .expect("refusal must not leave a pending promotion intent");
+        }
     }
 
     #[test]
@@ -5394,11 +5967,78 @@ mod tests {
         let error = finalize_recovery_receipt_with_injected_post_rename_failure(&prepared)
             .expect_err("post-rename failure must be surfaced");
         assert!(error.promotion_marker_committed());
+        assert!(error.directory_durability_synced());
+        assert_eq!(
+            error.publication_stage(),
+            super::RecoveryReceiptPublicationStage::DirectorySyncedVerificationFailed
+        );
         assert!(prepared.final_path.exists());
         assert!(!prepared.pending_path.exists());
         assert!(primary.exists(), "activated candidate must remain live");
         verify_recovery_receipt_state(&storage_root, &primary)
             .expect("finalized bytes and live marker remain consistent after injected failure");
+    }
+
+    #[test]
+    fn recovery_receipt_directory_sync_failure_reports_unsynced_marker_stage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let candidate = dir.path().join("candidate.sqlite3");
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("mail-root");
+        seed_recovery_receipt_db(&source, true);
+        seed_recovery_receipt_db(&candidate, true);
+
+        let prepared = prepare_recovery_receipt(&storage_root, &primary, Some(&source), &candidate)
+            .expect("prepare receipt");
+        std::fs::rename(&candidate, &primary).expect("activate candidate");
+        let error =
+            super::finalize_recovery_receipt_with_injected_directory_sync_failure(&prepared)
+                .expect_err("directory sync failure must be surfaced");
+        assert!(error.promotion_marker_committed());
+        assert!(!error.directory_durability_synced());
+        assert_eq!(
+            error.publication_stage(),
+            super::RecoveryReceiptPublicationStage::MarkerMovedDirectoryUnsynced
+        );
+        assert!(prepared.final_path.exists());
+        assert!(!prepared.pending_path.exists());
+    }
+
+    #[test]
+    fn recovery_receipt_abort_directory_sync_failure_reports_consumed_pending_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source.sqlite3");
+        let candidate = dir.path().join("candidate.sqlite3");
+        let primary = dir.path().join("storage.sqlite3");
+        let storage_root = dir.path().join("mail-root");
+        seed_recovery_receipt_db(&source, true);
+        seed_recovery_receipt_db(&candidate, true);
+
+        let prepared = prepare_recovery_receipt(&storage_root, &primary, Some(&source), &candidate)
+            .expect("prepare receipt");
+        let pending_bytes = std::fs::read(&prepared.pending_path).expect("read pending bytes");
+        let error = super::abort_pending_recovery_receipt_path_with_mover_and_sync(
+            &prepared.pending_path,
+            crate::pool::rename_noreplace_preserving_source,
+            |_receipts_dir| {
+                Err(std::io::Error::other(
+                    "injected abort directory sync failure",
+                ))
+            },
+        )
+        .expect_err("abort directory sync failure must surface");
+        assert!(error.pending_marker_consumed());
+        let super::RecoveryReceiptAbortStage::AbortMovedDirectoryUnsynced { aborted_path } =
+            error.stage()
+        else {
+            panic!("expected AbortMovedDirectoryUnsynced stage");
+        };
+        assert!(!prepared.pending_path.exists());
+        assert_eq!(
+            std::fs::read(aborted_path).expect("read aborted receipt"),
+            pending_bytes
+        );
     }
 
     #[test]

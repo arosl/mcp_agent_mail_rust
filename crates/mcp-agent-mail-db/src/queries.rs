@@ -14,12 +14,15 @@ use crate::idempotency::{
     idempotency_retention_secs,
 };
 use crate::models::{
-    AgentLinkRow, AgentRow, AtcPopulationAgentRow, FileReservationRow, InboxStatsRow,
-    MessageRecipientRow, MessageRow, ProductRow, ProjectRow,
+    ATC_POPULATION_MAX_NAME_BYTES, ATC_POPULATION_MAX_PROGRAM_BYTES,
+    ATC_POPULATION_MAX_PROJECT_BYTES, AgentLinkRow, AgentRow, AtcPopulationAgentRow,
+    FileReservationRow, InboxStatsRow, MessageRecipientRow, MessageRow, ProductRow, ProjectRow,
 };
 use crate::pool::DbPool;
 use crate::timestamps::now_micros;
 use asupersync::{CancelReason, Outcome};
+use mcp_agent_mail_core::experience::validate_atc_context;
+use mcp_agent_mail_core::lock_order::{LockLevel, ObservedLock, ObservedLockGuard};
 use mcp_agent_mail_core::pattern_overlap::CompiledPattern;
 use mcp_agent_mail_core::{
     ExperienceOutcome, ExperienceRow, ExperienceState, FEATURE_SCHEMA_VERSION, FeatureExtension,
@@ -42,16 +45,30 @@ fn cache_scope_for_pool(pool: &DbPool) -> String {
 
 static MESSAGE_WRITE_SERIALIZER: LazyLock<Arc<asupersync::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(asupersync::sync::Mutex::new(())));
+static MESSAGE_WRITE_ACTIVITY: ObservedLock =
+    ObservedLock::new(LockLevel::DbMessageWriteSerializer);
 
 /// Serialize in-process message inserts (br-5e8ew): id election and the insert
 /// transaction. Owned guard because the section spans async database and
 /// archive I/O; the borrowed guard is thread-affine, which would make the
 /// public future non-Send.
-async fn lock_message_write_serializer(
+#[track_caller]
+fn lock_message_write_serializer(
     cx: &Cx,
-) -> std::result::Result<asupersync::sync::OwnedMutexGuard<()>, asupersync::sync::LockError> {
-    asupersync::sync::OwnedMutexGuard::lock(Arc::clone(&MESSAGE_WRITE_SERIALIZER), cx).await
+) -> impl std::future::Future<
+    Output = std::result::Result<
+        ObservedLockGuard<asupersync::sync::OwnedMutexGuard<()>>,
+        asupersync::sync::LockError,
+    >,
+> {
+    MESSAGE_WRITE_ACTIVITY.observe_acquisition(asupersync::sync::OwnedMutexGuard::lock(
+        Arc::clone(&MESSAGE_WRITE_SERIALIZER),
+        cx,
+    ))
 }
+
+#[cfg(test)]
+type StaleReleaseBeforeCommitHook = Box<dyn FnOnce(&crate::DbConn) + Send>;
 
 #[cfg(test)]
 thread_local! {
@@ -64,6 +81,9 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Fresh durability-probe connections opened on this thread (br-v0ucm).
     static DURABILITY_PROBE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Inspect staged release writes and revoke request authority before commit.
+    static BEFORE_STALE_RELEASE_COMMIT: std::cell::RefCell<Option<StaleReleaseBeforeCommitHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 // =============================================================================
@@ -588,7 +608,13 @@ fn decode_project_row(row: &SqlRow) -> std::result::Result<ProjectRow, DbError> 
     })
 }
 
-fn orphaned_project_placeholder(project_id: i64, created_at: i64) -> ProjectRow {
+/// Construct the display identity for a project whose row is missing.
+///
+/// Callers must already have a reference to this project (for example, a
+/// selected message). The placeholder preserves recovery visibility; it does
+/// not grant permission to create new project state.
+#[must_use]
+pub fn orphaned_project_placeholder(project_id: i64, created_at: i64) -> ProjectRow {
     let placeholder = format!("[unknown-project-{project_id}]");
     ProjectRow {
         id: Some(project_id),
@@ -599,7 +625,26 @@ fn orphaned_project_placeholder(project_id: i64, created_at: i64) -> ProjectRow 
 }
 
 fn decode_file_reservation_row(row: &SqlRow) -> std::result::Result<FileReservationRow, DbError> {
-    FileReservationRow::from_row(row).map_err(|e| map_sql_error(&e))
+    let reservation = FileReservationRow::from_row(row).map_err(|e| map_sql_error(&e))?;
+    if reservation.revision < 0 {
+        return Err(DbError::Internal(
+            "reservation revision must be nonnegative".to_string(),
+        ));
+    }
+    Ok(reservation)
+}
+
+fn next_reservation_revision(revision: i64) -> std::result::Result<i64, DbError> {
+    if revision < 0 {
+        return Err(DbError::Internal(
+            "reservation revision must be nonnegative".to_string(),
+        ));
+    }
+    revision.checked_add(1).ok_or_else(|| {
+        DbError::Internal(
+            "reservation revision exhausted; lease change was not committed".to_string(),
+        )
+    })
 }
 
 fn decode_agent_link_row(row: &SqlRow) -> std::result::Result<AgentLinkRow, DbError> {
@@ -707,6 +752,12 @@ fn merge_context_patch(
     let Some(patch) = patch else {
         return Ok(existing);
     };
+    // Bound both operands before the recursive merge can clone or descend
+    // into caller-supplied JSON. The merged row is checked again before SQL.
+    validate_atc_content("context_patch", None, validate_atc_context(patch))?;
+    if let Some(value) = existing.as_ref() {
+        validate_atc_content("context_patch", None, validate_atc_context(value))?;
+    }
     let serde_json::Value::Object(patch_map) = patch else {
         return Err(DbError::invalid(
             "context_patch",
@@ -725,6 +776,19 @@ fn merge_context_patch(
     };
     merge_json_object(&mut merged, patch_map);
     Ok(Some(serde_json::Value::Object(merged)))
+}
+
+/// Report only trusted operation/state labels and a static rejection category.
+/// Never include a payload, JSON key, project key, or supplied label in errors.
+fn validate_atc_content(
+    api: &'static str,
+    state: Option<ExperienceState>,
+    result: std::result::Result<(), &'static str>,
+) -> std::result::Result<(), DbError> {
+    result.map_err(|category| {
+        tracing::warn!(api, ?state, category, "ATC persistence rejected content");
+        DbError::invalid("atc_content", category)
+    })
 }
 
 pub(crate) fn decode_atc_experience_row(
@@ -894,7 +958,7 @@ const ATC_ROLLUP_SNAPSHOT_SELECT_SQL: &str = "\
     FROM atc_experience_rollups ORDER BY stratum_key";
 
 pub(crate) const ATC_EXPERIENCE_SELECT_COLUMNS_SQL: &str = "SELECT experience_id, decision_id, effect_id, trace_id, claim_id, evidence_id, state, subsystem, decision_class, subject, project_key, policy_id, effect_kind, action, posterior_json, expected_loss, runner_up_action, runner_up_loss, evidence_summary, calibration_healthy, safe_mode_active, non_execution_json, outcome_json, features_json, feature_ext_json, feature_schema_version, created_ts, dispatched_ts, executed_ts, resolved_ts, context_json FROM atc_experiences";
-const FILE_RESERVATION_SELECT_COLUMNS_SQL: &str = "SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts \
+const FILE_RESERVATION_SELECT_COLUMNS_SQL: &str = "SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts, revision \
      FROM file_reservations";
 const AGENT_LINK_SELECT_COLUMNS_SQL: &str = "SELECT id, a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts \
      FROM agent_links";
@@ -1060,8 +1124,11 @@ fn decode_agent_row_indexed(row: &SqlRow) -> AgentRow {
     }
 }
 
+/// Decode integer metadata using the mailbox's legacy numeric coercion rules.
+/// Integer text and finite numeric values are accepted; other values are absent.
+#[must_use]
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn value_as_i64(value: &Value) -> Option<i64> {
+pub fn value_as_i64(value: &Value) -> Option<i64> {
     match value {
         Value::BigInt(n) => Some(*n),
         Value::Int(n) => Some(i64::from(*n)),
@@ -1980,30 +2047,58 @@ async fn begin_immediate_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome
 
 /// Begin a transaction that guarantees a fresh WAL snapshot for a read.
 ///
-/// Writable pools keep Bug #85's `BEGIN IMMEDIATE`, which both re-pins the
-/// snapshot and serializes against an in-flight release. Query-only pools —
-/// every GH#198 read surface — cannot take a write lock ("attempt to write a
-/// readonly database" turned the file_reservations resource into a hard error,
-/// br-lwwq5), so fall back to an explicit deferred `BEGIN`: starting any new
-/// transaction re-pins the connection to the newest committed frame, which is
-/// all the freshness contract needs on a pool that can never write.
+/// An explicit deferred transaction re-pins a pooled connection to committed
+/// state while keeping every observation in that transaction on one snapshot.
+/// `BEGIN IMMEDIATE` is unnecessary for these pure readers: it takes the writer
+/// lock, blocks observations behind unrelated writes, and fails on query-only
+/// pools. Actual mutations acquire their own write transaction and revalidate
+/// their authority there. End these read transactions with [`commit_read_tx`].
 async fn begin_fresh_snapshot_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
-    match begin_immediate_tx(cx, tracked).await {
-        Outcome::Err(error)
-            if {
-                let message = error.to_string().to_ascii_lowercase();
-                message.contains("readonly database") || message.contains("query_only")
-            } =>
-        {
-            map_sql_outcome(tracked.execute(cx, "BEGIN", &[]).await).map(|_| ())
-        }
-        out => out,
-    }
+    map_sql_outcome(tracked.execute(cx, "BEGIN", &[]).await).map(|_| ())
 }
 
-/// Rollback the current transaction (best-effort, errors ignored).
-async fn rollback_tx(cx: &Cx, tracked: &TrackedConnection<'_>) {
-    let _ = tracked.execute(cx, "ROLLBACK", &[]).await;
+/// Finish transaction cleanup even when its request has been cancelled.
+///
+/// The driver's async SQL adapter checks cancellation before executing *any*
+/// statement, including ROLLBACK. Reusing that cancelled context can return an
+/// open transaction to the pool. Its underlying SQL calls are synchronous under
+/// the connection mutex, so one raw rollback here cannot overtake an outstanding
+/// statement. Do not change the caller's cancellation state or spawn cleanup work.
+/// A checkout whose cleanup fails must be retired instead of returned idle.
+fn rollback_tx(_cx: &Cx, tracked: &TrackedConnection<'_>) -> std::future::Ready<()> {
+    tracked
+        .transaction_write_intent
+        .observe_execute_statement("ROLLBACK");
+    let started = crate::tracking::query_timer();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tracked.inner.execute_raw("ROLLBACK")
+    }));
+    crate::tracking::record_query("ROLLBACK", crate::tracking::elapsed_us(started));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(SqlError::Query(error)))
+            if error.message == "cannot rollback - no transaction is active" =>
+        {
+            // A failed BEGIN (or a commit that already ended its transaction)
+            // needs no rollback and does not poison an otherwise healthy handle.
+        }
+        Ok(Err(error)) => {
+            tracked.retire_on_drop();
+            tracing::warn!(
+                db_path = %tracked.inner.path(),
+                error = %error,
+                "transaction_rollback_failed_retiring_connection"
+            );
+        }
+        Err(_) => {
+            tracked.retire_on_drop();
+            tracing::warn!(
+                db_path = %tracked.inner.path(),
+                "transaction_rollback_panicked_retiring_connection"
+            );
+        }
+    }
+    std::future::ready(())
 }
 
 /// Unwrap an `Outcome` inside a transaction: on non-`Ok`, rollback and return early.
@@ -2510,6 +2605,7 @@ async fn fetch_durable_atc_experience_by_id(
 
 fn open_fresh_file_backed_conn(pool: &DbPool) -> std::result::Result<crate::DbConn, DbError> {
     pool.validated_sqlite_path("fresh file-backed connection")?;
+    pool.verify_sqlite_authority("fresh file-backed connection")?;
     let conn = crate::DbConn::open_file(pool.sqlite_path())
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
     conn.execute_raw(crate::schema::PRAGMA_CONN_SETTINGS_SQL)
@@ -2760,8 +2856,9 @@ fn append_atc_experience_file_backed(
         // safety boundary. Enforce the configured ceiling before this insert
         // commits so a burst cannot recreate the historic unbounded-growth
         // incident during the sweep interval.
+        let mut evicted = 0;
         if inserted > 0 && pool.atc_experience_max_rows() > 0 {
-            let evicted = crate::atc_queries::enforce_experience_row_ceiling_in_transaction(
+            evicted = crate::atc_queries::enforce_experience_row_ceiling_in_transaction(
                 &conn,
                 pool.atc_experience_max_rows(),
             )?;
@@ -2773,13 +2870,19 @@ fn append_atc_experience_file_backed(
                 );
             }
         }
-        commit_canonical_atc_write_tx(&conn)
+        commit_canonical_atc_write_tx(&conn)?;
+        Ok::<usize, DbError>(evicted)
     })();
     if write_result.is_err() {
         rollback_canonical_atc_write_tx(&conn);
     }
     close_canonical_db_conn(conn, "canonical ATC append connection");
-    write_result?;
+    let evicted = write_result?;
+    if evicted > 0 {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_retention_deleted(u64::try_from(evicted).unwrap_or(u64::MAX));
+    }
 
     canonical_fetch_atc_experience_by_decision_effect(pool, decision_id, effect_id)?.ok_or_else(
         || {
@@ -2790,6 +2893,92 @@ fn append_atc_experience_file_backed(
     )
 }
 
+/// Prepare a complete replacement in memory, without mutating SQLite. Both
+/// storage implementations use this before their single transactional UPDATE.
+fn prepare_atc_experience_transition(
+    experience: &mut ExperienceRow,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
+) -> std::result::Result<(), DbError> {
+    validate_atc_content(
+        "transition_atc_experience",
+        Some(experience.state),
+        experience.validate_content(),
+    )?;
+
+    // Execution capture used to commit Dispatched before checking the final
+    // execution metadata. Stage both lifecycle steps in the same transaction
+    // so a rejected patch cannot leave a partially advanced experience.
+    if dispatch_if_planned && experience.state == ExperienceState::Planned {
+        experience.state = ExperienceState::Dispatched;
+        experience.dispatched_ts_micros.get_or_insert(ts_micros);
+    }
+
+    if experience.state != new_state
+        && let Err(reason) = validate_transition(experience.state, new_state)
+    {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} cannot transition from {} to {}: {reason}",
+                experience.experience_id, experience.state, new_state
+            ),
+        ));
+    }
+    if non_execution_reason.is_some() && !new_state.is_non_execution() {
+        return Err(DbError::invalid(
+            "non_execution_reason",
+            format!(
+                "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
+            ),
+        ));
+    }
+    if new_state.is_non_execution()
+        && experience.state != new_state
+        && non_execution_reason.is_none()
+    {
+        return Err(DbError::invalid(
+            "non_execution_reason",
+            format!("non_execution_reason is required when transitioning to {new_state}"),
+        ));
+    }
+
+    experience.state = new_state;
+    match new_state {
+        ExperienceState::Planned | ExperienceState::Open => {}
+        ExperienceState::Dispatched => {
+            experience.dispatched_ts_micros.get_or_insert(ts_micros);
+        }
+        ExperienceState::Executed
+        | ExperienceState::Failed
+        | ExperienceState::Throttled
+        | ExperienceState::Suppressed
+        | ExperienceState::Skipped => {
+            experience.executed_ts_micros.get_or_insert(ts_micros);
+        }
+        ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
+            experience.resolved_ts_micros.get_or_insert(ts_micros);
+        }
+    }
+
+    if new_state.is_non_execution() {
+        if let Some(reason) = non_execution_reason {
+            experience.non_execution_reason = Some(reason.clone());
+        }
+    } else {
+        experience.non_execution_reason = None;
+    }
+    experience.context = merge_context_patch(experience.context.take(), context_patch)?;
+    validate_atc_content(
+        "transition_atc_experience",
+        Some(new_state),
+        experience.validate_content(),
+    )
+}
+
 fn transition_atc_experience_file_backed(
     pool: &DbPool,
     experience_id: u64,
@@ -2797,6 +2986,7 @@ fn transition_atc_experience_file_backed(
     ts_micros: i64,
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
 ) -> std::result::Result<(), DbError> {
     let sql_experience_id = i64::try_from(experience_id).map_err(|_| {
         DbError::Internal(format!(
@@ -2823,75 +3013,14 @@ fn transition_atc_experience_file_backed(
         };
         let mut experience = decode_atc_experience_row(stored)?;
 
-        if experience.state != new_state
-            && let Err(reason) = validate_transition(experience.state, new_state)
-        {
-            return Err(DbError::invalid(
-                "state",
-                format!(
-                    "experience {experience_id} cannot transition from {} to {}: {reason}",
-                    experience.state, new_state
-                ),
-            ));
-        }
-
-        if non_execution_reason.is_some() && !new_state.is_non_execution() {
-            return Err(DbError::invalid(
-                "non_execution_reason",
-                format!(
-                    "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
-                ),
-            ));
-        }
-        if new_state.is_non_execution()
-            && experience.state != new_state
-            && non_execution_reason.is_none()
-        {
-            return Err(DbError::invalid(
-                "non_execution_reason",
-                format!("non_execution_reason is required when transitioning to {new_state}"),
-            ));
-        }
-
-        if let Err(reason) = experience.transition_to(new_state) {
-            return Err(DbError::invalid(
-                "state",
-                format!("experience {experience_id} transition rejected: {reason}"),
-            ));
-        }
-
-        match new_state {
-            ExperienceState::Planned => {}
-            ExperienceState::Dispatched => {
-                if experience.dispatched_ts_micros.is_none() {
-                    experience.dispatched_ts_micros = Some(ts_micros);
-                }
-            }
-            ExperienceState::Executed
-            | ExperienceState::Failed
-            | ExperienceState::Throttled
-            | ExperienceState::Suppressed
-            | ExperienceState::Skipped => {
-                if experience.executed_ts_micros.is_none() {
-                    experience.executed_ts_micros = Some(ts_micros);
-                }
-            }
-            ExperienceState::Open => {}
-            ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
-                if experience.resolved_ts_micros.is_none() {
-                    experience.resolved_ts_micros = Some(ts_micros);
-                }
-            }
-        }
-
-        if new_state.is_non_execution() {
-            if let Some(reason) = non_execution_reason {
-                experience.non_execution_reason = Some(reason.clone());
-            }
-        } else {
-            experience.non_execution_reason = None;
-        }
-        experience.context = merge_context_patch(experience.context.take(), context_patch)?;
+        prepare_atc_experience_transition(
+            &mut experience,
+            new_state,
+            ts_micros,
+            non_execution_reason,
+            context_patch,
+            dispatch_if_planned,
+        )?;
 
         let non_exec_json =
             encode_json_optional(&experience.non_execution_reason, "non_execution_json")?;
@@ -3003,7 +3132,8 @@ fn resolve_atc_experience_file_backed(
     pool: &DbPool,
     experience_id: u64,
     outcome: &ExperienceOutcome,
-) -> std::result::Result<(), DbError> {
+    policy: AtcOutcomeResolutionPolicy,
+) -> std::result::Result<AtcMessageOutcomeUpdate, DbError> {
     let id = i64::try_from(experience_id).map_err(|_| {
         DbError::Internal(format!(
             "experience_id exceeds SQLite INTEGER range: {experience_id}"
@@ -3011,33 +3141,39 @@ fn resolve_atc_experience_file_backed(
     })?;
     let outcome_json = encode_json(outcome, "outcome_json")?;
 
-    let conn = open_canonical_atc_conn(pool, "resolve_atc_experience")?;
+    let conn = open_canonical_atc_conn(pool, policy.api())?;
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = canonical_query_atc_rows(
+            &conn,
+            &select_sql,
+            &[Value::BigInt(id)],
+            "resolve_atc_experience select",
+        )?;
+        let experience = rows
+            .first()
+            .map(decode_atc_experience_row)
+            .transpose()?
+            .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
+        let update = atc_outcome_resolution_update(&experience, outcome, policy)?;
+        if update == AtcMessageOutcomeUpdate::Unchanged {
+            commit_canonical_atc_write_tx(&conn)?;
+            return Ok(update);
+        }
         let sql = "UPDATE atc_experiences \
                    SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-                   WHERE experience_id = ? AND state = 'open'";
+                   WHERE experience_id = ? AND state = ?";
         let params = [
             Value::BigInt(outcome.observed_ts_micros),
             Value::Text(outcome_json),
             Value::BigInt(id),
+            Value::Text(experience.state.to_string()),
         ];
-        let rows_affected =
-            canonical_execute_atc(&conn, sql, &params, "resolve_atc_experience update")?;
-        if rows_affected == 0 {
-            let rows = canonical_query_atc_rows(
-                &conn,
-                "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
-                &[Value::BigInt(id)],
-                "resolve_atc_experience select",
-            )?;
-            let state = rows
-                .first()
-                .map(|row| row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")))
-                .transpose()?;
-            resolve_atc_experience_noop_result(state, experience_id)?;
-        }
-        commit_canonical_atc_write_tx(&conn)
+        canonical_execute_atc(&conn, sql, &params, "resolve_atc_experience update")?;
+        commit_canonical_atc_write_tx(&conn)?;
+        Ok(update)
     })();
     if result.is_err() {
         rollback_canonical_atc_write_tx(&conn);
@@ -3061,16 +3197,19 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
     let conn = open_canonical_atc_conn(pool, "overwrite_resolved_atc_experience_outcome")?;
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = canonical_query_atc_rows(
             &conn,
-            "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
+            &select_sql,
             &[Value::BigInt(id)],
             "overwrite_resolved_atc_experience_outcome select",
         )?;
         let row = rows
             .first()
             .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
-        let current_state: ExperienceState = parse_enum(row_text(row, 0, "state")?, "state")?;
+        let experience = decode_atc_experience_row(row)?;
+        let current_state = experience.state;
         if current_state != ExperienceState::Resolved {
             return Err(DbError::invalid(
                 "state",
@@ -3079,6 +3218,11 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
                 ),
             ));
         }
+        validate_atc_content(
+            "overwrite_resolved_atc_experience_outcome",
+            Some(current_state),
+            experience.validate_content_with_outcome(outcome),
+        )?;
         canonical_execute_atc(
             &conn,
             "UPDATE atc_experiences \
@@ -3100,18 +3244,44 @@ fn overwrite_resolved_atc_experience_outcome_file_backed(
     result
 }
 
-fn resolve_atc_experience_noop_result(
-    current_state: Option<ExperienceState>,
-    experience_id: u64,
-) -> std::result::Result<(), DbError> {
-    match current_state {
-        Some(ExperienceState::Resolved) => Ok(()),
-        Some(current_state) => Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} is {current_state}, must be open to resolve"),
-        )),
-        None => Err(DbError::not_found("experience", experience_id.to_string())),
+fn validate_atc_resolution(
+    experience: &ExperienceRow,
+    resolution: &ResolutionKind,
+) -> std::result::Result<bool, DbError> {
+    let current_state = experience.state;
+    let target = resolution.target_state();
+    if current_state == target {
+        return Ok(false);
     }
+    if current_state.is_terminal() {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} already terminal as {current_state}, cannot re-resolve as {target}",
+                experience.experience_id
+            ),
+        ));
+    }
+    if current_state != ExperienceState::Open {
+        return Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} is {current_state}, must be open to resolve",
+                experience.experience_id
+            ),
+        ));
+    }
+    validate_atc_content(
+        "resolve_experience",
+        Some(current_state),
+        match resolution {
+            ResolutionKind::Resolved(outcome) => experience.validate_content_with_outcome(outcome),
+            ResolutionKind::Censored { .. } | ResolutionKind::Expired { .. } => {
+                experience.validate_content()
+            }
+        },
+    )?;
+    Ok(true)
 }
 
 fn resolve_experience_file_backed(
@@ -3129,36 +3299,20 @@ fn resolve_experience_file_backed(
     let result = (|| {
         begin_canonical_atc_write_tx(&conn)?;
 
-        let select_sql = "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1";
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = canonical_query_atc_rows(
             &conn,
-            select_sql,
+            &select_sql,
             &[Value::BigInt(id)],
             "resolve_experience select",
         )?;
         let row = rows
             .first()
             .ok_or_else(|| DbError::not_found("experience", experience_id.to_string()))?;
-        let current_state: ExperienceState = parse_enum(row_text(row, 0, "state")?, "state")?;
-        let target = resolution.target_state();
-
-        if current_state == target {
-            return Ok(());
-        }
-        if current_state.is_terminal() {
-            return Err(DbError::invalid(
-                "state",
-                format!(
-                    "experience {experience_id} already terminal as {current_state}, \
-                     cannot re-resolve as {target}"
-                ),
-            ));
-        }
-        if current_state != ExperienceState::Open {
-            return Err(DbError::invalid(
-                "state",
-                format!("experience {experience_id} is {current_state}, must be open to resolve"),
-            ));
+        let experience = decode_atc_experience_row(row)?;
+        if !validate_atc_resolution(&experience, resolution)? {
+            return commit_canonical_atc_write_tx(&conn);
         }
 
         match resolution {
@@ -3932,18 +4086,19 @@ async fn finalize_register_agent_post_commit_probe(
 async fn cleanup_message_after_post_commit_probe_failure(
     cx: &Cx,
     pool: &DbPool,
-    project_id: i64,
-    message_id: i64,
+    message: &MessageRow,
     recipient_agent_ids: &[i64],
+    idempotency: Option<IdempotencyClaim<'_>>,
     error: DbError,
 ) -> DbError {
+    let message_id = message.id.unwrap_or(0);
     let error_text = error.to_string();
     match cleanup_committed_message_after_consistency_failure(
         cx,
         pool,
-        project_id,
-        message_id,
+        message,
         recipient_agent_ids,
+        idempotency,
     )
     .await
     {
@@ -4001,13 +4156,37 @@ async fn cleanup_committed_agent_after_consistency_failure(
     Outcome::Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cleanup_committed_message_after_consistency_failure(
     cx: &Cx,
     pool: &DbPool,
-    project_id: i64,
-    message_id: i64,
+    message: &MessageRow,
     recipient_agent_ids: &[i64],
+    idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<(), DbError> {
+    let Some(message_id) = message.id else {
+        return Outcome::Err(DbError::Internal(
+            "cannot compensate a message without a persisted id".to_string(),
+        ));
+    };
+    let project_id = message.project_id;
+    // Match the exact receipt originally committed with this message. A key
+    // may have expired and been reused, even with the same fingerprint, while
+    // the post-commit probe was running.
+    let original_receipt = if let Some(claim) = idempotency {
+        let result_json = match serde_json::to_string(message) {
+            Ok(result_json) => result_json,
+            Err(error) => {
+                return Outcome::Err(DbError::Internal(format!(
+                    "serialize message compensation receipt: {error}"
+                )));
+            }
+        };
+        Some((claim, result_json))
+    } else {
+        None
+    };
+
     let conn = match acquire_conn(cx, pool).await {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),
@@ -4055,6 +4234,31 @@ async fn cleanup_committed_message_after_consistency_failure(
         }
     }
 
+    // Remove delivery evidence while the original recipient/shared-mailbox
+    // visibility is still available to the cursor-loss triggers. Keep cursor
+    // watermarks and SQLite's sequence intact: cleanup must not rewind polling.
+    // Explicit child cleanup also covers signal receipts without delete cascades.
+    for table in [
+        "message_delivery_signal_receipts",
+        "inbox_delivery_events",
+        "project_mailbox_receipts",
+        "project_mailbox_deliveries",
+    ] {
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    &format!("DELETE FROM {table} WHERE message_id = ?"),
+                    &[Value::BigInt(message_id)],
+                )
+                .await
+            )
+        );
+    }
+
     let delete_recipients_sql = "DELETE FROM message_recipients WHERE message_id = ?";
     let delete_recipients_params = [Value::BigInt(message_id)];
     try_in_tx!(
@@ -4080,6 +4284,33 @@ async fn cleanup_committed_message_after_consistency_failure(
             traw_execute(cx, &tracked, delete_message_sql, &delete_message_params).await
         )
     );
+
+    if let Some((claim, result_json)) = original_receipt {
+        // Cross-project sends store the claim in the sender's project, which
+        // can differ from the message's project. Never remove a newer receipt
+        // or another tool's/aggregate result merely because it mentions this id.
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "DELETE FROM idempotency_keys \
+                     WHERE project_id = ? AND tool = ? AND idempotency_key = ? \
+                       AND payload_fingerprint = ? AND result_json = ?",
+                    &[
+                        Value::BigInt(claim.project_id),
+                        Value::Text(claim.tool.to_string()),
+                        Value::Text(claim.key.to_string()),
+                        Value::Text(claim.fingerprint.to_string()),
+                        Value::Text(result_json),
+                    ],
+                )
+                .await
+            )
+        );
+    }
 
     try_in_tx!(
         cx,
@@ -4131,6 +4362,66 @@ static MVCC_RETRIES_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Global counter: MVCC conflicts that exhausted all retries.
 static MVCC_EXHAUSTED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Global counter: total plain SQLite write-contention retries performed.
+static WRITE_CONTENTION_RETRIES_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Global counter: plain SQLite write-contention conflicts that exhausted all retries.
+static WRITE_CONTENTION_EXHAUSTED_TOTAL: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+struct RollingMinuteCounter {
+    timestamps_ms: std::sync::Mutex<std::collections::VecDeque<u64>>,
+}
+
+impl RollingMinuteCounter {
+    const fn new() -> Self {
+        Self {
+            timestamps_ms: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn current_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn record(&self) {
+        let now_ms = Self::current_epoch_ms();
+        let cutoff_ms = now_ms.saturating_sub(60_000);
+        let mut guard = self
+            .timestamps_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.front().is_some_and(|ts| *ts < cutoff_ms) {
+            guard.pop_front();
+        }
+        if guard.len() >= 16_384 {
+            guard.pop_front();
+        }
+        guard.push_back(now_ms);
+    }
+
+    fn count_last_minute(&self) -> u64 {
+        let now_ms = Self::current_epoch_ms();
+        let cutoff_ms = now_ms.saturating_sub(60_000);
+        let mut guard = self
+            .timestamps_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.front().is_some_and(|ts| *ts < cutoff_ms) {
+            guard.pop_front();
+        }
+        u64::try_from(guard.len()).unwrap_or(u64::MAX)
+    }
+}
+
+static MVCC_RETRIES_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static MVCC_EXHAUSTED_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static WRITE_CONTENTION_RETRIES_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+static WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE: RollingMinuteCounter = RollingMinuteCounter::new();
+
 /// Check if a [`DbError`] is an MVCC write conflict.
 ///
 /// `BusySnapshot` arrives from frankensqlite as a lock-classified
@@ -4139,7 +4430,9 @@ static MVCC_EXHAUSTED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 fn is_mvcc_error(e: &DbError) -> bool {
     matches!(
         e,
-        DbError::Sqlite(msg) | DbError::ResourceBusy(msg) if crate::error::is_mvcc_conflict(msg)
+        DbError::Sqlite(msg) | DbError::ResourceBusy(msg)
+            if !crate::pool::is_mailbox_inventory_retry_exhausted(msg)
+                && crate::error::is_mvcc_conflict(msg)
     )
 }
 
@@ -4153,11 +4446,14 @@ fn is_plain_write_contention_error(e: &DbError) -> bool {
         e,
         DbError::Sqlite(msg) | DbError::ResourceBusy(msg) if {
             let lower = msg.to_ascii_lowercase();
-            lower.contains("database is locked")
-                || lower.contains("database table is locked")
-                || lower.contains("database schema is locked")
-                || lower.contains("database is busy")
-                || lower.contains("locked by another process")
+            // GH#400: pool startup has already spent the inventory's busy
+            // budget. A query retry must not restart that whole wait.
+            !crate::pool::is_mailbox_inventory_retry_exhausted(msg)
+                && (lower.contains("database is locked")
+                    || lower.contains("database table is locked")
+                    || lower.contains("database schema is locked")
+                    || lower.contains("database is busy")
+                    || lower.contains("locked by another process"))
         }
     )
 }
@@ -4263,6 +4559,7 @@ where
         match op().await {
             Outcome::Err(e) if is_mvcc_error(&e) && attempt < max => {
                 MVCC_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MVCC_RETRIES_LAST_MINUTE.record();
                 tracing::warn!(
                     attempt,
                     max_retries = max,
@@ -4275,6 +4572,8 @@ where
                 }
             }
             Outcome::Err(e) if is_plain_write_contention_error(&e) && attempt < max => {
+                WRITE_CONTENTION_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WRITE_CONTENTION_RETRIES_LAST_MINUTE.record();
                 tracing::warn!(
                     attempt,
                     max_retries = max,
@@ -4288,6 +4587,7 @@ where
             }
             Outcome::Err(e) if is_mvcc_error(&e) => {
                 MVCC_EXHAUSTED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MVCC_EXHAUSTED_LAST_MINUTE.record();
                 tracing::error!(
                     attempts = max + 1,
                     error = %e,
@@ -4297,6 +4597,8 @@ where
                 return Outcome::Err(exhausted(e));
             }
             Outcome::Err(e) if is_plain_write_contention_error(&e) => {
+                WRITE_CONTENTION_EXHAUSTED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE.record();
                 tracing::error!(
                     attempts = max + 1,
                     error = %e,
@@ -4379,15 +4681,27 @@ fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> 
     }
 }
 
-/// Snapshot of MVCC retry metrics for health/diagnostics.
-#[derive(Debug, Clone, serde::Serialize)]
+/// Snapshot of MVCC and write-contention retry metrics for health/diagnostics (br-kp1in.16).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MvccRetryMetrics {
     pub max_retries: u32,
     pub retries_total: u64,
     pub exhausted_total: u64,
+    #[serde(default)]
+    pub retries_last_minute: u64,
+    #[serde(default)]
+    pub exhausted_last_minute: u64,
+    #[serde(default)]
+    pub write_contention_retries_total: u64,
+    #[serde(default)]
+    pub write_contention_exhausted_total: u64,
+    #[serde(default)]
+    pub write_contention_retries_last_minute: u64,
+    #[serde(default)]
+    pub write_contention_exhausted_last_minute: u64,
 }
 
-/// Get current MVCC retry metrics.
+/// Get current MVCC and write-contention retry metrics, including per-minute rolling rates.
 #[must_use]
 pub fn mvcc_retry_metrics() -> MvccRetryMetrics {
     use std::sync::atomic::Ordering;
@@ -4395,6 +4709,14 @@ pub fn mvcc_retry_metrics() -> MvccRetryMetrics {
         max_retries: *MVCC_MAX_RETRIES,
         retries_total: MVCC_RETRIES_TOTAL.load(Ordering::Relaxed),
         exhausted_total: MVCC_EXHAUSTED_TOTAL.load(Ordering::Relaxed),
+        retries_last_minute: MVCC_RETRIES_LAST_MINUTE.count_last_minute(),
+        exhausted_last_minute: MVCC_EXHAUSTED_LAST_MINUTE.count_last_minute(),
+        write_contention_retries_total: WRITE_CONTENTION_RETRIES_TOTAL.load(Ordering::Relaxed),
+        write_contention_exhausted_total: WRITE_CONTENTION_EXHAUSTED_TOTAL.load(Ordering::Relaxed),
+        write_contention_retries_last_minute: WRITE_CONTENTION_RETRIES_LAST_MINUTE
+            .count_last_minute(),
+        write_contention_exhausted_last_minute: WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE
+            .count_last_minute(),
     }
 }
 
@@ -4595,52 +4917,58 @@ pub async fn get_project_by_slug(
         return Outcome::Ok(cached);
     }
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
+    // Live inbox wrappers start with a fresh read-cache generation. Scope
+    // queries can encounter transient recovery contention after checkout,
+    // before the inbox's own retry loop; retry the complete idempotent lookup.
+    run_read_with_mvcc_retry(cx, "get_project_by_slug", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
 
-    let tracked = tracked(&*conn);
+        let tracked = tracked(&*conn);
 
-    let sql = "SELECT id, slug, human_key, created_at FROM projects WHERE slug = ? LIMIT 1";
-    let params = [Value::Text(slug.to_string())];
+        let sql = "SELECT id, slug, human_key, created_at FROM projects WHERE slug = ? LIMIT 1";
+        let params = [Value::Text(slug.to_string())];
 
-    match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
-        Outcome::Ok(rows) => {
-            if let Some(row) = rows.first() {
-                match decode_project_row(row) {
-                    Ok(row) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
-                        Outcome::Ok(row)
+        match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
+            Outcome::Ok(rows) => {
+                if let Some(row) = rows.first() {
+                    match decode_project_row(row) {
+                        Ok(row) => {
+                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            Outcome::Ok(row)
+                        }
+                        Err(e) => Outcome::Err(e),
                     }
-                    Err(e) => Outcome::Err(e),
-                }
-            } else {
-                match find_project_in_inventory(
-                    cx,
-                    &tracked,
-                    is_orphan_placeholder_identifier(slug),
-                    |project| project.slug.eq_ignore_ascii_case(slug),
-                )
-                .await
-                {
-                    Outcome::Ok(Some(row)) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
-                        Outcome::Ok(row)
+                } else {
+                    match find_project_in_inventory(
+                        cx,
+                        &tracked,
+                        is_orphan_placeholder_identifier(slug),
+                        |project| project.slug.eq_ignore_ascii_case(slug),
+                    )
+                    .await
+                    {
+                        Outcome::Ok(Some(row)) => {
+                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            Outcome::Ok(row)
+                        }
+                        Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", slug)),
+                        Outcome::Err(e) => Outcome::Err(e),
+                        Outcome::Cancelled(r) => Outcome::Cancelled(r),
+                        Outcome::Panicked(p) => Outcome::Panicked(p),
                     }
-                    Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", slug)),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
                 }
             }
+            Outcome::Err(e) => Outcome::Err(e),
+            Outcome::Cancelled(r) => Outcome::Cancelled(r),
+            Outcome::Panicked(p) => Outcome::Panicked(p),
         }
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
-    }
+    })
+    .await
 }
 
 /// Look up a project by its exact `human_key`, then by the filesystem alias
@@ -4663,52 +4991,56 @@ pub async fn get_project_by_human_key_exact(
         return Outcome::Ok(cached);
     }
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
+    run_read_with_mvcc_retry(cx, "get_project_by_human_key_exact", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
 
-    let tracked = tracked(&*conn);
+        let tracked = tracked(&*conn);
 
-    let sql = "SELECT id, slug, human_key, created_at FROM projects WHERE human_key = ? LIMIT 1";
-    let params = [Value::Text(human_key.to_string())];
+        let sql =
+            "SELECT id, slug, human_key, created_at FROM projects WHERE human_key = ? LIMIT 1";
+        let params = [Value::Text(human_key.to_string())];
 
-    match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
-        Outcome::Ok(rows) => {
-            if let Some(row) = rows.first() {
-                match decode_project_row(row) {
-                    Ok(row) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
-                        Outcome::Ok(row)
+        match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
+            Outcome::Ok(rows) => {
+                if let Some(row) = rows.first() {
+                    match decode_project_row(row) {
+                        Ok(row) => {
+                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            Outcome::Ok(row)
+                        }
+                        Err(e) => Outcome::Err(e),
                     }
-                    Err(e) => Outcome::Err(e),
-                }
-            } else {
-                match find_project_in_inventory(
-                    cx,
-                    &tracked,
-                    is_orphan_placeholder_identifier(human_key),
-                    |project| project_matches_human_key_alias(project, human_key, human_key),
-                )
-                .await
-                {
-                    Outcome::Ok(Some(row)) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
-                        Outcome::Ok(row)
+                } else {
+                    match find_project_in_inventory(
+                        cx,
+                        &tracked,
+                        is_orphan_placeholder_identifier(human_key),
+                        |project| project_matches_human_key_alias(project, human_key, human_key),
+                    )
+                    .await
+                    {
+                        Outcome::Ok(Some(row)) => {
+                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            Outcome::Ok(row)
+                        }
+                        Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", human_key)),
+                        Outcome::Err(e) => Outcome::Err(e),
+                        Outcome::Cancelled(r) => Outcome::Cancelled(r),
+                        Outcome::Panicked(p) => Outcome::Panicked(p),
                     }
-                    Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", human_key)),
-                    Outcome::Err(e) => Outcome::Err(e),
-                    Outcome::Cancelled(r) => Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => Outcome::Panicked(p),
                 }
             }
+            Outcome::Err(e) => Outcome::Err(e),
+            Outcome::Cancelled(r) => Outcome::Cancelled(r),
+            Outcome::Panicked(p) => Outcome::Panicked(p),
         }
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
-    }
+    })
+    .await
 }
 
 /// Look up a project by `human_key`, with the stable-slug fallback.
@@ -4852,8 +5184,8 @@ where
     if !include_orphan_placeholders {
         return Outcome::Ok(None);
     }
-    // Orphan placeholders second: this runs the anti-join scans over every
-    // referencing table, so callers only opt in when the identifier could
+    // Orphan placeholders second: this scans references from every source,
+    // so callers only opt in when the identifier could
     // actually match a placeholder (or when matching by raw project id).
     match list_orphan_project_placeholders_with_tracked(cx, tracked).await {
         Outcome::Ok(placeholders) => {
@@ -4911,8 +5243,10 @@ async fn list_projects_with_tracked(
 /// Placeholder rows for project ids that are referenced by messages, agents,
 /// active file reservations, or product links but have no `projects` row.
 ///
-/// This is the expensive half of the project inventory: one anti-join scan
-/// per referencing table plus a MIN() aggregate per orphaned id.
+/// Deduplicate project references before joining to `projects`. The runtime
+/// engine otherwise probes the join for every message/agent even when a large
+/// mailbox has only a few projects. Keeping the join in the same statement
+/// preserves its snapshot and affinity rules, including during recovery.
 async fn list_orphan_project_placeholders_with_tracked(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
@@ -4923,36 +5257,37 @@ async fn list_orphan_project_placeholders_with_tracked(
     let mut orphan_project_ids = std::collections::BTreeSet::new();
     let orphan_sources: Vec<(String, Vec<Value>)> = vec![
         (
-            "SELECT DISTINCT m.project_id AS project_id \
-                     FROM messages m \
-                     LEFT JOIN projects p ON p.id = m.project_id \
+            "SELECT refs.project_id AS project_id \
+                     FROM (SELECT DISTINCT project_id FROM messages) refs \
+                     LEFT JOIN projects p ON p.id = refs.project_id \
                      WHERE p.id IS NULL"
                 .to_string(),
             vec![],
         ),
         (
-            "SELECT DISTINCT a.project_id AS project_id \
-                     FROM agents a \
-                     LEFT JOIN projects p ON p.id = a.project_id \
+            "SELECT refs.project_id AS project_id \
+                     FROM (SELECT DISTINCT project_id FROM agents) refs \
+                     LEFT JOIN projects p ON p.id = refs.project_id \
                      WHERE p.id IS NULL"
                 .to_string(),
             vec![],
         ),
         (
             format!(
-                "SELECT DISTINCT file_reservations.project_id AS project_id \
-                         FROM file_reservations \
-                         LEFT JOIN projects p ON p.id = file_reservations.project_id \
-                         WHERE p.id IS NULL \
-                           AND ({ACTIVE_RESERVATION_PREDICATE}) \
-                           AND file_reservations.expires_ts > ?"
+                "SELECT refs.project_id AS project_id \
+                         FROM (SELECT DISTINCT file_reservations.project_id AS project_id \
+                               FROM file_reservations \
+                               WHERE ({ACTIVE_RESERVATION_PREDICATE}) \
+                                 AND file_reservations.expires_ts > ?) refs \
+                         LEFT JOIN projects p ON p.id = refs.project_id \
+                         WHERE p.id IS NULL"
             ),
             vec![Value::BigInt(now_us)],
         ),
         (
-            "SELECT DISTINCT ppl.project_id AS project_id \
-                     FROM product_project_links ppl \
-                     LEFT JOIN projects p ON p.id = ppl.project_id \
+            "SELECT refs.project_id AS project_id \
+                     FROM (SELECT DISTINCT project_id FROM product_project_links) refs \
+                     LEFT JOIN projects p ON p.id = refs.project_id \
                      WHERE p.id IS NULL"
                 .to_string(),
             vec![],
@@ -6360,45 +6695,49 @@ pub async fn get_agent(
         return Outcome::Ok(cached);
     }
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
+    run_read_with_mvcc_retry(cx, "get_agent", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
 
-    let tracked = tracked(&*conn);
+        let tracked = tracked(&*conn);
 
-    // Optimized: filter by name directly in SQL (case-insensitive).
-    //
-    // GH#169: a case-insensitive lookup against a BINARY-unique `agents` table
-    // can match several case-variant rows (e.g. `BlueLake` and `bluelake`,
-    // created by a concurrent multi-pane registration race). `LIMIT 1` with no
-    // `ORDER BY` picks a row non-deterministically, so the same `agent_name`
-    // could resolve to a different `agent_id` over time — leaking file
-    // reservations (release resolves to a different id than grant did). Pin a
-    // stable canonical row: the first-registered (lowest `id`) variant. Grant
-    // and release then always resolve to the same row.
-    let sql = "SELECT id, project_id, name, program, model, task_description, \
+        // Optimized: filter by name directly in SQL (case-insensitive).
+        //
+        // GH#169: a case-insensitive lookup against a BINARY-unique `agents` table
+        // can match several case-variant rows (e.g. `BlueLake` and `bluelake`,
+        // created by a concurrent multi-pane registration race). `LIMIT 1` with no
+        // `ORDER BY` picks a row non-deterministically, so the same `agent_name`
+        // could resolve to a different `agent_id` over time — leaking file
+        // reservations (release resolves to a different id than grant did). Pin a
+        // stable canonical row: the first-registered (lowest `id`) variant. Grant
+        // and release then always resolve to the same row.
+        let sql = "SELECT id, project_id, name, program, model, task_description, \
                inception_ts, last_active_ts, attachments_policy, contact_policy, reaper_exempt, \
                registration_token, retired_at \
                FROM agents WHERE project_id = ? AND name = ? COLLATE NOCASE \
                ORDER BY id ASC LIMIT 1";
-    let params = [Value::BigInt(project_id), Value::Text(name.to_string())];
+        let params = [Value::BigInt(project_id), Value::Text(name.to_string())];
 
-    match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
-        Outcome::Ok(rows) => rows.first().map_or_else(
-            || Outcome::Err(DbError::not_found("Agent", format!("{project_id}:{name}"))),
-            |row| {
-                let agent = decode_agent_row_indexed(row);
-                crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &agent);
-                Outcome::Ok(agent)
-            },
-        ),
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
-    }
+        match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
+            Outcome::Ok(rows) => rows.first().map_or_else(
+                || Outcome::Err(DbError::not_found("Agent", format!("{project_id}:{name}"))),
+                |row| {
+                    let agent = decode_agent_row_indexed(row);
+                    crate::cache::read_cache()
+                        .put_agent_scoped(&cache_scope_for_pool(pool), &agent);
+                    Outcome::Ok(agent)
+                },
+            ),
+            Outcome::Err(e) => Outcome::Err(e),
+            Outcome::Cancelled(r) => Outcome::Cancelled(r),
+            Outcome::Panicked(p) => Outcome::Panicked(p),
+        }
+    })
+    .await
 }
 
 /// Get agent by id (cache-first).
@@ -6540,6 +6879,41 @@ pub async fn list_agent_roster(
     }
 }
 
+// Bound each projected value in SQL, before the driver materializes strings.
+// A NULL is a refusal witness, not a row to omit: the caller must fail the
+// entire refresh so an incomplete roster cannot authorize automatic effects.
+// BLOB length counts UTF-8 bytes and includes suffixes after an embedded NUL.
+// Resolve case variants before filtering lifecycle, activity, or the result
+// cap. As in get_agent, the first registered row owns the scoped name even
+// when a newer alias is active or more recent. The grouped relation is
+// independent of the outer row, avoiding a correlated scan for every agent.
+const ATC_POPULATION_SQL: &str = "\
+SELECT p.id, \
+       CASE WHEN length(CAST(p.human_key AS BLOB)) <= ?3 THEN p.human_key ELSE NULL END, \
+       CASE WHEN length(CAST(a.name AS BLOB)) <= ?4 THEN a.name ELSE NULL END, \
+       CASE WHEN length(CAST(a.program AS BLOB)) <= ?5 THEN a.program ELSE NULL END, \
+       a.last_active_ts \
+FROM agents AS a \
+JOIN (SELECT MIN(id) AS id FROM agents \
+      GROUP BY project_id, name COLLATE NOCASE) AS canonical ON canonical.id = a.id \
+JOIN projects AS p ON p.id = a.project_id \
+WHERE (a.last_active_ts <= 0 OR a.last_active_ts >= ?1) \
+  AND a.retired_at IS NULL \
+  AND a.id NOT IN (SELECT agent_id FROM agent_deregistrations) \
+ORDER BY a.last_active_ts DESC, a.id DESC \
+LIMIT ?2";
+
+fn atc_population_query_params(min_last_active_ts: i64, limit: usize) -> [Value; 5] {
+    let limit = limit.min(mcp_agent_mail_core::config::ATC_POPULATION_LIMIT_MAX);
+    [
+        Value::BigInt(min_last_active_ts),
+        Value::BigInt(i64::try_from(limit).unwrap_or(i64::MAX)),
+        Value::BigInt(i64::try_from(ATC_POPULATION_MAX_PROJECT_BYTES).unwrap_or(i64::MAX)),
+        Value::BigInt(i64::try_from(ATC_POPULATION_MAX_NAME_BYTES).unwrap_or(i64::MAX)),
+        Value::BigInt(i64::try_from(ATC_POPULATION_MAX_PROGRAM_BYTES).unwrap_or(i64::MAX)),
+    ]
+}
+
 /// Load the bounded, recent agent population needed by the ATC operator.
 ///
 /// This deliberately performs one joined query for the entire mailbox. The
@@ -6547,6 +6921,12 @@ pub async fn list_agent_roster(
 /// query/runtime boundaries on every periodic ATC refresh; on a mailbox with
 /// hundreds of projects that dominated the operator tick and caused sustained
 /// allocator churn (GH#190).
+/// Count and metadata-byte bounds apply before materializing the projection.
+/// An oversized selected identity fails the entire refresh without altering
+/// mailbox data or silently omitting evidence from the population.
+/// Only the lowest-id case variant within each project may enter this
+/// population; a newer alias cannot revive an inactive identity or refresh
+/// its activity timestamp.
 pub async fn list_atc_population_snapshot(
     cx: &Cx,
     pool: &DbPool,
@@ -6560,38 +6940,33 @@ pub async fn list_atc_population_snapshot(
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
     let tracked = tracked(&*conn);
-    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let sql = "SELECT p.id, p.human_key, a.name, a.program, a.last_active_ts \
-               FROM agents AS a \
-               JOIN projects AS p ON p.id = a.project_id \
-               WHERE (a.last_active_ts <= 0 OR a.last_active_ts >= ?) \
-                 AND a.retired_at IS NULL \
-                 AND a.id NOT IN (SELECT agent_id FROM agent_deregistrations) \
-               ORDER BY a.last_active_ts DESC, a.id DESC \
-               LIMIT ?";
-    let params = [Value::BigInt(min_last_active_ts), Value::BigInt(limit)];
+    let params = atc_population_query_params(min_last_active_ts, limit);
 
-    match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
+    match map_sql_outcome(traw_query(cx, &tracked, ATC_POPULATION_SQL, &params).await) {
         Outcome::Ok(rows) => {
-            let get_string = |row: &SqlRow, index: usize| {
-                row.get(index)
-                    .and_then(|value| match value {
-                        Value::Text(value) => Some(value.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
+            let get_string = |row: &SqlRow, index: usize, max_bytes: usize| match row.get(index) {
+                Some(Value::Text(value)) if value.len() <= max_bytes => Ok(value.clone()),
+                _ => Err(DbError::invalid(
+                    "atc_population",
+                    "ATC population metadata exceeds byte limits or is not text; coverage is incomplete",
+                )),
             };
-            Outcome::Ok(
-                rows.iter()
-                    .map(|row| AtcPopulationAgentRow {
+            match rows
+                .iter()
+                .map(|row| {
+                    Ok(AtcPopulationAgentRow {
                         project_id: row.get(0).and_then(value_as_i64).unwrap_or_default(),
-                        project_key: get_string(row, 1),
-                        name: get_string(row, 2),
-                        program: get_string(row, 3),
+                        project_key: get_string(row, 1, ATC_POPULATION_MAX_PROJECT_BYTES)?,
+                        name: get_string(row, 2, ATC_POPULATION_MAX_NAME_BYTES)?,
+                        program: get_string(row, 3, ATC_POPULATION_MAX_PROGRAM_BYTES)?,
                         last_active_ts: row.get(4).and_then(value_as_i64).unwrap_or_default(),
                     })
-                    .collect(),
-            )
+                })
+                .collect::<std::result::Result<Vec<_>, DbError>>()
+            {
+                Ok(population) => Outcome::Ok(population),
+                Err(error) => Outcome::Err(error),
+            }
         }
         Outcome::Err(e) => Outcome::Err(e),
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
@@ -7331,6 +7706,169 @@ pub async fn list_deregistered_agent_ids(
     }
 }
 
+/// Result of changing an operator-owned inactivity-reaper exemption.
+#[derive(Debug, Clone)]
+pub struct AgentReaperExemptionUpdate {
+    pub agent: AgentRow,
+    pub previous_exempt: bool,
+    pub changed: bool,
+    pub deregistered_at: Option<i64>,
+}
+
+async fn resolve_agent_for_operator(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    name: &str,
+) -> Outcome<(AgentRow, Option<i64>), DbError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Outcome::Err(DbError::invalid("agent_name", "agent name cannot be empty"));
+    }
+    let rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT a.id, a.project_id, a.name, a.program, a.model, a.task_description, \
+             a.inception_ts, a.last_active_ts, a.attachments_policy, a.contact_policy, \
+             a.reaper_exempt, a.registration_token, a.retired_at, d.deregistered_at \
+             FROM agents a LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
+             WHERE a.project_id = ? AND a.name = ? COLLATE NOCASE ORDER BY a.id ASC LIMIT 2",
+            &[Value::BigInt(project_id), Value::Text(name.to_string())],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    if rows.len() > 1 {
+        return Outcome::Err(DbError::invalid(
+            "agent_name",
+            format!("agent name {name:?} is ambiguous in project {project_id}"),
+        ));
+    }
+    let Some(row) = rows.first() else {
+        return Outcome::Err(DbError::not_found("Agent", format!("{project_id}:{name}")));
+    };
+    Outcome::Ok((
+        decode_agent_row_indexed(row),
+        row.get(13).and_then(value_as_i64),
+    ))
+}
+
+/// Resolve one existing identity for an operator without caching or mutating it.
+///
+/// The lifecycle timestamp comes from the same SELECT as the agent. Unlike
+/// ordinary compatibility lookups, an operator mutation must refuse legacy
+/// case-variant duplicates rather than silently choose one of them.
+pub async fn get_agent_for_operator(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+) -> Outcome<(AgentRow, Option<i64>), DbError> {
+    run_read_with_mvcc_retry(cx, "get_agent_for_operator", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        resolve_agent_for_operator(cx, &tracked(&*conn), project_id, name).await
+    })
+    .await
+}
+
+/// Change only the reaper exemption on a uniquely resolved existing identity.
+///
+/// This does not register, revive, touch or rotate credentials. Retired and
+/// deregistered identities retain their lifecycle state, and a same-value
+/// request performs no UPDATE. Archive publishers receive the tombstone from
+/// the same transaction so writing an updated profile preserves it as well.
+pub async fn set_agent_reaper_exempt(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+    exempt: bool,
+) -> Outcome<AgentReaperExemptionUpdate, DbError> {
+    let update = match run_with_mvcc_retry(cx, "set_agent_reaper_exempt", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let (mut agent, deregistered_at) = try_in_tx!(
+            cx,
+            &tracked,
+            resolve_agent_for_operator(cx, &tracked, project_id, name).await
+        );
+        let previous_exempt = agent.reaper_exempt != 0;
+        let changed = previous_exempt != exempt;
+        if !changed {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(AgentReaperExemptionUpdate {
+                agent,
+                previous_exempt,
+                changed,
+                deregistered_at,
+            });
+        }
+        let Some(agent_id) = agent.id else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::Internal(format!(
+                "operator lookup returned agent without id for {project_id}:{name}"
+            )));
+        };
+        let affected = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "UPDATE agents SET reaper_exempt = ? WHERE id = ?",
+                    &[Value::BigInt(i64::from(exempt)), Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        if affected != 1 {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("Agent", agent_id.to_string()));
+        }
+        agent.reaper_exempt = i64::from(exempt);
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(AgentReaperExemptionUpdate {
+            agent,
+            previous_exempt,
+            changed,
+            deregistered_at,
+        })
+    })
+    .await
+    {
+        Outcome::Ok(update) => update,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+
+    if update.changed {
+        let cache = crate::cache::read_cache();
+        let scope = cache_scope_for_pool(pool);
+        let agent = &update.agent;
+        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(&scope, agent);
+    }
+    Outcome::Ok(update)
+}
+
 /// Set or clear an agent's retirement timestamp.
 pub async fn set_agent_retired_at(
     cx: &Cx,
@@ -7428,6 +7966,106 @@ pub async fn set_agent_retired_at(
     cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
     cache.put_agent_scoped(&scope, &agent);
     Outcome::Ok(agent)
+}
+
+/// Retire an agent only if it is still eligible for the operator's stale sweep.
+///
+/// Candidate lists are observations, not mutation authority: an agent may
+/// become active, exempt, retired or deregistered before the sweep reaches it.
+/// Recheck the complete predicate in the write transaction. `Some` describes
+/// a new retirement; `None` means the current row no longer qualifies. This
+/// never refreshes activity, rotates credentials, or changes other metadata.
+pub async fn retire_agent_if_stale(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    cutoff_us: i64,
+    retired_at: i64,
+) -> Outcome<Option<AgentRow>, DbError> {
+    let changed = match run_with_mvcc_retry(cx, "retire_agent_if_stale", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+
+        if try_in_tx!(
+            cx,
+            &tracked,
+            get_agent_deregistered_at_in_tx(cx, &tracked, agent_id).await
+        )
+        .is_some()
+        {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(None);
+        }
+
+        let affected = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "UPDATE agents SET retired_at = ? WHERE id = ? \
+                     AND last_active_ts < ? AND retired_at IS NULL AND reaper_exempt = 0",
+                    &[
+                        Value::BigInt(retired_at),
+                        Value::BigInt(agent_id),
+                        Value::BigInt(cutoff_us),
+                    ],
+                )
+                .await
+            )
+        );
+        // Read through the same transaction, including no-op updates, so a
+        // missing identity is an explicit error rather than a reported skip.
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT id, project_id, name, program, model, task_description, \
+                     inception_ts, last_active_ts, attachments_policy, contact_policy, reaper_exempt, \
+                     registration_token, retired_at \
+                     FROM agents WHERE id = ? LIMIT 1",
+                    &[Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        let Some(row) = rows.first() else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("Agent", agent_id.to_string()));
+        };
+        if affected == 0 {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Ok(None);
+        }
+        let agent = decode_agent_row_indexed(row);
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(Some(agent))
+    })
+    .await
+    {
+        Outcome::Ok(changed) => changed,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+
+    if let Some(agent) = &changed {
+        let cache = crate::cache::read_cache();
+        let scope = cache_scope_for_pool(pool);
+        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(&scope, agent);
+    }
+    Outcome::Ok(changed)
 }
 
 /// Mark an agent deregistered while preserving its row, reservations, and message history.
@@ -7685,6 +8323,52 @@ pub struct ThreadMessageRow {
     pub from: String,
 }
 
+/// The exact conversation key used by project browsing and its detail links.
+///
+/// Only absent, empty, or ASCII-space-only keys denote an unthreaded root.
+/// Preserve every other key verbatim, including leading zeroes, surrounding
+/// spaces and Unicode whitespace. This matches SQLite's one-argument `TRIM`.
+#[must_use]
+pub fn canonical_thread_id(message_id: i64, thread_id: Option<&str>) -> String {
+    thread_id
+        .filter(|key| !key.trim_matches(' ').is_empty())
+        .map_or_else(|| message_id.to_string(), str::to_string)
+}
+
+/// A stable position in the project's conversation list. Messages accepted
+/// after `snapshot_id` are hidden until the reader starts a fresh browse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectThreadCursor {
+    pub snapshot_id: i64,
+    pub anchor_created_ts: i64,
+    pub anchor_message_id: i64,
+    pub newer: bool,
+}
+
+/// Body-free metadata for one canonical project conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectThreadSummary {
+    pub thread_id: String,
+    /// Subject of the newest message by `(created_ts, id)`, not the largest id.
+    pub subject: String,
+    pub message_count: i64,
+    pub first_created_ts: i64,
+    pub last_created_ts: i64,
+    pub last_message_id: i64,
+}
+
+/// A bounded, bidirectionally navigable page ordered by most recent activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectThreadPage {
+    pub threads: Vec<ProjectThreadSummary>,
+    pub snapshot_id: i64,
+    pub next_cursor: Option<ProjectThreadCursor>,
+    pub previous_cursor: Option<ProjectThreadCursor>,
+}
+
+/// Shared upper bound for the web conversation browser and direct DB callers.
+pub const MAX_PROJECT_THREADS_PAGE_SIZE: usize = 200;
+
 /// Recipient details for a single message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageRecipientDetailRow {
@@ -7802,7 +8486,7 @@ where
     for chunk in inserts.chunks(50) {
         let mut query = String::from(
             "INSERT INTO file_reservations \
-             (project_id, agent_id, path_pattern, created_ts, expires_ts, \"exclusive\", reason) \
+             (project_id, agent_id, path_pattern, created_ts, expires_ts, \"exclusive\", reason, revision) \
              VALUES ",
         );
         let mut params = Vec::with_capacity(chunk.len() * 7);
@@ -7811,7 +8495,7 @@ where
             if i > 0 {
                 query.push_str(", ");
             }
-            query.push_str("(?, ?, ?, ?, ?, ?, ?)");
+            query.push_str("(?, ?, ?, ?, ?, ?, ?, 1)");
             let expires = now.saturating_add(ttl.saturating_mul(1_000_000));
             params.push(Value::BigInt(project_id));
             params.push(Value::BigInt(*agent_id));
@@ -7831,6 +8515,7 @@ where
                 created_ts: now,
                 expires_ts: expires,
                 released_ts: None,
+                revision: 1,
             });
         }
 
@@ -7908,11 +8593,13 @@ pub async fn create_message(
     // once-per-process scan; it only matters before pool warmup has repaired
     // the durable floor in this process.
     let id_allocator = pool.message_id_allocator();
-    let storage_root = match pool.validated_storage_root("message creation archive allocator") {
-        Ok(storage_root) => storage_root,
-        Err(error) => return Outcome::Err(error),
-    };
-    let archive_seed = match id_allocator.archive_seed(cx, storage_root).await {
+    if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+        return Outcome::Err(error);
+    }
+    let archive_seed = match pool
+        .archive_seed(cx, "message creation archive allocator")
+        .await
+    {
         Outcome::Ok(seed) => seed,
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -7920,6 +8607,9 @@ pub async fn create_message(
     };
 
     let row = match run_with_mvcc_retry(cx, "create_message", || async {
+        if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+            return Outcome::Err(error);
+        }
         let conn = match acquire_conn(cx, pool).await {
             Outcome::Ok(c) => c,
             Outcome::Err(e) => return Outcome::Err(e),
@@ -7933,6 +8623,12 @@ pub async fn create_message(
             &tracked,
             elect_message_id_in_tx(cx, &tracked, archive_seed).await
         );
+        run_after_message_id_election_hook(message_id);
+        if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+            tracked.retire_on_drop();
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(error);
+        }
 
         // Insert message with an explicit id (mcp_agent_mail#176).
         let sql = "INSERT INTO messages \
@@ -7972,7 +8668,16 @@ pub async fn create_message(
             attachments: attachments.to_string(),
         };
 
+        if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+            tracked.retire_on_drop();
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(error);
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+            tracked.retire_on_drop();
+            return Outcome::Err(error);
+        }
         Outcome::Ok(row)
     })
     .await
@@ -8011,6 +8716,61 @@ pub async fn create_message(
 /// Returns an id strictly greater than the durable sequence, the live
 /// `MAX(messages.id)`, and the archive seed. Exhausting the positive i64
 /// row-id range fails closed with the whole transaction rolled back.
+fn ensure_message_id_allocator_live(
+    allocator: &crate::id_floor::MessageIdAllocator,
+) -> std::result::Result<(), DbError> {
+    if allocator.is_retired() {
+        return Err(DbError::Internal(
+            "message id allocator was retired after database recovery".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+type AfterMessageIdElectionHook = std::sync::Arc<dyn Fn(i64) + Send + Sync>;
+
+static AFTER_MESSAGE_ID_ELECTION_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<Option<AfterMessageIdElectionHook>>,
+> = std::sync::OnceLock::new();
+
+fn run_after_message_id_election_hook(elected_id: i64) {
+    let hook = AFTER_MESSAGE_ID_ELECTION_HOOK.get().and_then(|slot| {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    });
+    if let Some(hook) = hook {
+        hook(elected_id);
+    }
+}
+
+#[doc(hidden)]
+pub struct AfterMessageIdElectionHookGuard;
+
+impl Drop for AfterMessageIdElectionHookGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = AFTER_MESSAGE_ID_ELECTION_HOOK.get() {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn install_after_message_id_election_hook_for_test<F>(
+    hook: F,
+) -> AfterMessageIdElectionHookGuard
+where
+    F: Fn(i64) + Send + Sync + 'static,
+{
+    let slot = AFTER_MESSAGE_ID_ELECTION_HOOK.get_or_init(|| std::sync::Mutex::new(None));
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(hook));
+    AfterMessageIdElectionHookGuard
+}
+
 async fn elect_message_id_in_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
@@ -8185,7 +8945,7 @@ pub async fn create_message_with_recipients_topic(
     recipients: &[(i64, &str)],
     project_mailbox: Option<&str>,
 ) -> Outcome<MessageRow, DbError> {
-    match create_message_with_recipients_impl(
+    match create_message_with_recipients_guarded(
         cx,
         pool,
         project_id,
@@ -8200,6 +8960,7 @@ pub async fn create_message_with_recipients_topic(
         attachments,
         recipients,
         project_mailbox,
+        None,
         None,
     )
     .await
@@ -8283,7 +9044,7 @@ pub async fn create_message_with_recipients_idempotent_topic(
     project_mailbox: Option<&str>,
     claim: IdempotencyClaim<'_>,
 ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
-    create_message_with_recipients_impl(
+    create_message_with_recipients_guarded(
         cx,
         pool,
         project_id,
@@ -8298,13 +9059,31 @@ pub async fn create_message_with_recipients_idempotent_topic(
         attachments,
         recipients,
         project_mailbox,
+        None,
         Some(claim),
     )
     .await
 }
 
+/// The source project of a user message delivered into another project.
+///
+/// This is a scope constraint, not cached authorization. The message transaction
+/// re-reads the sender, recipient policies and both directions of each contact
+/// link before accepting a fresh message.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossProjectMessageScope {
+    pub sender_project_id: i64,
+}
+
+/// Create a message with transaction-bound cross-project contact authorization.
+///
+/// User-facing qualified sends and replies pass `cross_project`. Internal
+/// contact-request notices use the ordinary creation functions because their
+/// purpose is to request approval that does not yet exist. Same-project policy
+/// stays with its existing tool-layer rules. An existing idempotency result is
+/// returned before checking current contact permission: replay creates no mail.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn create_message_with_recipients_impl(
+pub async fn create_message_with_recipients_guarded(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
@@ -8319,8 +9098,19 @@ async fn create_message_with_recipients_impl(
     attachments: &str,
     recipients: &[(i64, &str)], // (agent_id, kind)
     project_mailbox: Option<&str>,
+    cross_project: Option<CrossProjectMessageScope>,
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    if let Some(scope) = cross_project
+        && (scope.sender_project_id == project_id
+            || recipients.is_empty()
+            || project_mailbox.is_some())
+    {
+        return Outcome::Err(DbError::invalid(
+            "cross_project",
+            "a cross-project message requires named recipients in a different project",
+        ));
+    }
     if project_mailbox.is_some_and(|kind| !matches!(kind, "to" | "cc")) {
         return Outcome::Err(DbError::InvalidArgument {
             field: "project_mailbox",
@@ -8392,6 +9182,9 @@ async fn create_message_with_recipients_impl(
         // inside the retried transaction, so a rolled-back attempt never
         // burns an id.
         let id_allocator = pool.message_id_allocator();
+        if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+            return Outcome::Err(error);
+        }
         let mut archive_seed = if idempotency.is_some() {
             // Warm keyed sends need only the authoritative insert transaction;
             // this lookup performs no archive validation or filesystem work.
@@ -8401,20 +9194,23 @@ async fn create_message_with_recipients_impl(
             }
         } else {
             // No key can replay, so preserve the ordinary one-transaction path.
-            let storage_root =
-                match pool.validated_storage_root("message creation archive allocator") {
-                    Ok(root) => root,
-                    Err(error) => return Outcome::Err(error),
-                };
-            Some(match id_allocator.archive_seed(cx, storage_root).await {
-                Outcome::Ok(seed) => seed,
-                Outcome::Err(error) => return Outcome::Err(error),
-                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-            })
+            Some(
+                match pool
+                    .archive_seed(cx, "message creation archive allocator")
+                    .await
+                {
+                    Outcome::Ok(seed) => seed,
+                    Outcome::Err(error) => return Outcome::Err(error),
+                    Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                    Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+                },
+            )
         };
         let (created_outcome, conn) = loop {
             match run_with_mvcc_retry(cx, "create_message_with_recipients", || async {
+                if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
+                    return Outcome::Err(error);
+                }
                 let conn = match acquire_conn(cx, pool).await {
                     Outcome::Ok(c) => c,
                     Outcome::Err(e) => return Outcome::Err(e),
@@ -8425,6 +9221,7 @@ async fn create_message_with_recipients_impl(
                 match create_message_with_recipients_tx(
                     cx,
                     &tracked,
+                    &id_allocator,
                     project_id,
                     sender_id,
                     subject,
@@ -8437,6 +9234,7 @@ async fn create_message_with_recipients_impl(
                     attachments,
                     recipients,
                     project_mailbox,
+                    cross_project,
                     now,
                     archive_seed,
                     idempotency,
@@ -8460,15 +9258,9 @@ async fn create_message_with_recipients_impl(
                     // The key check found a fresh request and rolled back.
                     // Scan without holding transaction/page authority, then
                     // repeat the authoritative check in the insert transaction.
-                    let storage_root =
-                        match pool.validated_storage_root("message creation archive allocator") {
-                            Ok(root) => root,
-                            Err(error) => return Outcome::Err(error),
-                        };
                     archive_seed = Some(
                         match pool
-                            .message_id_allocator()
-                            .archive_seed(cx, storage_root)
+                            .archive_seed(cx, "message creation archive allocator")
                             .await
                         {
                             Outcome::Ok(seed) => seed,
@@ -8618,9 +9410,9 @@ async fn create_message_with_recipients_impl(
                 cleanup_message_after_post_commit_probe_failure(
                     cx,
                     pool,
-                    project_id,
-                    message_id,
+                    &row,
                     &recipient_agent_ids,
+                    idempotency,
                     error,
                 )
                 .await,
@@ -8661,16 +9453,167 @@ async fn ensure_message_participants_active_in_tx(
         }
     }
 
+    // Cross-project messages may have a sender in a different project from
+    // their recipients. Their routing is validated separately.
+    ensure_agents_active_in_tx(cx, tracked, &participant_ids, None).await
+}
+
+/// Re-read cross-project consent on the same snapshot that creates the mail.
+/// Preflight checks can become stale while attachments, the message serializer
+/// or pool admission are pending. Reading these rows inside the MVCC transaction
+/// makes a concurrent policy/link write either visible here or a retry conflict.
+#[allow(clippy::too_many_lines)]
+async fn ensure_cross_project_message_contacts_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    scope: CrossProjectMessageScope,
+    project_id: i64,
+    sender_id: i64,
+    recipients: &[(i64, &str)],
+) -> Outcome<(), DbError> {
+    // A fresh cutoff for every transaction attempt, never the message's
+    // pre-checkout created_ts: a queued request cannot extend expired consent.
+    let admitted_at = now_micros();
+    let sender_rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT project_id FROM agents WHERE id = ?",
+            &[Value::BigInt(sender_id)],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    if sender_rows.first().and_then(row_first_i64) != Some(scope.sender_project_id) {
+        return Outcome::Err(DbError::invalid(
+            "cross_project",
+            "sender project changed before message admission",
+        ));
+    }
+
+    let mut missing_approval = false;
+    for chunk in recipients.chunks(MAX_IN_CLAUSE_ITEMS) {
+        let ph = placeholders(chunk.len());
+        let recipient_sql =
+            format!("SELECT id, contact_policy FROM agents WHERE project_id = ? AND id IN ({ph})");
+        let mut recipient_params = vec![Value::BigInt(project_id)];
+        recipient_params.extend(chunk.iter().map(|(id, _)| Value::BigInt(*id)));
+        let rows =
+            match map_sql_outcome(traw_query(cx, tracked, &recipient_sql, &recipient_params).await)
+            {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+        if rows.len() != chunk.len() {
+            return Outcome::Err(DbError::invalid(
+                "cross_project",
+                "recipient project changed before message admission",
+            ));
+        }
+        for row in rows {
+            let policy = match row.get_as::<String>(1) {
+                Ok(policy) => policy,
+                Err(error) => return Outcome::Err(map_sql_error(&error)),
+            };
+            if policy.eq_ignore_ascii_case("block_all") {
+                return Outcome::Err(DbError::invalid(
+                    "cross_project_contact_blocked",
+                    "Recipient is not accepting messages.",
+                ));
+            }
+        }
+
+        let mut approved = HashSet::with_capacity(chunk.len());
+        // Separate indexed queries keep each statement below the SQLite bind
+        // limit and avoid scanning every contact held by a busy sender. Either
+        // direction can approve, but a block in either direction always wins.
+        for (sender_side, recipient_side) in [("a", "b"), ("b", "a")] {
+            let sql = format!(
+                "SELECT {recipient_side}_agent_id, status, expires_ts FROM agent_links \
+                 WHERE {sender_side}_project_id = ? AND {sender_side}_agent_id = ? \
+                   AND {recipient_side}_project_id = ? \
+                   AND {recipient_side}_agent_id IN ({ph})"
+            );
+            let mut params = vec![
+                Value::BigInt(scope.sender_project_id),
+                Value::BigInt(sender_id),
+                Value::BigInt(project_id),
+            ];
+            params.extend(chunk.iter().map(|(id, _)| Value::BigInt(*id)));
+            let links = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            for row in links {
+                let decode = || -> std::result::Result<_, SqlError> {
+                    Ok((
+                        row.get_as::<i64>(0)?,
+                        row.get_as::<String>(1)?,
+                        row.get_as::<Option<i64>>(2)?,
+                    ))
+                };
+                let (recipient_id, status, expires_ts) = match decode() {
+                    Ok(link) => link,
+                    Err(error) => return Outcome::Err(map_sql_error(&error)),
+                };
+                if status.eq_ignore_ascii_case("blocked") {
+                    return Outcome::Err(DbError::invalid(
+                        "cross_project_contact_blocked",
+                        "Recipient is not accepting messages.",
+                    ));
+                }
+                if status.eq_ignore_ascii_case("approved")
+                    && expires_ts.is_none_or(|expires| expires > admitted_at)
+                {
+                    approved.insert(recipient_id);
+                }
+            }
+        }
+        missing_approval |= chunk.iter().any(|(id, _)| !approved.contains(id));
+    }
+    // Match preflight precedence across the entire batch: a later blocked
+    // recipient wins over an earlier recipient merely awaiting approval.
+    if missing_approval {
+        return Outcome::Err(DbError::invalid(
+            "cross_project_contact_required",
+            "Cross-project contact approval is no longer valid. Obtain an approved, \
+             unexpired contact link before retrying; nothing was sent.",
+        ));
+    }
+    Outcome::Ok(())
+}
+
+/// Revalidate distinct agent identities at the same transaction boundary as
+/// the new work they authorize. Reservations and contacts additionally require
+/// participants to belong to their project; cached tool-layer checks are insufficient.
+async fn ensure_agents_active_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_ids: &[i64],
+    project_id: Option<i64>,
+) -> Outcome<(), DbError> {
     let mut states: HashMap<i64, (String, Option<i64>, Option<i64>)> = HashMap::new();
-    for chunk in participant_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let sql = format!(
+    for chunk in agent_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+        let mut sql = format!(
             "SELECT a.id, a.name, a.retired_at, d.deregistered_at \
              FROM agents a \
              LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
              WHERE a.id IN ({})",
             placeholders(chunk.len())
         );
-        let params: Vec<Value> = chunk.iter().copied().map(Value::BigInt).collect();
+        let mut params: Vec<Value> = chunk.iter().copied().map(Value::BigInt).collect();
+        if let Some(project_id) = project_id {
+            sql.push_str(" AND a.project_id = ?");
+            params.push(Value::BigInt(project_id));
+        }
         let rows = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
             Outcome::Ok(rows) => rows,
             Outcome::Err(error) => return Outcome::Err(error),
@@ -8699,9 +9642,13 @@ async fn ensure_message_participants_active_in_tx(
         }
     }
 
-    for agent_id in participant_ids {
-        let Some((name, retired_at, deregistered_at)) = states.remove(&agent_id) else {
-            return Outcome::Err(DbError::not_found("Agent", agent_id.to_string()));
+    for agent_id in agent_ids {
+        let Some((name, retired_at, deregistered_at)) = states.remove(agent_id) else {
+            let identifier = project_id.map_or_else(
+                || agent_id.to_string(),
+                |project_id| format!("{agent_id} in project {project_id}"),
+            );
+            return Outcome::Err(DbError::not_found("Agent", identifier));
         };
         if let Some(timestamp) = deregistered_at {
             return Outcome::Err(DbError::invalid(
@@ -8732,6 +9679,7 @@ const INSERT_MESSAGE_RECIPIENT_SQL: &str = "INSERT INTO message_recipients \
 async fn create_message_with_recipients_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
+    id_allocator: &crate::id_floor::MessageIdAllocator,
     project_id: i64,
     sender_id: i64,
     subject: &str,
@@ -8744,6 +9692,7 @@ async fn create_message_with_recipients_tx(
     attachments: &str,
     recipients: &[(i64, &str)],
     project_mailbox: Option<&str>,
+    cross_project: Option<CrossProjectMessageScope>,
     now: i64,
     archive_seed: Option<i64>,
     idempotency: Option<IdempotencyClaim<'_>>,
@@ -8808,6 +9757,16 @@ async fn create_message_with_recipients_tx(
         tracked,
         ensure_message_participants_active_in_tx(cx, tracked, sender_id, recipients).await
     );
+    if let Some(scope) = cross_project {
+        try_in_tx!(
+            cx,
+            tracked,
+            ensure_cross_project_message_contacts_in_tx(
+                cx, tracked, scope, project_id, sender_id, recipients,
+            )
+            .await
+        );
+    }
 
     // Elect the canonical id durably inside this transaction, AFTER the
     // idempotency gate so a replayed key never burns a fresh id, and BEFORE
@@ -8820,6 +9779,12 @@ async fn create_message_with_recipients_tx(
         tracked,
         elect_message_id_in_tx(cx, tracked, archive_seed).await
     );
+    run_after_message_id_election_hook(message_id);
+    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
+        tracked.retire_on_drop();
+        rollback_tx(cx, tracked).await;
+        return Outcome::Err(error);
+    }
     if reply_to == Some(message_id) {
         rollback_tx(cx, tracked).await;
         return Outcome::Err(DbError::InvalidArgument {
@@ -8968,6 +9933,8 @@ async fn create_message_with_recipients_tx(
     // recipient ids before this runs, so a genuinely distinct recipient is
     // never silently dropped; the post-commit visibility probe still verifies
     // every distinct recipient is present.
+    let mut delivered_agent_ids = Vec::with_capacity(recipients.len());
+    let mut recount_agent_ids = Vec::new();
     for (agent_id, kind) in recipients {
         let params = [
             Value::BigInt(message_id),
@@ -8977,7 +9944,8 @@ async fn create_message_with_recipients_tx(
         match map_sql_outcome(
             traw_execute(cx, tracked, INSERT_MESSAGE_RECIPIENT_SQL, &params).await,
         ) {
-            Outcome::Ok(_) => {}
+            Outcome::Ok(0) => recount_agent_ids.push(*agent_id),
+            Outcome::Ok(_) => delivered_agent_ids.push(*agent_id),
             Outcome::Err(error) => {
                 let existing_rows = match map_sql_outcome(
                     traw_query(
@@ -9050,11 +10018,18 @@ async fn create_message_with_recipients_tx(
         );
     }
 
-    let recipient_agent_ids: Vec<i64> = recipients.iter().map(|(id, _)| *id).collect();
     try_in_tx!(
         cx,
         tracked,
-        rebuild_agents_inbox_stats_in_tx(cx, tracked, &recipient_agent_ids).await
+        add_new_message_to_inbox_stats_in_tx(
+            cx,
+            tracked,
+            &delivered_agent_ids,
+            &recount_agent_ids,
+            ack_required,
+            now,
+        )
+        .await
     );
 
     // Record the idempotency key + serialized result in the SAME transaction as
@@ -9086,8 +10061,17 @@ async fn create_message_with_recipients_tx(
         );
     }
 
+    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
+        tracked.retire_on_drop();
+        rollback_tx(cx, tracked).await;
+        return Outcome::Err(error);
+    }
     // COMMIT (single fsync)
     try_in_tx!(cx, tracked, commit_tx(cx, tracked).await);
+    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
+        tracked.retire_on_drop();
+        return Outcome::Err(error);
+    }
 
     Outcome::Ok(Some(IdempotentOutcome::Fresh(row)))
 }
@@ -9324,7 +10308,6 @@ fn decode_idempotency_result<T: DeserializeOwned>(
 /// only messages belonging to that project are returned — preventing
 /// cross-project data leakage.  When `None` (e.g., internal index
 /// rebuilds), all matching messages are returned regardless of project.
-#[allow(clippy::too_many_lines)]
 pub async fn get_messages_details_by_ids(
     cx: &Cx,
     pool: &DbPool,
@@ -9342,12 +10325,33 @@ pub async fn get_messages_details_by_ids(
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
 
+    // Split message/sender reads must observe the same committed snapshot.
+    // Retire the checkout if cancellation drops this future mid-transaction.
+    conn.retire_on_drop.store(true, Ordering::Release);
     let tracked = tracked(&*conn);
+    try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+    let rows = try_in_tx!(
+        cx,
+        &tracked,
+        get_messages_details_by_ids_in_tx(cx, &tracked, message_ids, project_id).await
+    );
+    try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+    conn.retire_on_drop.store(false, Ordering::Release);
+    Outcome::Ok(rows)
+}
 
+#[allow(clippy::too_many_lines)]
+async fn get_messages_details_by_ids_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    message_ids: &[i64],
+    project_id: Option<i64>,
+) -> Outcome<Vec<ThreadMessageRow>, DbError> {
     let mut out = Vec::with_capacity(message_ids.len());
 
     for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let placeholders = placeholders(chunk.len());
+        let chunk_start = out.len();
+        let message_placeholders = placeholders(chunk.len());
         let project_clause = if project_id.is_some() {
             " AND m.project_id = ?"
         } else {
@@ -9356,10 +10360,9 @@ pub async fn get_messages_details_by_ids(
         let sql = format!(
             "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
                     m.importance, m.ack_required, m.created_ts, m.recipients_json, \
-                    m.attachments, COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') as from_name \
+                    m.attachments \
              FROM messages m \
-             LEFT JOIN agents a ON a.id = m.sender_id \
-             WHERE m.id IN ({placeholders}){project_clause}"
+             WHERE m.id IN ({message_placeholders}){project_clause}"
         );
 
         let mut params: Vec<Value> = chunk.iter().map(|&id| Value::BigInt(id)).collect();
@@ -9367,7 +10370,7 @@ pub async fn get_messages_details_by_ids(
             params.push(Value::BigInt(pid));
         }
 
-        match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+        match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
             Outcome::Ok(rows) => {
                 for row in rows {
                     let get_i64 = |idx: usize| -> std::result::Result<i64, DbError> {
@@ -9431,10 +10434,6 @@ pub async fn get_messages_details_by_ids(
                         Ok(v) => v.unwrap_or_else(|| "[]".to_string()),
                         Err(e) => return Outcome::Err(map_sql_error(&e)),
                     };
-                    let from: String = match row.get_as::<Option<String>>(12) {
-                        Ok(v) => v.unwrap_or_default(),
-                        Err(e) => return Outcome::Err(map_sql_error(&e)),
-                    };
                     out.push(ThreadMessageRow {
                         id,
                         project_id,
@@ -9448,7 +10447,7 @@ pub async fn get_messages_details_by_ids(
                         created_ts,
                         recipients,
                         attachments,
-                        from,
+                        from: String::new(),
                     });
                 }
             }
@@ -9456,8 +10455,366 @@ pub async fn get_messages_details_by_ids(
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         }
+
+        // Keep both reads as simple primary-key lookups instead of invoking
+        // joined row materialization for the mailbox. Only senders belonging
+        // to this selected chunk are hydrated, on the same connection and
+        // snapshot. A second pool acquisition could deadlock a size-one pool;
+        // the agent cache could return a stale name after an import or rename.
+        let mut sender_ids: Vec<i64> = out[chunk_start..]
+            .iter()
+            .map(|message| message.sender_id)
+            .collect();
+        sender_ids.sort_unstable();
+        sender_ids.dedup();
+        if sender_ids.is_empty() {
+            continue;
+        }
+        let sender_sql = format!(
+            "SELECT id, name FROM agents WHERE id IN ({})",
+            placeholders(sender_ids.len())
+        );
+        let sender_params: Vec<Value> = sender_ids.into_iter().map(Value::BigInt).collect();
+        let sender_rows =
+            match map_sql_outcome(traw_query(cx, tracked, &sender_sql, &sender_params).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+        let mut sender_names = HashMap::with_capacity(sender_rows.len());
+        for row in sender_rows {
+            let id = match row.get_as::<i64>(0) {
+                Ok(id) => id,
+                Err(error) => return Outcome::Err(map_sql_error(&error)),
+            };
+            let name = match row.get_as::<Option<String>>(1) {
+                Ok(name) => name.unwrap_or_else(|| UNKNOWN_SENDER_DISPLAY.to_string()),
+                Err(error) => return Outcome::Err(map_sql_error(&error)),
+            };
+            sender_names.insert(id, name);
+        }
+        for message in &mut out[chunk_start..] {
+            message.from = sender_names
+                .get(&message.sender_id)
+                .cloned()
+                .unwrap_or_else(|| UNKNOWN_SENDER_DISPLAY.to_string());
+        }
     }
     Outcome::Ok(out)
+}
+
+// No bodies, recipients, attachments or subjects enter the window sort. The
+// covering index keeps this an O(project metadata) pass, independent of body
+// size, and only the selected page's subjects are fetched afterward. A stored
+// summary table would require extra write/import/recovery invariants; an
+// expression index is not supported by the runtime schema reader.
+const PROJECT_THREAD_RANKED_SQL: &str = "WITH scoped AS (\
+    SELECT id, created_ts, \
+           CASE WHEN thread_id IS NOT NULL AND TRIM(thread_id) <> '' \
+                THEN thread_id ELSE CAST(id AS TEXT) END AS conversation_key \
+    FROM messages INDEXED BY idx_messages_project_thread_activity \
+    WHERE project_id = ?1 AND id <= ?2\
+), ranked AS (\
+    SELECT id, created_ts, conversation_key, \
+           ROW_NUMBER() OVER (PARTITION BY conversation_key ORDER BY created_ts DESC, id DESC) AS position, \
+           COUNT(*) OVER (PARTITION BY conversation_key) AS message_count, \
+           MIN(created_ts) OVER (PARTITION BY conversation_key) AS first_created_ts \
+    FROM scoped\
+) \
+SELECT conversation_key, message_count, first_created_ts, created_ts, id \
+FROM ranked WHERE position = 1";
+
+fn project_thread_page_sql(cursor: Option<&ProjectThreadCursor>) -> String {
+    use std::fmt::Write as _;
+
+    let mut sql = PROJECT_THREAD_RANKED_SQL.to_string();
+    // Keep one parameter map across the scoped CTE and the outer page query.
+    let limit_slot = if cursor.is_some() { 6 } else { 3 };
+    if let Some(cursor) = cursor {
+        let comparison = if cursor.newer { ">" } else { "<" };
+        let _ = write!(
+            sql,
+            " AND (created_ts {comparison} ?3 OR (created_ts = ?4 AND id {comparison} ?5))"
+        );
+    }
+    if cursor.is_some_and(|cursor| cursor.newer) {
+        let _ = write!(sql, " ORDER BY created_ts ASC, id ASC LIMIT ?{limit_slot}");
+    } else {
+        let _ = write!(
+            sql,
+            " ORDER BY created_ts DESC, id DESC LIMIT ?{limit_slot}"
+        );
+    }
+    sql
+}
+
+fn decode_project_thread_summary(
+    row: &SqlRow,
+) -> std::result::Result<ProjectThreadSummary, DbError> {
+    Ok(ProjectThreadSummary {
+        thread_id: row.get_as(0).map_err(|error| map_sql_error(&error))?,
+        subject: String::new(),
+        message_count: row.get_as(1).map_err(|error| map_sql_error(&error))?,
+        first_created_ts: row.get_as(2).map_err(|error| map_sql_error(&error))?,
+        last_created_ts: row.get_as(3).map_err(|error| map_sql_error(&error))?,
+        last_message_id: row.get_as(4).map_err(|error| map_sql_error(&error))?,
+    })
+}
+
+/// Browse complete project conversations, including roots with no explicit key.
+///
+/// Groups before applying the page limit, so one busy conversation never
+/// crowds older conversations out of the browser. The `(created_ts, id)` pair
+/// breaks timestamp ties deterministically. The initial high-water message id
+/// is carried through both directions, preventing concurrent new messages or
+/// replies (including backdated inserts) from shifting later pages. Existing
+/// message edits/deletions are reflected; this is not a retained DB snapshot.
+#[allow(clippy::too_many_lines)]
+pub async fn list_project_threads(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    limit: usize,
+    cursor: Option<&ProjectThreadCursor>,
+) -> Outcome<ProjectThreadPage, DbError> {
+    if cursor.is_some_and(|cursor| {
+        cursor.snapshot_id < 0
+            || cursor.anchor_message_id <= 0
+            || cursor.anchor_message_id > cursor.snapshot_id
+    }) {
+        return Outcome::Err(DbError::invalid("cursor", "invalid conversation position"));
+    }
+    let limit = limit.clamp(1, MAX_PROJECT_THREADS_PAGE_SIZE);
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let tracked = tracked(&*conn);
+    let snapshot_id = if let Some(cursor) = cursor {
+        cursor.snapshot_id
+    } else {
+        let rows = match map_sql_outcome(
+            traw_query(
+                cx,
+                &tracked,
+                "SELECT COALESCE(MAX(id), 0) FROM messages \
+                 INDEXED BY idx_messages_project_thread_activity WHERE project_id = ?",
+                &[Value::BigInt(project_id)],
+            )
+            .await,
+        ) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match rows.first().map(|row| row.get_as::<i64>(0)) {
+            Some(Ok(id)) => id,
+            Some(Err(error)) => return Outcome::Err(map_sql_error(&error)),
+            None => return Outcome::Err(DbError::Internal("missing message high water".into())),
+        }
+    };
+
+    let mut params = vec![Value::BigInt(project_id), Value::BigInt(snapshot_id)];
+    if let Some(cursor) = cursor {
+        params.extend([
+            Value::BigInt(cursor.anchor_created_ts),
+            Value::BigInt(cursor.anchor_created_ts),
+            Value::BigInt(cursor.anchor_message_id),
+        ]);
+    }
+    let Ok(fetch_limit) = i64::try_from(limit + 1) else {
+        return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
+    };
+    params.push(Value::BigInt(fetch_limit));
+    let rows = match map_sql_outcome(
+        traw_query(cx, &tracked, &project_thread_page_sql(cursor), &params).await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let mut threads = match rows
+        .iter()
+        .map(decode_project_thread_summary)
+        .collect::<std::result::Result<Vec<_>, _>>()
+    {
+        Ok(threads) => threads,
+        Err(error) => return Outcome::Err(error),
+    };
+    let more_in_direction = threads.len() > limit;
+    threads.truncate(limit);
+    let newer = cursor.is_some_and(|cursor| cursor.newer);
+    if newer {
+        threads.reverse();
+    }
+
+    if !threads.is_empty() {
+        let sql = format!(
+            "SELECT id, subject FROM messages WHERE project_id = ? AND id IN ({})",
+            placeholders(threads.len())
+        );
+        let mut params = vec![Value::BigInt(project_id)];
+        params.extend(threads.iter().map(|row| Value::BigInt(row.last_message_id)));
+        let subjects = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let subjects = subjects
+            .iter()
+            .map(|row| Ok((row.get_as::<i64>(0)?, row.get_as::<String>(1)?)))
+            .collect::<std::result::Result<HashMap<_, _>, SqlError>>();
+        let mut subjects = match subjects {
+            Ok(subjects) => subjects,
+            Err(error) => return Outcome::Err(map_sql_error(&error)),
+        };
+        for thread in &mut threads {
+            thread.subject = subjects.remove(&thread.last_message_id).unwrap_or_default();
+        }
+    }
+
+    let make_cursor = |row: &ProjectThreadSummary, newer| ProjectThreadCursor {
+        snapshot_id,
+        anchor_created_ts: row.last_created_ts,
+        anchor_message_id: row.last_message_id,
+        newer,
+    };
+    let has_older = if newer {
+        cursor.is_some()
+    } else {
+        more_in_direction
+    };
+    let has_newer = if newer {
+        more_in_direction
+    } else {
+        cursor.is_some()
+    };
+    let next_cursor = threads
+        .last()
+        .filter(|_| has_older)
+        .map(|row| make_cursor(row, false));
+    let previous_cursor = threads
+        .first()
+        .filter(|_| has_newer)
+        .map(|row| make_cursor(row, true));
+    Outcome::Ok(ProjectThreadPage {
+        threads,
+        snapshot_id,
+        next_cursor,
+        previous_cursor,
+    })
+}
+
+/// Fetch one canonical conversation without the numeric-seed expansion of
+/// [`list_thread_messages`].
+///
+/// A numeric key only admits its root when that
+/// root's canonical key is exactly equal; `0042`, `+42` and a message numbered
+/// 42 that belongs to another named thread cannot collide with key `42`.
+#[allow(clippy::too_many_lines)]
+pub async fn list_canonical_thread_messages(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    thread_id: &str,
+    limit: Option<usize>,
+) -> Outcome<Vec<ThreadMessageRow>, DbError> {
+    if thread_id.trim_matches(' ').is_empty() || limit == Some(0) {
+        return Outcome::Ok(Vec::new());
+    }
+    let mut ids = {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        let mut sql = "SELECT id, created_ts FROM messages \
+            WHERE project_id = ? AND thread_id = ? \
+            ORDER BY created_ts DESC, id DESC"
+            .to_string();
+        let mut params = vec![Value::BigInt(project_id), Value::Text(thread_id.into())];
+        if let Some(limit) = limit {
+            let Ok(limit) = i64::try_from(limit) else {
+                return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
+            };
+            sql.push_str(" LIMIT ?");
+            params.push(Value::BigInt(limit));
+        }
+        let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let mut ids = match rows
+            .iter()
+            .map(|row| Ok((row.get_as::<i64>(0)?, row.get_as::<i64>(1)?)))
+            .collect::<std::result::Result<Vec<_>, SqlError>>()
+        {
+            Ok(ids) => ids,
+            Err(error) => return Outcome::Err(map_sql_error(&error)),
+        };
+        if let Ok(root_id) = thread_id.parse::<i64>()
+            && root_id.to_string() == thread_id
+            && !ids.iter().any(|(id, _)| *id == root_id)
+        {
+            let rows = match map_sql_outcome(
+                traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT id, created_ts, thread_id FROM messages WHERE id = ? AND project_id = ?",
+                    &[Value::BigInt(root_id), Value::BigInt(project_id)],
+                )
+                .await,
+            ) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+            if let Some(row) = rows.first() {
+                let key = match row.get_as::<Option<String>>(2) {
+                    Ok(key) => key,
+                    Err(error) => return Outcome::Err(map_sql_error(&error)),
+                };
+                if canonical_thread_id(root_id, key.as_deref()) == thread_id {
+                    let created_ts = match row.get_as::<i64>(1) {
+                        Ok(created_ts) => created_ts,
+                        Err(error) => return Outcome::Err(map_sql_error(&error)),
+                    };
+                    ids.push((root_id, created_ts));
+                }
+            }
+        }
+        ids
+    };
+    ids.sort_unstable_by(|left, right| right.1.cmp(&left.1).then(right.0.cmp(&left.0)));
+    if let Some(limit) = limit {
+        ids.truncate(limit);
+    }
+    let ids = ids.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    match get_messages_details_by_ids(cx, pool, &ids, Some(project_id)).await {
+        Outcome::Ok(mut messages) => {
+            // Recheck the key after hydration: an intervening import/update
+            // must not turn a previously scoped id into a foreign thread.
+            messages.retain(|message| {
+                canonical_thread_id(message.id, message.thread_id.as_deref()) == thread_id
+            });
+            messages.sort_by_key(|message| (message.created_ts, message.id));
+            Outcome::Ok(messages)
+        }
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
 }
 
 /// List messages for a thread.
@@ -10122,6 +11479,89 @@ pub async fn list_message_recipient_names_by_message(
     Outcome::Ok(out)
 }
 
+/// Select message IDs with at least one delivery of `kind` in this project.
+///
+/// Reads the delivery table, rather than the denormalized recipient names, and
+/// returns no recipient identities (in particular, no BCC names). Batching
+/// keeps a large search page below the engine's parameter limit.
+pub async fn message_ids_with_recipient_kind(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    kind: &str,
+    message_ids: &[i64],
+) -> Outcome<HashSet<i64>, DbError> {
+    if message_ids.is_empty() {
+        return Outcome::Ok(HashSet::new());
+    }
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(c) => c,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    let tracked = tracked(&*conn);
+    let mut out = HashSet::new();
+    for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+        let placeholders = placeholders(chunk.len());
+        let sql = format!(
+            "SELECT DISTINCT r.message_id \
+             FROM message_recipients r JOIN messages m ON m.id = r.message_id \
+             WHERE m.project_id = ? AND r.kind = ? \
+               AND r.message_id IN ({placeholders})"
+        );
+        let mut params = Vec::with_capacity(chunk.len() + 2);
+        params.push(Value::BigInt(project_id));
+        params.push(Value::Text(kind.to_string()));
+        params.extend(chunk.iter().copied().map(Value::BigInt));
+        match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => {
+                for row in rows {
+                    match row.get_as::<i64>(0) {
+                        Ok(id) => {
+                            out.insert(id);
+                        }
+                        Err(error) => return Outcome::Err(map_sql_error(&error)),
+                    }
+                }
+            }
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        }
+    }
+    Outcome::Ok(out)
+}
+
+/// Whether this project has any delivery of `kind`.
+///
+/// A filtered search can prove that later pages cannot match without walking
+/// the entire search result set. Other projects do not defeat this shortcut.
+pub async fn project_has_recipient_kind(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    kind: &str,
+) -> Outcome<bool, DbError> {
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(c) => c,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    let tracked = tracked(&*conn);
+    let sql = "SELECT 1 FROM message_recipients r \
+               JOIN messages m ON m.id = r.message_id \
+               WHERE m.project_id = ? AND r.kind = ? LIMIT 1";
+    let params = [Value::BigInt(project_id), Value::Text(kind.to_string())];
+    match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
+        Outcome::Ok(rows) => Outcome::Ok(!rows.is_empty()),
+        Outcome::Err(e) => Outcome::Err(e),
+        Outcome::Cancelled(r) => Outcome::Cancelled(r),
+        Outcome::Panicked(p) => Outcome::Panicked(p),
+    }
+}
+
 /// Get message by ID
 pub async fn get_message(cx: &Cx, pool: &DbPool, message_id: i64) -> Outcome<MessageRow, DbError> {
     let conn = match acquire_conn(cx, pool).await {
@@ -10384,7 +11824,8 @@ pub async fn get_message_delivery_receipt(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
-    match crate::sync::message_delivery_receipt_from_conn(&conn, project_id, message_id) {
+    // Borrow the database while `conn` retains the pooled retirement guard.
+    match crate::sync::message_delivery_receipt_from_conn(&**conn, project_id, message_id) {
         Ok(receipt) => Outcome::Ok(receipt),
         Err(error) => Outcome::Err(error),
     }
@@ -10501,6 +11942,46 @@ pub async fn fetch_inbox_unread_metadata(
         },
     )
     .await
+}
+
+/// Acquire the live connection before the caller locks the notification.
+///
+/// The returned callback checks both inbox lanes synchronously, without
+/// retries, and authorizes clearing only after a successful empty read.
+pub async fn prepare_inbox_drain_check<'a>(
+    cx: &'a Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+) -> Outcome<impl Fn() -> bool + use<'a>, DbError> {
+    acquire_conn(cx, pool).await.map(|conn| {
+        move || {
+            // Failed or interrupted snapshot cleanup must retire the checkout.
+            conn.retire_on_drop.store(true, Ordering::Release);
+            let result = crate::sync::fetch_inbox_filtered_rows_with_cx(
+                cx,
+                &**conn,
+                project_id,
+                agent_id,
+                None,
+                1,
+                crate::sync::InboxFetchOptions {
+                    urgent_only: false,
+                    unread_only: true,
+                    ack_required_only: false,
+                    ack_overdue_before: None,
+                    topic: None,
+                    body_policy: crate::sync::InboxBodyPolicy::MetadataOnly,
+                },
+            );
+            if let Outcome::Ok(rows) = result {
+                conn.retire_on_drop.store(false, Ordering::Release);
+                rows.is_empty() && !cx.is_cancel_requested()
+            } else {
+                false
+            }
+        }
+    })
 }
 
 pub async fn fetch_inbox_ack_overdue(
@@ -10762,10 +12243,14 @@ async fn fetch_inbox_impl(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
+    // Failed cleanup, cancellation during backoff, and unwinding must never
+    // return an uncertain read transaction to the live pool.
+    conn.retire_on_drop.store(true, Ordering::Release);
 
     let run_query = || {
-        crate::sync::fetch_inbox_filtered_rows_from_conn(
-            &conn,
+        crate::sync::fetch_inbox_filtered_rows_with_cx(
+            cx,
+            &**conn,
             project_id,
             agent_id,
             since_ts,
@@ -10793,7 +12278,7 @@ async fn fetch_inbox_impl(
     let mut attempt: u32 = 0;
     let result = loop {
         match run_query() {
-            Err(error)
+            Outcome::Err(error)
                 if attempt < *MVCC_MAX_RETRIES && is_plain_write_contention_error(&error) =>
             {
                 attempt += 1;
@@ -10810,10 +12295,12 @@ async fn fetch_inbox_impl(
         }
     };
 
-    match result {
-        Ok(rows) => Outcome::Ok(rows),
-        Err(error) => Outcome::Err(error),
+    // A successful retry cannot prove an earlier failed SAVEPOINT release
+    // cleaned up its read transaction. Reuse only a clean first attempt.
+    if attempt == 0 && matches!(&result, Outcome::Ok(_)) {
+        conn.retire_on_drop.store(false, Ordering::Release);
     }
+    result
 }
 
 fn decode_message_row_indexed(row: &SqlRow) -> std::result::Result<MessageRow, DbError> {
@@ -11069,12 +12556,19 @@ async fn fetch_inbox_for_product_agent_impl(
 
     let rows = match map_sql_outcome(traw_query(cx, &tracked, &compound, &compound_params).await) {
         Outcome::Ok(rows) => rows,
-        // A mailbox read before its schema upgrade has no shared mailbox.
+        // Only a mailbox with no surviving shared authority can use the
+        // pre-upgrade fallback. Missing delivery tables must not hide retained
+        // receipts or shared delivery events behind a direct-only success.
         Outcome::Err(error)
             if crate::project_mailbox::is_missing_project_mailbox_table_error(
                 &error.to_string(),
             ) =>
         {
+            if let Err(error) =
+                crate::project_mailbox::allow_absent_shared_schema(&**conn, &error.to_string())
+            {
+                return Outcome::Err(error);
+            }
             let direct = format!("{sql} ORDER BY m.created_ts DESC, m.id DESC LIMIT ?");
             let mut direct_params = arm_params;
             direct_params.push(Value::BigInt(limit_i64));
@@ -11366,16 +12860,19 @@ fn quote_hyphenated_tokens(query: &str) -> String {
 pub fn extract_like_terms(query: &str, max_terms: usize) -> Vec<String> {
     const STOPWORDS: &[&str] = &["AND", "OR", "NOT", "NEAR"];
     let mut terms: Vec<String> = Vec::new();
-    for token in query
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '/' && c != '-')
+    if max_terms == 0 {
+        return terms;
+    }
+    for token in
+        query.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '/' && c != '-')
     {
-        if token.len() < 2 {
+        if token.chars().nth(1).is_none() {
             continue;
         }
         if STOPWORDS.iter().any(|&sw| sw.eq_ignore_ascii_case(token)) {
             continue;
         }
-        if !terms.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+        if !terms.iter().any(|t| same_like_term(t, token)) {
             terms.push(token.to_string());
         }
         if terms.len() >= max_terms {
@@ -11383,6 +12880,32 @@ pub fn extract_like_terms(query: &str, max_terms: usize) -> Vec<String> {
         }
     }
     terms
+}
+
+pub(crate) fn same_like_term(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || (!left.is_ascii()
+            && !right.is_ascii()
+            && left
+                .chars()
+                .map(like_case_variants)
+                .eq(right.chars().map(like_case_variants)))
+}
+
+/// Simple case variants emitted by the non-ASCII substring predicate. Keep a
+/// distinct source spelling (e.g. titlecase) when neither mapping includes it.
+pub(crate) fn like_case_variants(c: char) -> (char, char, Option<char>) {
+    fn single(mut mapping: impl Iterator<Item = char>, fallback: char) -> char {
+        let first = mapping.next().unwrap_or(fallback);
+        if mapping.next().is_none() {
+            first
+        } else {
+            fallback
+        }
+    }
+    let lower = single(c.to_lowercase(), c);
+    let upper = single(c.to_uppercase(), c);
+    (lower, upper, (c != lower && c != upper).then_some(c))
 }
 
 /// Escape LIKE wildcards for literal substring matching.
@@ -11393,28 +12916,23 @@ pub fn like_escape(term: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// LIKE fallback when FTS5 fails (e.g. malformed query syntax).
-/// Builds `subject LIKE '%term%' OR body_md LIKE '%term%'` for each term.
+fn message_candidate_predicate(query: &str) -> crate::DbResult<Option<(String, Vec<String>)>> {
+    if sanitize_fts_query(query).is_none() {
+        return Ok(None);
+    }
+    crate::search_planner::legacy_candidate_like_clause(query, 5)
+}
+
+/// Search one project's messages with the bound SQL candidate predicate.
 async fn run_like_fallback(
     cx: &Cx,
     conn: &TrackedConnection<'_>,
     project_id: i64,
-    terms: &[String],
+    (where_clause, patterns): (String, Vec<String>),
     limit: i64,
 ) -> Outcome<Vec<sqlmodel_core::Row>, DbError> {
-    // params layout: [project_id, term1_like, term1_like, term2_like, term2_like, ..., limit]
-    let mut params: Vec<Value> = Vec::with_capacity(2 + terms.len() * 2);
-    params.push(Value::BigInt(project_id));
-
-    let mut where_parts: Vec<&str> = Vec::with_capacity(terms.len());
-    for term in terms {
-        let escaped = format!("%{}%", like_escape(term));
-        params.push(Value::Text(escaped.clone()));
-        params.push(Value::Text(escaped));
-        where_parts.push("(m.subject LIKE ? ESCAPE '\\' OR m.body_md LIKE ? ESCAPE '\\')");
-    }
-    // Fallback should stay permissive: match when any extracted term appears.
-    let where_clause = where_parts.join(" OR ");
+    let mut params = vec![Value::BigInt(project_id)];
+    params.extend(patterns.into_iter().map(Value::Text));
     params.push(Value::BigInt(limit));
 
     let sql = format!(
@@ -11429,27 +12947,16 @@ async fn run_like_fallback(
     map_sql_outcome(traw_query(cx, conn, &sql, &params).await)
 }
 
-/// LIKE fallback for cross-project/product search when FTS5 fails (e.g. malformed query syntax).
+/// Search messages from linked projects with the same candidate predicate.
 async fn run_like_fallback_product(
     cx: &Cx,
     conn: &TrackedConnection<'_>,
     product_id: i64,
-    terms: &[String],
+    (where_clause, patterns): (String, Vec<String>),
     limit: i64,
 ) -> Outcome<Vec<sqlmodel_core::Row>, DbError> {
-    // params layout: [product_id, term1_like, term1_like, term2_like, term2_like, ..., limit]
-    let mut params: Vec<Value> = Vec::with_capacity(2 + terms.len() * 2);
-    params.push(Value::BigInt(product_id));
-
-    let mut where_parts: Vec<&str> = Vec::with_capacity(terms.len());
-    for term in terms {
-        let escaped = format!("%{}%", like_escape(term));
-        params.push(Value::Text(escaped.clone()));
-        params.push(Value::Text(escaped));
-        where_parts.push("(m.subject LIKE ? ESCAPE '\\' OR m.body_md LIKE ? ESCAPE '\\')");
-    }
-    // Fallback should stay permissive: match when any extracted term appears.
-    let where_clause = where_parts.join(" OR ");
+    let mut params = vec![Value::BigInt(product_id)];
+    params.extend(patterns.into_iter().map(Value::Text));
     params.push(Value::BigInt(limit));
 
     let sql = format!(
@@ -11485,21 +12992,12 @@ pub async fn search_messages(
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
 
-    // Sanitize the FTS query; None means "no meaningful results possible"
-    let sanitized = sanitize_fts_query(query);
-
-    let rows_out = if sanitized.is_some() {
-        // FTS5-backed search was decommissioned (br-2tnl.8.4).
-        // Fall back directly to LIKE with extracted terms for legacy/fallback path.
-        let terms = extract_like_terms(query, 5);
-        if terms.is_empty() {
-            Outcome::Ok(Vec::new())
-        } else {
-            run_like_fallback(cx, &tracked, project_id, &terms, limit_i64).await
+    let rows_out = match message_candidate_predicate(query) {
+        Ok(Some(predicate)) => {
+            run_like_fallback(cx, &tracked, project_id, predicate, limit_i64).await
         }
-    } else {
-        // Empty/unsearchable query: return empty results
-        Outcome::Ok(Vec::new())
+        Ok(None) => Outcome::Ok(Vec::new()),
+        Err(error) => return Outcome::Err(error),
     };
     match rows_out {
         Outcome::Ok(rows) => {
@@ -11586,18 +13084,12 @@ pub async fn search_messages_for_product(
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
 
-    let sanitized = sanitize_fts_query(query);
-    let rows_out = if sanitized.is_some() {
-        // FTS5-backed search was decommissioned (br-2tnl.8.4).
-        // Fall back directly to LIKE with extracted terms for legacy/fallback path.
-        let terms = extract_like_terms(query, 5);
-        if terms.is_empty() {
-            Outcome::Ok(Vec::new())
-        } else {
-            run_like_fallback_product(cx, &tracked, product_id, &terms, limit_i64).await
+    let rows_out = match message_candidate_predicate(query) {
+        Ok(Some(predicate)) => {
+            run_like_fallback_product(cx, &tracked, product_id, predicate, limit_i64).await
         }
-    } else {
-        Outcome::Ok(Vec::new())
+        Ok(None) => Outcome::Ok(Vec::new()),
+        Err(error) => return Outcome::Err(error),
     };
 
     match rows_out {
@@ -11919,18 +13411,10 @@ pub async fn search_messages_global(
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
 
-    let sanitized = sanitize_fts_query(query);
-    let rows_out = if sanitized.is_some() {
-        // FTS5-backed search was decommissioned (br-2tnl.8.4).
-        // Fall back directly to LIKE with extracted terms for legacy/fallback path.
-        let terms = extract_like_terms(query, 5);
-        if terms.is_empty() {
-            Outcome::Ok(Vec::new())
-        } else {
-            run_like_fallback_global(cx, &tracked, &terms, limit_i64).await
-        }
-    } else {
-        Outcome::Ok(Vec::new())
+    let rows_out = match message_candidate_predicate(query) {
+        Ok(Some(predicate)) => run_like_fallback_global(cx, &tracked, predicate, limit_i64).await,
+        Ok(None) => Outcome::Ok(Vec::new()),
+        Err(error) => return Outcome::Err(error),
     };
     match rows_out {
         Outcome::Ok(rows) => {
@@ -11976,22 +13460,10 @@ pub async fn search_messages_global(
 async fn run_like_fallback_global(
     cx: &Cx,
     conn: &TrackedConnection<'_>,
-    terms: &[String],
+    (where_clause, patterns): (String, Vec<String>),
     limit: i64,
 ) -> Outcome<Vec<sqlmodel_core::Row>, DbError> {
-    if terms.is_empty() {
-        return Outcome::Ok(Vec::new());
-    }
-
-    let mut conditions = Vec::with_capacity(terms.len());
-    let mut params: Vec<Value> = Vec::with_capacity(terms.len() * 2 + 1);
-
-    for term in terms {
-        conditions.push("(m.subject LIKE ? ESCAPE '\\' OR m.body_md LIKE ? ESCAPE '\\')");
-        let pattern = format!("%{}%", like_escape(term));
-        params.push(Value::Text(pattern.clone()));
-        params.push(Value::Text(pattern));
-    }
+    let mut params: Vec<Value> = patterns.into_iter().map(Value::Text).collect();
 
     let sql = format!(
         "SELECT m.id, m.sender_id, m.subject, m.importance, m.ack_required, m.created_ts, \
@@ -12001,10 +13473,9 @@ async fn run_like_fallback_global(
          FROM messages m \
          LEFT JOIN agents a ON a.id = m.sender_id \
          LEFT JOIN projects p ON p.id = m.project_id \
-         WHERE {} \
+         WHERE {where_clause} \
          ORDER BY m.created_ts DESC \
-         LIMIT ?",
-        conditions.join(" OR ")
+         LIMIT ?"
     );
     params.push(Value::BigInt(limit));
 
@@ -12320,104 +13791,11 @@ pub async fn mark_all_messages_read_in_project(
     project_id: i64,
     agent_id: i64,
 ) -> Outcome<i64, DbError> {
-    let now = now_micros();
-
-    run_with_mvcc_retry(cx, "mark_all_messages_read_in_project", || async {
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
-
-        // Identify which messages are actually unread for this agent in this project.
-        // We do this explicitly to avoid trusting unreliable rows_affected from UPDATE.
-        let find_sql = "SELECT m.id FROM message_recipients r \
-                        JOIN messages m ON m.id = r.message_id \
-                        WHERE r.agent_id = ? AND r.read_ts IS NULL \
-                        AND m.project_id = ?";
-        let find_params = [Value::BigInt(agent_id), Value::BigInt(project_id)];
-        // Route through try_in_tx! so the open BEGIN CONCURRENT is rolled back on
-        // cancel/panic too (the bare match previously only rolled back on Err,
-        // leaking a half-open transaction back into the pool on cancellation).
-        let rows = try_in_tx!(
-            cx,
-            &tracked,
-            map_sql_outcome(traw_query(cx, &tracked, find_sql, &find_params).await)
-        );
-
-        let mut message_ids = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let Some(message_id) = row_first_i64(row) else {
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(DbError::Internal(
-                    "unread inbox query returned a message without an integer id".to_string(),
-                ));
-            };
-            message_ids.push(message_id);
-        }
-
-        if !message_ids.is_empty() {
-            // Update the exact rows selected above. In addition to keeping the
-            // count truthful, bounded chunks avoid executor limits in large
-            // subquery-backed UPDATEs and keep the whole operation atomic.
-            for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-                let ph = placeholders(chunk.len());
-                let sql = format!(
-                    "UPDATE message_recipients \
-                     SET read_ts = ? \
-                     WHERE agent_id = ? AND read_ts IS NULL \
-                     AND message_id IN ({ph})"
-                );
-                let mut params = Vec::with_capacity(2 + chunk.len());
-                params.push(Value::BigInt(now));
-                params.push(Value::BigInt(agent_id));
-                params.extend(chunk.iter().copied().map(Value::BigInt));
-                try_in_tx!(
-                    cx,
-                    &tracked,
-                    map_sql_outcome(traw_execute(cx, &tracked, &sql, &params).await)
-                );
-            }
-
-            // Do not report a successful bulk transition unless every row
-            // selected in this transaction is now read. A partial executor
-            // result must roll the entire transaction back rather than leave
-            // inbox state and the returned count out of sync.
-            let unread_after = try_in_tx!(
-                cx,
-                &tracked,
-                map_sql_outcome(traw_query(cx, &tracked, find_sql, &find_params).await)
-            );
-            if !unread_after.is_empty() {
-                let remaining = unread_after.len();
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(DbError::Internal(format!(
-                    "bulk mark-read left {remaining} unread rows in project {project_id} for agent {agent_id}"
-                )));
-            }
-
-            // Rebuild inbox_stats from ground truth.
-            try_in_tx!(
-                cx,
-                &tracked,
-                rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
-            );
-        }
-
-        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
-        // Post-commit invalidation — see mark_message_read.
-        crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
-
-        let count_i64 =
-            i64::try_from(message_ids.len()).expect("message recipient count fits in i64");
-        Outcome::Ok(count_i64)
-    })
-    .await
+    // The web action has no cap, but it must use the same shared visibility,
+    // receipt verification and single transaction as the MCP/CLI action.
+    mark_messages_read_bulk(cx, pool, project_id, agent_id, None, usize::MAX)
+        .await
+        .map(|outcome| i64::try_from(outcome.marked).expect("selected message count fits in i64"))
 }
 
 /// Result of a capped bulk mark-read pass (GH#273).
@@ -12428,6 +13806,164 @@ pub struct BulkMarkReadOutcome {
     /// True when more unread messages matching the filters remain (the caller
     /// should call again to continue draining the backlog).
     pub more: bool,
+}
+
+struct BulkReadReceipt {
+    message_id: i64,
+    ack_ts: Option<i64>,
+    shared: bool,
+}
+
+fn decode_bulk_read_receipts(
+    rows: &[SqlRow],
+    shared: bool,
+) -> std::result::Result<Vec<BulkReadReceipt>, DbError> {
+    rows.iter()
+        .map(|row| {
+            Ok(BulkReadReceipt {
+                message_id: row
+                    .get_named("message_id")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?,
+                ack_ts: crate::project_mailbox::receipt_timestamp(row, "ack_ts")?,
+                shared,
+            })
+        })
+        .collect()
+}
+
+async fn select_bulk_read_receipts_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    agent_id: i64,
+    older_than_us: Option<i64>,
+    limit: usize,
+) -> Outcome<(Vec<BulkReadReceipt>, bool), DbError> {
+    // Each lane over-fetches one; merging before truncation gives direct and
+    // shared mail one globally oldest-first budget. Shared visibility excludes
+    // every direct delivery, including direct messages that are already read.
+    let overfetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut direct_sql = String::from(
+        "SELECT m.id AS message_id, r.ack_ts AS ack_ts FROM message_recipients r \
+         JOIN messages m ON m.id = r.message_id \
+         WHERE r.agent_id = ? AND r.read_ts IS NULL AND m.project_id = ?",
+    );
+    let mut direct_params = vec![Value::BigInt(agent_id), Value::BigInt(project_id)];
+    if let Some(cutoff) = older_than_us {
+        direct_sql.push_str(" AND m.created_ts <= ?");
+        direct_params.push(Value::BigInt(cutoff));
+    }
+    direct_sql.push_str(" ORDER BY m.id LIMIT ?");
+    direct_params.push(Value::BigInt(overfetch));
+    let direct_rows = try_in_tx!(
+        cx,
+        tracked,
+        map_sql_outcome(traw_query(cx, tracked, &direct_sql, &direct_params).await)
+    );
+    let (shared_sql, shared_params) = crate::project_mailbox::unread_visible_query(
+        agent_id,
+        project_id,
+        older_than_us,
+        overfetch,
+    );
+    let shared_rows =
+        match map_sql_outcome(traw_query(cx, tracked, &shared_sql, &shared_params).await) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error)
+                if crate::project_mailbox::is_missing_project_mailbox_table_error(
+                    &error.to_string(),
+                ) =>
+            {
+                if let Err(error) = crate::project_mailbox::allow_absent_shared_schema(
+                    tracked.inner,
+                    &error.to_string(),
+                ) {
+                    return Outcome::Err(error);
+                }
+                Vec::new()
+            }
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+    let mut receipts = match decode_bulk_read_receipts(&direct_rows, false) {
+        Ok(receipts) => receipts,
+        Err(error) => return Outcome::Err(error),
+    };
+    match decode_bulk_read_receipts(&shared_rows, true) {
+        Ok(shared) => receipts.extend(shared),
+        Err(error) => return Outcome::Err(error),
+    }
+    receipts.sort_unstable_by_key(|receipt| receipt.message_id);
+    let more = receipts.len() > limit;
+    receipts.truncate(limit);
+    Outcome::Ok((receipts, more))
+}
+
+async fn verify_bulk_read_receipts_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_id: i64,
+    now: i64,
+    receipts: &[BulkReadReceipt],
+) -> Outcome<(), DbError> {
+    for (shared, table) in [
+        (false, "message_recipients"),
+        (true, "project_mailbox_receipts"),
+    ] {
+        let expected: Vec<_> = receipts
+            .iter()
+            .filter(|receipt| receipt.shared == shared)
+            .collect();
+        for chunk in expected.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let ph = placeholders(chunk.len());
+            let sql = format!(
+                "SELECT message_id, read_ts, ack_ts FROM {table} \
+                 WHERE agent_id = ? AND message_id IN ({ph}) ORDER BY message_id"
+            );
+            let mut params = Vec::with_capacity(1 + chunk.len());
+            params.push(Value::BigInt(agent_id));
+            params.extend(
+                chunk
+                    .iter()
+                    .map(|receipt| Value::BigInt(receipt.message_id)),
+            );
+            let rows = try_in_tx!(
+                cx,
+                tracked,
+                map_sql_outcome(traw_query(cx, tracked, &sql, &params).await)
+            );
+            if rows.len() != chunk.len() {
+                return Outcome::Err(DbError::Internal(format!(
+                    "bulk mark-read did not store every selected {table} receipt for agent {agent_id}"
+                )));
+            }
+            for (row, expected) in rows.iter().zip(chunk) {
+                let message_id = match row.get_named::<i64>("message_id") {
+                    Ok(message_id) => message_id,
+                    Err(error) => return Outcome::Err(DbError::Sqlite(error.to_string())),
+                };
+                let read_ts = match crate::project_mailbox::receipt_timestamp(row, "read_ts") {
+                    Ok(timestamp) => timestamp,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let ack_ts = match crate::project_mailbox::receipt_timestamp(row, "ack_ts") {
+                    Ok(timestamp) => timestamp,
+                    Err(error) => return Outcome::Err(error),
+                };
+                if message_id != expected.message_id
+                    || read_ts != Some(now)
+                    || ack_ts != expected.ack_ts
+                {
+                    return Outcome::Err(DbError::Internal(format!(
+                        "bulk mark-read did not store the expected read-only receipt for message {} and agent {agent_id}",
+                        expected.message_id
+                    )));
+                }
+            }
+        }
+    }
+    Outcome::Ok(())
 }
 
 /// Mark up to `limit` unread messages read for one agent in one project.
@@ -12444,6 +13980,8 @@ pub struct BulkMarkReadOutcome {
 ///   (lowest id) are marked first, and the returned `more` flag reports
 ///   whether eligible unread rows remain past the cap.
 ///
+/// Direct and visible shared-project mail share that one limit. A direct
+/// delivery takes precedence over the same message's shared delivery.
 /// Read receipts only: acknowledgement state (`ack_ts`) is never touched.
 pub async fn mark_messages_read_bulk(
     cx: &Cx,
@@ -12462,149 +14000,54 @@ pub async fn mark_messages_read_bulk(
     let now = now_micros();
 
     run_with_mvcc_retry(cx, "mark_messages_read_bulk", || async {
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-    let tracked = tracked(&*conn);
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let tracked = tracked(&*conn);
 
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
 
-        // Select the exact unread rows this call will transition (oldest-first
-        // by id, over-fetch by one to detect remaining backlog) so the count
-        // and the `more` flag are truthful even with unreliable rows_affected.
-        let mut find_sql = String::from(
-            "SELECT m.id FROM message_recipients r \
-             JOIN messages m ON m.id = r.message_id \
-             WHERE r.agent_id = ? AND r.read_ts IS NULL \
-             AND m.project_id = ?",
-        );
-        let mut find_params = vec![Value::BigInt(agent_id), Value::BigInt(project_id)];
-        if let Some(cutoff) = older_than_us {
-            find_sql.push_str(" AND m.created_ts <= ?");
-            find_params.push(Value::BigInt(cutoff));
-        }
-        find_sql.push_str(" ORDER BY m.id LIMIT ?");
-        let overfetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        find_params.push(Value::BigInt(overfetch));
-
-        let rows = try_in_tx!(
+        let (receipts, more) = try_in_tx!(
             cx,
             &tracked,
-            map_sql_outcome(traw_query(cx, &tracked, &find_sql, &find_params).await)
+            select_bulk_read_receipts_in_tx(
+                cx,
+                &tracked,
+                project_id,
+                agent_id,
+                older_than_us,
+                limit,
+            )
+            .await
         );
-
-        let mut message_ids = Vec::with_capacity(rows.len().min(limit));
-        for row in &rows {
-            let Some(message_id) = row_first_i64(row) else {
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(DbError::Internal(
-                    "bulk mark-read query returned a message without an integer id".to_string(),
-                ));
-            };
-            if message_ids.len() < limit {
-                message_ids.push(message_id);
-            }
-        }
-        let more = rows.len() > limit;
-
-        if !message_ids.is_empty() {
-            for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-                let ph = placeholders(chunk.len());
-                let sql = format!(
-                    "UPDATE message_recipients \
-                     SET read_ts = ? \
-                     WHERE agent_id = ? AND read_ts IS NULL \
-                     AND message_id IN ({ph})"
-                );
-                let mut params = Vec::with_capacity(2 + chunk.len());
-                params.push(Value::BigInt(now));
-                params.push(Value::BigInt(agent_id));
-                params.extend(chunk.iter().copied().map(Value::BigInt));
-                try_in_tx!(
-                    cx,
-                    &tracked,
-                    map_sql_outcome(traw_execute(cx, &tracked, &sql, &params).await)
-                );
-
-                // Do not report success unless every selected row in this
-                // chunk is now read (see mark_all_messages_read_in_project).
-                let verify_sql = format!(
-                    "SELECT COUNT(*) FROM message_recipients \
-                     WHERE agent_id = ? AND read_ts IS NULL AND message_id IN ({ph})"
-                );
-                let mut verify_params = Vec::with_capacity(1 + chunk.len());
-                verify_params.push(Value::BigInt(agent_id));
-                verify_params.extend(chunk.iter().copied().map(Value::BigInt));
-                let verify_rows = try_in_tx!(
-                    cx,
-                    &tracked,
-                    map_sql_outcome(traw_query(cx, &tracked, &verify_sql, &verify_params).await)
-                );
-                let remaining = verify_rows.first().and_then(row_first_i64).unwrap_or(0);
-                if remaining > 0 {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Err(DbError::Internal(format!(
-                        "bulk mark-read left {remaining} unread rows in project {project_id} for agent {agent_id}"
-                    )));
-                }
-            }
-
-            // Rebuild inbox_stats from ground truth.
+        let direct_ids: Vec<_> = receipts
+            .iter()
+            .filter(|receipt| !receipt.shared)
+            .map(|receipt| receipt.message_id)
+            .collect();
+        for chunk in direct_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let ph = placeholders(chunk.len());
+            let sql = format!(
+                "UPDATE message_recipients SET read_ts = ? \
+                 WHERE agent_id = ? AND read_ts IS NULL AND message_id IN ({ph})"
+            );
+            let mut params = Vec::with_capacity(2 + chunk.len());
+            params.push(Value::BigInt(now));
+            params.push(Value::BigInt(agent_id));
+            params.extend(chunk.iter().copied().map(Value::BigInt));
             try_in_tx!(
                 cx,
                 &tracked,
-                rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
+                map_sql_outcome(traw_execute(cx, &tracked, &sql, &params).await)
             );
         }
-
-        // GH#282: the remaining budget clears this agent's unread project
-        // mailbox mail (its own lazy receipts). With no budget left, one row
-        // is enough to report that more remains.
-        let shared_budget = limit - message_ids.len();
-        let (shared_sql, shared_params) = crate::project_mailbox::unread_visible_query(
-            agent_id,
-            project_id,
-            older_than_us,
-            i64::try_from(shared_budget.saturating_add(1)).unwrap_or(i64::MAX),
-        );
-        let shared_rows =
-            match map_sql_outcome(traw_query(cx, &tracked, &shared_sql, &shared_params).await) {
-                Outcome::Ok(rows) => rows,
-                Outcome::Err(error)
-                    if crate::project_mailbox::is_missing_project_mailbox_table_error(
-                        &error.to_string(),
-                    ) =>
-                {
-                    Vec::new()
-                }
-                Outcome::Err(error) => {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Err(error);
-                }
-                Outcome::Cancelled(reason) => {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Cancelled(reason);
-                }
-                Outcome::Panicked(payload) => {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Panicked(payload);
-                }
-            };
-        let more = more || shared_rows.len() > shared_budget;
-        let mut shared_marked = 0usize;
-        for row in shared_rows.iter().take(shared_budget) {
-            let Some(message_id) = row_first_i64(row) else {
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(DbError::Internal(
-                    "bulk mark-read project mailbox query returned a non-integer id".to_string(),
-                ));
-            };
+        for receipt in receipts.iter().filter(|receipt| receipt.shared) {
             for (sql, params) in crate::project_mailbox::receipt_write_statements(
                 crate::project_mailbox::ReceiptUpdate::Read,
-                message_id,
+                receipt.message_id,
                 agent_id,
                 now,
             ) {
@@ -12614,8 +14057,23 @@ pub async fn mark_messages_read_bulk(
                     map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
                 );
             }
-            shared_marked += 1;
         }
+        if !direct_ids.is_empty() {
+            try_in_tx!(
+                cx,
+                &tracked,
+                rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
+            );
+        }
+        // Check the complete selected set after every write, including the
+        // stats rebuild. Suppressed inserts/updates, missing rows, ACK changes
+        // and a later write undoing an earlier chunk must all roll back both
+        // delivery lanes instead of reporting a partially successful drain.
+        try_in_tx!(
+            cx,
+            &tracked,
+            verify_bulk_read_receipts_in_tx(cx, &tracked, agent_id, now, &receipts).await
+        );
 
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
@@ -12623,7 +14081,7 @@ pub async fn mark_messages_read_bulk(
             .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
 
         Outcome::Ok(BulkMarkReadOutcome {
-            marked: u64::try_from(message_ids.len() + shared_marked).unwrap_or(u64::MAX),
+            marked: u64::try_from(receipts.len()).expect("selected message count fits in u64"),
             more,
         })
     })
@@ -12674,6 +14132,11 @@ pub const MESSAGE_PRUNE_MAX_CANDIDATES: usize = 32;
 /// named by its `project:<slug>` address, with no recipient id or receipts.
 /// Callers bind message ID, payload-byte limit, and recipient-name-byte limit,
 /// then append the fixed recipient limit plus two rows as an overflow witness.
+/// Each source is narrowed before joining identities. In the pinned runtime,
+/// combining the message ID with the cross-table byte bound in an outer WHERE
+/// prevents the primary-key lookup and repeatedly scans unrelated mailbox rows
+/// (GH#354). The derived tables retain one statement/snapshot and leave the
+/// complete byte bound, missing-identity witnesses, and retention projection intact.
 pub const MESSAGE_ARCHIVE_SOURCE_SQL: &str = "\
 SELECT 0 AS row_kind, m.id, m.project_id, m.subject, m.body_md, m.thread_id, m.topic, \
        m.importance, m.ack_required, m.created_ts, m.recipients_json, m.attachments, \
@@ -12683,10 +14146,12 @@ SELECT 0 AS row_kind, m.id, m.project_id, m.subject, m.body_md, m.thread_id, m.t
        NULL AS recipient_name, NULL AS recipient_kind, \
        m.sender_id, a.project_id AS sender_project_id, \
        NULL AS recipient_read_ts, NULL AS recipient_ack_ts \
-FROM messages m JOIN projects p ON p.id = m.project_id \
+FROM (SELECT id, project_id, sender_id, subject, body_md, thread_id, topic, \
+             importance, ack_required, created_ts, recipients_json, attachments, \
+             archive_metadata_json FROM messages WHERE id = ?1) m \
+JOIN projects p ON p.id = m.project_id \
 JOIN agents a ON a.id = m.sender_id \
-WHERE m.id = ?1 AND \
-      length(CAST(m.body_md AS BLOB)) + length(CAST(m.subject AS BLOB)) + \
+WHERE length(CAST(m.body_md AS BLOB)) + length(CAST(m.subject AS BLOB)) + \
       length(CAST(m.recipients_json AS BLOB)) + length(CAST(m.attachments AS BLOB)) + \
       length(CAST(m.importance AS BLOB)) + length(CAST(p.slug AS BLOB)) + \
       length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
@@ -12703,16 +14168,18 @@ SELECT 1, mr.message_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N
             THEN mr.read_ts ELSE 'invalid_receipt' END, \
        CASE WHEN mr.ack_ts IS NULL OR typeof(mr.ack_ts) = 'integer' \
             THEN mr.ack_ts ELSE 'invalid_receipt' END \
-FROM message_recipients mr LEFT JOIN agents a ON a.id = mr.agent_id \
-WHERE mr.message_id = ?1 \
+FROM (SELECT message_id, agent_id, kind, read_ts, ack_ts \
+      FROM message_recipients WHERE message_id = ?1) mr \
+LEFT JOIN agents a ON a.id = mr.agent_id \
 UNION ALL \
 SELECT 2, d.message_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
        NULL, NULL, NULL, NULL, d.project_id, \
        CASE WHEN length(CAST(p.slug AS BLOB)) <= ?3 THEN 'project:' || p.slug ELSE NULL END, \
        CASE WHEN length(CAST(d.kind AS BLOB)) <= 3 THEN d.kind ELSE NULL END, \
        NULL, NULL, NULL, NULL \
-FROM project_mailbox_deliveries d LEFT JOIN projects p ON p.id = d.project_id \
-WHERE d.message_id = ?1 \
+FROM (SELECT message_id, project_id, kind \
+      FROM project_mailbox_deliveries WHERE message_id = ?1) d \
+LEFT JOIN projects p ON p.id = d.project_id \
 ORDER BY row_kind, recipient_id";
 
 const MESSAGE_ARCHIVE_SOURCE_COLUMNS: usize = 24;
@@ -13151,7 +14618,7 @@ pub async fn acknowledge_message(
     agent_id: i64,
     message_id: i64,
 ) -> Outcome<(i64, i64), DbError> {
-    match acknowledge_message_impl(cx, pool, agent_id, message_id, None).await {
+    match acknowledge_message_impl(cx, pool, agent_id, message_id, None, None).await {
         Outcome::Ok(IdempotentOutcome::Fresh(ts) | IdempotentOutcome::Replayed(ts)) => {
             Outcome::Ok(ts)
         }
@@ -13183,7 +14650,34 @@ pub async fn acknowledge_message_idempotent(
     message_id: i64,
     claim: IdempotencyClaim<'_>,
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
-    acknowledge_message_impl(cx, pool, agent_id, message_id, Some(claim)).await
+    acknowledge_message_impl(cx, pool, agent_id, message_id, Some(claim), None).await
+}
+
+/// Replay an acknowledgement accepted while the database was unavailable.
+///
+/// An intent authorizes the message and identity that existed when it was
+/// queued, not a future delivery or a replacement identity at reused IDs.
+/// Check their timestamps in the acknowledgement transaction before mutating
+/// either direct or shared-mailbox receipts. A matching committed idempotency
+/// receipt remains a read-only replay and does not require a fresh mutation.
+/// This temporal bound is not a substitute for a database-generation witness.
+pub async fn acknowledge_message_with_replay_cutoff(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    created_at_or_before: i64,
+    claim: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
+    acknowledge_message_impl(
+        cx,
+        pool,
+        agent_id,
+        message_id,
+        claim,
+        Some(created_at_or_before),
+    )
+    .await
 }
 
 async fn acknowledge_message_impl(
@@ -13192,6 +14686,7 @@ async fn acknowledge_message_impl(
     agent_id: i64,
     message_id: i64,
     idempotency: Option<IdempotencyClaim<'_>>,
+    created_at_or_before: Option<i64>,
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
     let now = now_micros();
     let idempotency_expires_ts =
@@ -13240,6 +14735,37 @@ async fn acknowledge_message_impl(
                     rollback_tx(cx, &tracked).await;
                     return Outcome::Panicked(p);
                 }
+            }
+        }
+
+        if let Some(cutoff) = created_at_or_before {
+            // Resolve again inside this transaction: cached tool identities
+            // cannot authorize acknowledging an identity or message that only
+            // appeared after the durable intent. Refuse missing/malformed
+            // timestamps rather than coercing them to an ancient epoch.
+            let eligible = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT m.id \
+                     FROM (SELECT id, project_id, created_ts FROM messages WHERE id = ?2) m \
+                     JOIN (SELECT id, project_id, inception_ts FROM agents WHERE id = ?1) a \
+                       ON a.project_id = m.project_id \
+                     WHERE m.id > 0 AND a.id > 0 \
+                       AND typeof(m.created_ts) = 'integer' \
+                       AND typeof(a.inception_ts) = 'integer' \
+                       AND m.created_ts <= ?3 AND a.inception_ts <= ?3 LIMIT 1",
+                    &[Value::BigInt(agent_id), Value::BigInt(message_id), Value::BigInt(cutoff)],
+                ).await)
+            );
+            if eligible.is_empty() {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(DbError::not_found(
+                    "MessageRecipient",
+                    format!("{agent_id}:{message_id} at acknowledgement intent time"),
+                ));
             }
         }
 
@@ -13609,6 +15135,107 @@ fn is_tolerable_inbox_stats_rebuild_error(error: &DbError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Count one new message into an existing `inbox_stats` row.
+const ADD_NEW_MESSAGE_TO_INBOX_STATS_SQL: &str = "UPDATE inbox_stats SET \
+     total_count = total_count + 1, \
+     unread_count = unread_count + 1, \
+     ack_pending_count = ack_pending_count + ?2, \
+     last_message_ts = MAX(COALESCE(last_message_ts, 0), ?3) \
+     WHERE agent_id = ?1";
+
+/// Count a just-inserted message into its recipients' `inbox_stats` rows.
+///
+/// Sends used to recount every recipient's whole inbox here, O(inbox) per
+/// recipient under the message write serializer (br-qbhs0). Read, ack and
+/// repair paths still recount, so an existing row is exact before the send,
+/// and adding each inserted recipient row as one unread message keeps it
+/// exact, as the recount counts rows. Agents without a row yet, and
+/// recipients whose insert was a no-op, get the full recount instead. The
+/// row is looked up rather than inferred from the UPDATE's affected-row
+/// count, which older engines reported unreliably. A legacy insert trigger
+/// also requires a recount because it may already have counted the delivery.
+async fn add_new_message_to_inbox_stats_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    delivered_agent_ids: &[i64],
+    recount_agent_ids: &[i64],
+    ack_required: bool,
+    created_ts: i64,
+) -> Outcome<(), DbError> {
+    let mut recount = recount_agent_ids.to_vec();
+    if delivered_agent_ids.is_empty() {
+        return rebuild_agents_inbox_stats_in_tx(cx, tracked, &recount).await;
+    }
+
+    // A migration/import can restore the compatibility trigger after pool
+    // startup removed it. Check inside the same write transaction as the
+    // recipient inserts, so concurrent schema changes cannot invalidate the
+    // answer; caching it across sends would let the trigger and this path both
+    // count a delivery. Recount just the affected agents when the trigger owns
+    // inserts, also recovering rows that the trigger could only partly repair.
+    let insert_trigger = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' \
+             AND name = 'trg_inbox_stats_insert' \
+             AND tbl_name = 'message_recipients' LIMIT 1",
+            &[],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+    };
+    if !insert_trigger.is_empty() {
+        recount.extend_from_slice(delivered_agent_ids);
+        return rebuild_agents_inbox_stats_in_tx(cx, tracked, &recount).await;
+    }
+
+    for &agent_id in delivered_agent_ids {
+        let existing = match map_sql_outcome(
+            traw_query(
+                cx,
+                tracked,
+                "SELECT agent_id FROM inbox_stats WHERE agent_id = ?",
+                &[Value::BigInt(agent_id)],
+            )
+            .await,
+        ) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) if is_tolerable_inbox_stats_rebuild_error(&error) => {
+                return Outcome::Ok(());
+            }
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+        };
+        if existing.is_empty() {
+            recount.push(agent_id);
+            continue;
+        }
+        let params = [
+            Value::BigInt(agent_id),
+            Value::BigInt(i64::from(ack_required)),
+            Value::BigInt(created_ts),
+        ];
+        match map_sql_outcome(
+            traw_execute(cx, tracked, ADD_NEW_MESSAGE_TO_INBOX_STATS_SQL, &params).await,
+        ) {
+            Outcome::Ok(_) => {}
+            Outcome::Err(error) if is_tolerable_inbox_stats_rebuild_error(&error) => {
+                return Outcome::Ok(());
+            }
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+        }
+    }
+    rebuild_agents_inbox_stats_in_tx(cx, tracked, &recount).await
 }
 
 async fn rebuild_agents_inbox_stats_in_tx(
@@ -14040,10 +15667,8 @@ pub async fn get_reservation_conflict_snapshot(
         };
         let tracked = tracked(&*conn);
 
-        // BEGIN IMMEDIATE is the established fresh-snapshot path for reservation
-        // reads (GH#85/#86). The transaction performs no table writes and ends
-        // through commit_read_tx, which deliberately skips the write-path WAL
-        // checkpoint. On query-only pools this degrades to a deferred BEGIN.
+        // One fresh committed snapshot covers identity, candidates and ledger
+        // without acquiring the writer lock or publishing/checkpointing WAL.
         try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
         let captured_ts = now_micros();
 
@@ -14256,6 +15881,37 @@ pub async fn get_reservation_conflict_snapshot(
     .await
 }
 
+// A successful grant/renewal is durable holder activity, even when the tool's
+// earlier best-effort touch was throttled or failed. Record it in the SAME
+// transaction as the lease change so stale-release readers can never observe a
+// renewed lease with pre-renewal inactivity evidence.
+async fn record_reservation_activity_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    agent_id: i64,
+    now: i64,
+) -> Outcome<(), DbError> {
+    map_sql_outcome(
+        traw_execute(
+            cx,
+            tracked,
+            "UPDATE agents SET last_active_ts = MAX(last_active_ts, ?) WHERE id = ? AND project_id = ?",
+            &[Value::BigInt(now), Value::BigInt(agent_id), Value::BigInt(project_id)],
+        )
+        .await,
+    )
+    .map(|_| ())
+}
+
+fn invalidate_reservation_holder_cache(pool: &DbPool, agent_id: i64) {
+    let cache = crate::cache::read_cache();
+    let scope = cache_scope_for_pool(pool);
+    if let Some(agent) = cache.get_agent_by_id_scoped(&scope, agent_id) {
+        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, Some(agent_id));
+    }
+}
+
 /// Create file reservations
 #[allow(clippy::too_many_arguments)]
 pub async fn create_file_reservations(
@@ -14405,6 +16061,15 @@ async fn create_file_reservations_impl(
             }
         }
 
+        // An exact replay above only reads the original result. New grants and
+        // reacquisitions extend coordination authority, so retirement or
+        // deregistration must be checked inside this write transaction.
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[agent_id], Some(project_id)).await
+        );
+
         let exclusive_filter = if exclusive {
             ""
         } else {
@@ -14493,18 +16158,35 @@ async fn create_file_reservations_impl(
                     // Re-reserving asks for the lease to run at least `ttl`
                     // from now: keep a later expiry, never stack the TTL on
                     // what is left (repeat calls would extend without bound).
-                    row.expires_ts = row.expires_ts.max(now.saturating_add(lease_extension));
+                    let next_expires = row.expires_ts.max(now.saturating_add(lease_extension));
                     // Re-acquisition applies the new request's intent as well
                     // as its TTL. In particular, shared -> exclusive must not
                     // report a successful acquisition that still lets peers
                     // acquire shared leases. The requested mode was checked
                     // against every peer above in this same transaction.
-                    row.exclusive = i64::from(exclusive);
+                    let next_exclusive = i64::from(exclusive);
+                    if row.expires_ts == next_expires
+                        && row.exclusive == next_exclusive
+                        && row.reason == reason
+                    {
+                        out.push(row);
+                        continue;
+                    }
+                    row.revision = match next_reservation_revision(row.revision) {
+                        Ok(revision) => revision,
+                        Err(error) => {
+                            rollback_tx(cx, &tracked).await;
+                            return Outcome::Err(error);
+                        }
+                    };
+                    row.expires_ts = next_expires;
+                    row.exclusive = next_exclusive;
                     row.reason = reason.to_string();
                     let renew_params = [
                         Value::BigInt(row.expires_ts),
                         Value::BigInt(row.exclusive),
                         Value::Text(row.reason.clone()),
+                        Value::BigInt(row.revision),
                         Value::BigInt(id),
                     ];
                     try_in_tx!(
@@ -14515,7 +16197,7 @@ async fn create_file_reservations_impl(
                                 cx,
                                 &tracked,
                                 "UPDATE file_reservations \
-                                 SET expires_ts = ?, \"exclusive\" = ?, reason = ? WHERE id = ?",
+                                 SET expires_ts = ?, \"exclusive\" = ?, reason = ?, revision = ? WHERE id = ?",
                                 &renew_params,
                             )
                             .await
@@ -14536,13 +16218,14 @@ async fn create_file_reservations_impl(
                 created_ts: now,
                 expires_ts: expires,
                 released_ts: None,
+                revision: 1,
             };
 
             // Insert the row explicitly so this critical coordination path does not
             // depend on macro-generated SQL shape.
             let insert_sql = "INSERT INTO file_reservations \
-                (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL)";
+                (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts, revision) \
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1)";
             let insert_params = [
                 Value::BigInt(row.project_id),
                 Value::BigInt(row.agent_id),
@@ -14589,6 +16272,14 @@ async fn create_file_reservations_impl(
             out.push(row);
         }
 
+        if !out.is_empty() {
+            try_in_tx!(
+                cx,
+                &tracked,
+                record_reservation_activity_in_tx(cx, &tracked, project_id, agent_id, now).await
+            );
+        }
+
         // Record the idempotency key + serialized reservation rows in the SAME
         // transaction as the inserts, so a crash cannot split the key from the
         // leases (which would let a retry create a duplicate reservation set).
@@ -14619,6 +16310,9 @@ async fn create_file_reservations_impl(
         }
 
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        if !out.is_empty() {
+            invalidate_reservation_holder_cache(pool, agent_id);
+        }
         Outcome::Ok(IdempotentOutcome::Fresh(out))
     })
     .await
@@ -14626,8 +16320,8 @@ async fn create_file_reservations_impl(
 
 /// Get active file reservations for a project.
 ///
-/// Uses `BEGIN IMMEDIATE` to acquire a fresh WAL snapshot, ensuring the
-/// caller always sees the latest committed reservation state.  Without an
+/// Uses an explicit deferred transaction to acquire a fresh committed WAL
+/// snapshot without competing for the writer lock. Without an
 /// explicit transaction the pooled connection may re-use a stale read
 /// snapshot which causes phantom conflicts after release (Bug #85) and
 /// missed conflicts before insert (Bug #86).
@@ -14637,15 +16331,35 @@ pub async fn get_active_reservations(
     project_id: i64,
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
     run_read_with_mvcc_retry(cx, "get_active_reservations", || {
-        get_active_reservations_once(cx, pool, project_id)
+        get_active_reservations_once(cx, pool, project_id, None)
     })
     .await
 }
 
+/// Read one holder's active leases from a fresh committed snapshot.
+///
+/// Automatic intervention must never materialize every holder in a project.
+/// Candidate rows and raw payload bytes are bounded before materialization;
+/// release-ledger lookups are limited to those candidates. A holder above the
+/// snapshot bounds fails closed instead of releasing a silently truncated subset.
+pub async fn get_active_reservations_for_agent(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+) -> Outcome<Vec<FileReservationRow>, DbError> {
+    run_read_with_mvcc_retry(cx, "get_active_reservations_for_agent", || {
+        get_active_reservations_once(cx, pool, project_id, Some(agent_id))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
 async fn get_active_reservations_once(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
+    agent_id: Option<i64>,
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
     let now = now_micros();
     let candidate_predicate = active_reservation_candidate_predicate_for("fr");
@@ -14659,8 +16373,7 @@ async fn get_active_reservations_once(
 
     let tracked = tracked(&*conn);
 
-    // Force a fresh WAL snapshot so we never read stale reservation state.
-    // On query-only pools this degrades to a deferred BEGIN.
+    // Observe candidates and the release ledger in one fresh committed snapshot.
     try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
 
     // GH#180: fetch candidate active rows with the cheap `released_ts` predicate
@@ -14670,17 +16383,87 @@ async fn get_active_reservations_once(
     // a ~24s daemon-dispatch query on a 30k-row store, while producing identical
     // results. Survivors are (by definition) absent from the release ledger, so
     // their authoritative `released_ts` is `fr.released_ts`.
-    let candidate_sql = format!(
+    let mut candidate_sql = format!(
         "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
-                fr.created_ts, fr.expires_ts, fr.released_ts AS released_ts \
+                fr.created_ts, fr.expires_ts, fr.released_ts AS released_ts, fr.revision \
          FROM file_reservations fr \
          WHERE fr.project_id = ? AND {candidate_predicate} AND fr.expires_ts > ?"
     );
-    let candidate_params = [Value::BigInt(project_id), Value::BigInt(now)];
+    let mut candidate_params = vec![Value::BigInt(project_id), Value::BigInt(now)];
+    if let Some(agent_id) = agent_id {
+        candidate_sql.push_str(" AND fr.agent_id = ? LIMIT ?");
+        candidate_params.push(Value::BigInt(agent_id));
+        candidate_params.push(Value::BigInt(
+            i64::try_from(FILE_RESERVATION_SNAPSHOT_MAX_ROWS + 1).unwrap_or(i64::MAX),
+        ));
+        // Check the same snapshot before copying any potentially large reason
+        // or path into Rust. Count alone cannot bound one oversized row. All
+        // projected columns count, including malformed text in numeric fields.
+        // Legacy ledger-only releases may conservatively consume this candidate
+        // budget; incomplete evidence must never authorize a truncated release.
+        let bounds_sql = format!(
+            "SELECT COUNT(*) AS row_count, COALESCE(SUM(\
+             COALESCE(length(CAST(fr.id AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.project_id AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.agent_id AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.path_pattern AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.\"exclusive\" AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.reason AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.created_ts AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.expires_ts AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
+             COALESCE(length(CAST(fr.revision AS BLOB)), 0)), 0) AS raw_bytes \
+             FROM file_reservations fr \
+             WHERE fr.project_id = ? AND {candidate_predicate} AND fr.expires_ts > ? AND fr.agent_id = ?"
+        );
+        let bounds = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_query(cx, &tracked, &bounds_sql, &candidate_params[..3]).await)
+        );
+        let decoded = bounds
+            .first()
+            .ok_or_else(|| {
+                DbError::Internal("missing holder reservation snapshot bounds".to_string())
+            })
+            .and_then(|row| {
+                let count = row
+                    .get_named::<i64>("row_count")
+                    .map_err(|e| map_sql_error(&e))?;
+                let bytes = row
+                    .get_named::<i64>("raw_bytes")
+                    .map_err(|e| map_sql_error(&e))?;
+                Ok((count, bytes))
+            });
+        let (count, bytes) = match decoded {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        };
+        if !usize::try_from(count).is_ok_and(|count| count <= FILE_RESERVATION_SNAPSHOT_MAX_ROWS)
+            || !usize::try_from(bytes)
+                .is_ok_and(|bytes| bytes <= FILE_RESERVATION_SNAPSHOT_MAX_BYTES)
+        {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::invalid(
+                "reservations",
+                "holder active reservation snapshot exceeds its row or byte bound",
+            ));
+        }
+    }
 
     let mut candidates =
         match map_sql_outcome(traw_query(cx, &tracked, &candidate_sql, &candidate_params).await) {
             Outcome::Ok(rows) => {
+                if agent_id.is_some() && rows.len() > FILE_RESERVATION_SNAPSHOT_MAX_ROWS {
+                    rollback_tx(cx, &tracked).await;
+                    return Outcome::Err(DbError::invalid(
+                        "reservations",
+                        "holder active reservation snapshot exceeds its row bound",
+                    ));
+                }
                 let mut out = Vec::with_capacity(rows.len());
                 for row in rows {
                     match decode_file_reservation_row(&row) {
@@ -14707,7 +16490,39 @@ async fn get_active_reservations_once(
             }
         };
 
-    let released_ids =
+    let released_ids = if agent_id.is_some() {
+        // The automatic path is bounded by this holder, not all historical
+        // releases in the mailbox. Query primary-key membership in chunks to
+        // retain the separate-ledger optimization without an unbounded scan.
+        let mut set = std::collections::HashSet::new();
+        for chunk in candidates.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let params: Vec<Value> = chunk
+                .iter()
+                .filter_map(|row| row.id.map(Value::BigInt))
+                .collect();
+            if params.is_empty() {
+                continue;
+            }
+            let placeholders = vec!["?"; params.len()].join(",");
+            let sql =
+                format!("{RELEASED_RESERVATION_IDS_SQL} WHERE reservation_id IN ({placeholders})");
+            let rows = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await)
+            );
+            for row in &rows {
+                let Some(id) = row.get(0).and_then(value_as_i64) else {
+                    rollback_tx(cx, &tracked).await;
+                    return Outcome::Err(DbError::Internal(
+                        "invalid holder reservation release-ledger identity".to_string(),
+                    ));
+                };
+                set.insert(id);
+            }
+        }
+        set
+    } else {
         match map_sql_outcome(traw_query(cx, &tracked, RELEASED_RESERVATION_IDS_SQL, &[]).await) {
             Outcome::Ok(rows) => {
                 let mut set = std::collections::HashSet::with_capacity(rows.len());
@@ -14730,12 +16545,12 @@ async fn get_active_reservations_once(
                 rollback_tx(cx, &tracked).await;
                 return Outcome::Panicked(p);
             }
-        };
+        }
+    };
 
     candidates.retain(|row| row.id.is_none_or(|id| !released_ids.contains(&id)));
 
-    // Commit the read-only IMMEDIATE tx to release the write lock promptly.
-    try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+    try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
     Outcome::Ok(candidates)
 }
 
@@ -14778,13 +16593,12 @@ async fn list_released_unexpired_reservations_once(
 
     let tracked = tracked(&*conn);
 
-    // Force a fresh WAL snapshot so we never read stale reservation state.
-    // On query-only pools this degrades to a deferred BEGIN.
+    // Observe candidates and the release ledger in one fresh committed snapshot.
     try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
 
     let candidate_sql = "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, \
                 fr.\"exclusive\", fr.reason, fr.created_ts, fr.expires_ts, \
-                fr.released_ts AS released_ts \
+                fr.released_ts AS released_ts, fr.revision \
          FROM file_reservations fr \
          WHERE fr.project_id = ? AND fr.expires_ts > ?";
     let candidate_params = [Value::BigInt(project_id), Value::BigInt(now)];
@@ -14856,8 +16670,7 @@ async fn list_released_unexpired_reservations_once(
         }
     };
 
-    // Commit the read-only IMMEDIATE tx to release the write lock promptly.
-    try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+    try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
 
     for row in &mut candidates {
         if row.released_ts.is_none_or(|ts| ts <= 0)
@@ -14894,6 +16707,39 @@ struct ReleaseReservationScope {
     project_id: i64,
     agent_id: i64,
     created_at_or_before: Option<i64>,
+    agent_last_active_at_or_before: Option<i64>,
+}
+
+/// Database evidence captured before a stale-reservation filesystem/git probe.
+///
+/// Cleanup must carry the observed lease and activity through to the release
+/// transaction. An ID alone cannot authorize revocation after a renewal,
+/// reacquisition, heartbeat, or mail action commits during the probe.
+#[derive(Debug, Clone)]
+pub struct StaleReservationCandidate {
+    pub reservation: FileReservationRow,
+    pub agent_last_active_ts: i64,
+    pub last_mail_activity_ts: Option<i64>,
+}
+
+struct StaleReservationReleaseGuard<'a> {
+    candidates: HashMap<i64, &'a StaleReservationCandidate>,
+    observed_at: i64,
+    inactivity_us: i64,
+    grace_us: i64,
+    respect_reaper_exemption: bool,
+    request_live: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+fn stale_release_request_cancellation(
+    cx: &Cx,
+    guard: Option<&StaleReservationReleaseGuard<'_>>,
+) -> Option<CancelReason> {
+    let request_live = guard?.request_live?;
+    (!request_live()).then(|| {
+        cx.cancel_reason()
+            .unwrap_or_else(|| CancelReason::user("reservation release request is no longer live"))
+    })
 }
 
 fn release_reservation_chunk_plan(
@@ -15022,8 +16868,7 @@ pub fn release_reservations<'a>(
 ///
 /// The final write transaction rechecks the owner and cutoff: candidate IDs
 /// selected before a concurrent replacement are never sufficient authority.
-/// `None` retains the ordinary direct-release behavior.
-#[allow(clippy::too_many_lines, clippy::must_use_candidate)]
+#[allow(clippy::must_use_candidate)]
 pub fn release_reservations_with_created_cutoff<'a>(
     cx: &'a Cx,
     pool: &'a DbPool,
@@ -15032,6 +16877,41 @@ pub fn release_reservations_with_created_cutoff<'a>(
     paths: Option<&'a [&'a str]>,
     reservation_ids: Option<&'a [i64]>,
     created_at_or_before: Option<i64>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Outcome<Vec<FileReservationRow>, DbError>> + Send + 'a>,
+> {
+    release_reservations_with_replay_cutoffs(
+        cx,
+        pool,
+        project_id,
+        agent_id,
+        paths,
+        reservation_ids,
+        created_at_or_before,
+        None,
+    )
+}
+
+/// Release reservations with creation and optional holder-activity cutoffs.
+///
+/// Broad durable intents carry an activity cutoff: a revived holder may have
+/// renewed old leases in place, without changing their creation times. Both
+/// cutoffs are rechecked inside the final write transaction on every retry.
+/// Direct and explicitly scoped releases pass no activity cutoff.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::must_use_candidate
+)]
+pub fn release_reservations_with_replay_cutoffs<'a>(
+    cx: &'a Cx,
+    pool: &'a DbPool,
+    project_id: i64,
+    agent_id: i64,
+    paths: Option<&'a [&'a str]>,
+    reservation_ids: Option<&'a [i64]>,
+    created_at_or_before: Option<i64>,
+    agent_last_active_at_or_before: Option<i64>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Outcome<Vec<FileReservationRow>, DbError>> + Send + 'a>,
 > {
@@ -15048,7 +16928,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
                 ReleaseReservationChunkTarget::ReservationIds => {
                     if let Some(ids) = reservation_ids {
                         for chunk in ids.chunks(chunk_size) {
-                            let rows = match release_reservations_with_created_cutoff(
+                            let rows = match release_reservations_with_replay_cutoffs(
                                 cx,
                                 pool,
                                 project_id,
@@ -15056,6 +16936,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
                                 paths,
                                 Some(chunk),
                                 created_at_or_before,
+                                agent_last_active_at_or_before,
                             )
                             .await
                             {
@@ -15071,7 +16952,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
                 ReleaseReservationChunkTarget::Paths => {
                     if let Some(pats) = paths {
                         for chunk in pats.chunks(chunk_size) {
-                            let rows = match release_reservations_with_created_cutoff(
+                            let rows = match release_reservations_with_replay_cutoffs(
                                 cx,
                                 pool,
                                 project_id,
@@ -15079,6 +16960,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
                                 Some(chunk),
                                 reservation_ids,
                                 created_at_or_before,
+                                agent_last_active_at_or_before,
                             )
                             .await
                             {
@@ -15195,6 +17077,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
             project_id,
             agent_id,
             created_at_or_before,
+            agent_last_active_at_or_before,
         };
         let released_markers = match release_reservations_by_ids_with_constraints(
             cx,
@@ -15202,6 +17085,7 @@ pub fn release_reservations_with_created_cutoff<'a>(
             &target_ids,
             ReleaseReservationExpiryConstraint::Any,
             Some(scope),
+            None,
         )
         .await
         {
@@ -15227,38 +17111,90 @@ async fn release_reservations_by_ids_matching_expiry(
         .map_or(ReleaseReservationExpiryConstraint::Any, |cutoff| {
             ReleaseReservationExpiryConstraint::OnOrBefore(cutoff)
         });
-    release_reservations_by_ids_with_constraints(cx, pool, ids, expiry_constraint, None).await
+    release_reservations_by_ids_with_constraints(cx, pool, ids, expiry_constraint, None, None).await
 }
 
 /// Internal release primitive that supports exact-match and cutoff-based
 /// expiry guards, plus transaction-time ownership/creation checks for scoped
-/// releases and durable release replay.
+/// releases, durable release replay, and stale-cleanup evidence.
+#[allow(clippy::too_many_lines)]
 async fn release_reservations_by_ids_with_constraints(
     cx: &Cx,
     pool: &DbPool,
     ids: &[i64],
     expiry_constraint: ReleaseReservationExpiryConstraint,
     scope: Option<ReleaseReservationScope>,
+    stale_guard: Option<&StaleReservationReleaseGuard<'_>>,
 ) -> Outcome<Vec<ReleasedReservationMarker>, DbError> {
+    if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+        return Outcome::Cancelled(reason);
+    }
     if ids.is_empty() {
         return Outcome::Ok(Vec::new());
     }
 
     run_with_mvcc_retry(cx, "release_reservations_by_ids", || async {
+        // Request-local cancellation and deadlines need not cancel the ambient
+        // Cx. Recheck every attempt instead of inheriting earlier permission.
+        if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+            return Outcome::Cancelled(reason);
+        }
         let conn = match acquire_conn(cx, pool).await {
             Outcome::Ok(c) => c,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
+        if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+            return Outcome::Cancelled(reason);
+        }
         let tracked = tracked(&*conn);
         // The release ledger is part of the schema (base schema and migration
         // v14), and every active-reservation read already depends on it, so
         // the release transaction runs no DDL of its own.
         try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
+        if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Cancelled(reason);
+        }
+
+        if let Some(scope) = scope
+            && let Some(cutoff) = scope.agent_last_active_at_or_before
+        {
+            // A broad degraded closeout belongs to the session that queued it.
+            // Recheck durable activity after checkout and on every retry, in
+            // the same writer transaction as the release ledger updates. The
+            // tool/worker's earlier agent row cannot authorize later revocation.
+            let holder = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(
+                        cx,
+                        &tracked,
+                        "SELECT 1 FROM agents WHERE id = ? AND project_id = ? \
+                         AND last_active_ts <= ? LIMIT 1",
+                        &[
+                            Value::BigInt(scope.agent_id),
+                            Value::BigInt(scope.project_id),
+                            Value::BigInt(cutoff),
+                        ],
+                    )
+                    .await,
+                )
+            );
+            if holder.is_empty() {
+                try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+                return Outcome::Ok(Vec::new());
+            }
+        }
 
         let mut release_marker = now_micros();
         let mut released = Vec::with_capacity(ids.len());
+        // Every check in one attempt shares the same transaction snapshot.
+        // Repeated paths for one holder need not rescan that holder's mail.
+        // This cache is recreated on every retry, never carried across commits.
+        let mut stale_activity_cache = HashMap::new();
 
         // Build the eligibility check: active reservation not already released.
         // ACTIVE_RESERVATION_PREDICATE already includes the release-ledger
@@ -15281,6 +17217,12 @@ async fn release_reservations_by_ids_with_constraints(
             if scope.created_at_or_before.is_some() {
                 check_sql.push_str(" AND created_ts <= ?");
             }
+        }
+        if stale_guard.is_some() {
+            check_sql.push_str(
+                " AND project_id = ? AND agent_id = ? AND path_pattern = ? \
+                 AND \"exclusive\" = ? AND reason = ? AND created_ts = ? AND expires_ts = ? AND revision = ?",
+            );
         }
         check_sql.push_str(" LIMIT 1");
 
@@ -15311,6 +17253,27 @@ async fn release_reservations_by_ids_with_constraints(
                     check_params.push(Value::BigInt(cutoff));
                 }
             }
+            let stale_candidate = if let Some(guard) = stale_guard {
+                let Some(candidate) = guard.candidates.get(id).copied() else {
+                    // A stale release without its original evidence is never
+                    // an ordinary unconditional release.
+                    continue;
+                };
+                let observed = &candidate.reservation;
+                check_params.extend([
+                    Value::BigInt(observed.project_id),
+                    Value::BigInt(observed.agent_id),
+                    Value::Text(observed.path_pattern.clone()),
+                    Value::BigInt(observed.exclusive),
+                    Value::Text(observed.reason.clone()),
+                    Value::BigInt(observed.created_ts),
+                    Value::BigInt(observed.expires_ts),
+                    Value::BigInt(observed.revision),
+                ]);
+                Some((guard, candidate))
+            } else {
+                None
+            };
             let eligible_rows = try_in_tx!(
                 cx,
                 &tracked,
@@ -15318,6 +17281,35 @@ async fn release_reservations_by_ids_with_constraints(
             );
             if eligible_rows.is_empty() {
                 continue;
+            }
+            if let Some((guard, candidate)) = stale_candidate {
+                let activity_key = (
+                    candidate.reservation.agent_id,
+                    candidate.agent_last_active_ts,
+                    candidate.last_mail_activity_ts,
+                );
+                let activity_matches = if let Some(matches) = stale_activity_cache.get(&activity_key) {
+                    *matches
+                } else {
+                    let matches = try_in_tx!(
+                        cx,
+                        &tracked,
+                        stale_reservation_activity_still_matches(cx, &tracked, candidate, guard)
+                            .await
+                    );
+                    stale_activity_cache.insert(activity_key, matches);
+                    matches
+                };
+                if !activity_matches {
+                    continue;
+                }
+            }
+
+            // Activity/lease reads can also yield after writer admission.
+            // Cancellation rolls back this whole batch, including earlier IDs.
+            if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Cancelled(reason);
             }
 
             // Step 2: Update the base reservation row first.
@@ -15343,10 +17335,256 @@ async fn release_reservations_by_ids_with_constraints(
             });
         }
 
+        #[cfg(test)]
+        if stale_guard.is_some()
+            && let Some(hook) = BEFORE_STALE_RELEASE_COMMIT.with_borrow_mut(Option::take)
+        {
+            hook(tracked.inner);
+        }
+        if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Cancelled(reason);
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         Outcome::Ok(released)
     })
     .await
+}
+
+/// Revalidate only database evidence while holding the release transaction.
+/// Filesystem and git probes belong outside the writer lock; their negative
+/// observations do not authorize ignoring later committed database activity.
+async fn stale_reservation_activity_still_matches(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    candidate: &StaleReservationCandidate,
+    guard: &StaleReservationReleaseGuard<'_>,
+) -> Outcome<bool, DbError> {
+    let agent_rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT project_id, last_active_ts, reaper_exempt FROM agents WHERE id = ?",
+            &[Value::BigInt(candidate.reservation.agent_id)],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let Some(agent) = agent_rows.first() else {
+        return Outcome::Ok(false);
+    };
+    let decode = || -> std::result::Result<(i64, i64, i64), DbError> {
+        Ok((
+            agent
+                .get_named("project_id")
+                .map_err(|e| map_sql_error(&e))?,
+            agent
+                .get_named("last_active_ts")
+                .map_err(|e| map_sql_error(&e))?,
+            agent
+                .get_named("reaper_exempt")
+                .map_err(|e| map_sql_error(&e))?,
+        ))
+    };
+    let (project_id, last_active_ts, reaper_exempt) = match decode() {
+        Ok(values) => values,
+        Err(error) => return Outcome::Err(error),
+    };
+    if project_id != candidate.reservation.project_id
+        || (guard.respect_reaper_exemption && reaper_exempt != 0)
+        || last_active_ts != candidate.agent_last_active_ts
+        || guard.observed_at.saturating_sub(last_active_ts) <= guard.inactivity_us
+    {
+        return Outcome::Ok(false);
+    }
+
+    // Reuse this connection: acquiring a second pooled connection here would
+    // deadlock a single-connection pool and would lose the transaction snapshot.
+    match get_agent_last_mail_activity_on_connection(
+        cx,
+        tracked,
+        candidate.reservation.agent_id,
+        project_id,
+    )
+    .await
+    {
+        Outcome::Ok(last_mail) => Outcome::Ok(
+            last_mail == candidate.last_mail_activity_ts
+                && last_mail.is_none_or(|ts| guard.observed_at.saturating_sub(ts) > guard.grace_us),
+        ),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
+}
+
+/// Release stale candidates only while their observed database evidence holds.
+///
+/// Every candidate is checked again inside the authoritative release transaction:
+/// exact lease identity, expiry and intent; the same non-exempt holder and
+/// heartbeat; and unchanged send/read/ack activity. Inactivity is measured against
+/// the original observation time, including on retries. Changed evidence skips
+/// that candidate; unavailable evidence rolls back the entire batch. The returned
+/// IDs are exactly the leases whose base row and release ledger were committed.
+/// This does not make the earlier filesystem/git probes transactional.
+pub async fn release_stale_reservations(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    candidates: &[StaleReservationCandidate],
+    observed_at: i64,
+    inactivity_us: i64,
+    grace_us: i64,
+) -> Outcome<Vec<i64>, DbError> {
+    release_observed_stale_reservations(
+        cx,
+        pool,
+        project_id,
+        candidates,
+        observed_at,
+        inactivity_us,
+        grace_us,
+        true,
+        None,
+    )
+    .await
+}
+
+/// Release stale candidates while the owning request remains live.
+///
+/// The predicate carries request-local cancellation, deadlines or lease scope
+/// that are separate from the ambient [`Cx`]. It is rechecked after checkout,
+/// after writer admission, on retries and before commit. Refusal rolls back the
+/// entire attempt and returns [`Outcome::Cancelled`]. A successful commit is
+/// retained even if the request is cancelled afterward. The predicate must be
+/// cheap and must not acquire another database connection.
+#[allow(clippy::too_many_arguments)]
+pub async fn release_stale_reservations_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    candidates: &[StaleReservationCandidate],
+    observed_at: i64,
+    inactivity_us: i64,
+    grace_us: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<Vec<i64>, DbError> {
+    release_observed_stale_reservations(
+        cx,
+        pool,
+        project_id,
+        candidates,
+        observed_at,
+        inactivity_us,
+        grace_us,
+        true,
+        Some(request_live),
+    )
+    .await
+}
+
+/// Manually force-release an unexpired lease only if its observed inactivity
+/// still holds in the release transaction.
+///
+/// Unlike automatic cleanup, an explicit force-release does not use the
+/// holder's reaper exemption. Exact
+/// lease identity, heartbeat and mail/read/ack evidence remain mandatory.
+pub async fn force_release_stale_reservation(
+    cx: &Cx,
+    pool: &DbPool,
+    candidate: &StaleReservationCandidate,
+    observed_at: i64,
+    inactivity_us: i64,
+    grace_us: i64,
+) -> Outcome<usize, DbError> {
+    match release_observed_stale_reservations(
+        cx,
+        pool,
+        candidate.reservation.project_id,
+        std::slice::from_ref(candidate),
+        observed_at,
+        inactivity_us,
+        grace_us,
+        false,
+        None,
+    )
+    .await
+    {
+        Outcome::Ok(released) => Outcome::Ok(released.len()),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn release_observed_stale_reservations(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    candidates: &[StaleReservationCandidate],
+    observed_at: i64,
+    inactivity_us: i64,
+    grace_us: i64,
+    respect_reaper_exemption: bool,
+    request_live: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Outcome<Vec<i64>, DbError> {
+    if inactivity_us < 0 || grace_us < 0 {
+        return Outcome::Err(DbError::InvalidArgument {
+            field: "stale reservation thresholds",
+            message: "inactivity and activity grace must be nonnegative".to_string(),
+        });
+    }
+    let mut guard = StaleReservationReleaseGuard {
+        candidates: HashMap::with_capacity(candidates.len()),
+        observed_at,
+        inactivity_us,
+        grace_us,
+        respect_reaper_exemption,
+        request_live,
+    };
+    let mut ids = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let observed = &candidate.reservation;
+        let Some(id) = observed.id else {
+            return Outcome::Err(DbError::InvalidArgument {
+                field: "stale reservation candidate",
+                message: "reservation ID is missing".to_string(),
+            });
+        };
+        if observed.project_id != project_id
+            || observed.released_ts.is_some_and(|ts| ts > 0)
+            || observed.expires_ts <= observed_at
+            || guard.candidates.insert(id, candidate).is_some()
+        {
+            return Outcome::Err(DbError::InvalidArgument {
+                field: "stale reservation candidate",
+                message: format!(
+                    "reservation {id} is not a unique active lease in project {project_id}"
+                ),
+            });
+        }
+        ids.push(id);
+    }
+    match release_reservations_by_ids_with_constraints(
+        cx,
+        pool,
+        &ids,
+        ReleaseReservationExpiryConstraint::Any,
+        None,
+        Some(&guard),
+    )
+    .await
+    {
+        Outcome::Ok(markers) => Outcome::Ok(markers.into_iter().map(|marker| marker.id).collect()),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
 }
 
 /// Renew file reservations
@@ -15380,9 +17618,15 @@ pub async fn renew_reservations(
         try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
         let now = now_micros();
 
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[agent_id], Some(project_id)).await
+        );
+
         // Fetch candidate reservations first (so tools can report old/new expiry).
         let mut sql = format!(
-            "SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts \
+            "SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts, revision \
              FROM file_reservations \
              WHERE project_id = ? AND agent_id = ? AND ({ACTIVE_RESERVATION_PREDICATE}) AND expires_ts > ?"
         );
@@ -15429,11 +17673,11 @@ pub async fn renew_reservations(
             Outcome::Ok(rows) => {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in rows {
-                    match FileReservationRow::from_row(&r) {
+                    match decode_file_reservation_row(&r) {
                         Ok(row) => out.push(row),
                         Err(e) => {
                             rollback_tx(cx, &tracked).await;
-                            return Outcome::Err(map_sql_error(&e));
+                            return Outcome::Err(e);
                         }
                     }
                 }
@@ -15454,19 +17698,30 @@ pub async fn renew_reservations(
         };
 
         let update_sql = format!(
-            "UPDATE file_reservations SET expires_ts = ? \
+            "UPDATE file_reservations SET expires_ts = ?, revision = ? \
              WHERE id = ? AND project_id = ? AND agent_id = ? \
-               AND expires_ts = ? AND expires_ts > ? AND ({ACTIVE_RESERVATION_PREDICATE})"
+               AND expires_ts = ? AND revision = ? AND expires_ts > ? AND ({ACTIVE_RESERVATION_PREDICATE})"
         );
         let verify_sql = format!(
-            "SELECT expires_ts FROM file_reservations \
+            "SELECT expires_ts, revision FROM file_reservations \
              WHERE id = ? AND project_id = ? AND agent_id = ? \
                AND ({ACTIVE_RESERVATION_PREDICATE})"
         );
         for row in &mut reservations {
             let old_expires = row.expires_ts;
+            let old_revision = row.revision;
             let base = old_expires.max(now);
             row.expires_ts = base.saturating_add(extend);
+            if row.expires_ts == old_expires {
+                continue;
+            }
+            row.revision = match next_reservation_revision(old_revision) {
+                Ok(revision) => revision,
+                Err(error) => {
+                    rollback_tx(cx, &tracked).await;
+                    return Outcome::Err(error);
+                }
+            };
             let Some(id) = row.id else {
                 rollback_tx(cx, &tracked).await;
                 return Outcome::Err(DbError::Internal(
@@ -15476,10 +17731,12 @@ pub async fn renew_reservations(
 
             let params = [
                 Value::BigInt(row.expires_ts),
+                Value::BigInt(row.revision),
                 Value::BigInt(id),
                 Value::BigInt(project_id),
                 Value::BigInt(agent_id),
                 Value::BigInt(old_expires),
+                Value::BigInt(old_revision),
                 Value::BigInt(now),
             ];
             try_in_tx!(
@@ -15499,15 +17756,28 @@ pub async fn renew_reservations(
                     &[Value::BigInt(id), Value::BigInt(project_id), Value::BigInt(agent_id)],
                 ).await)
             );
-            if stored.first().and_then(row_first_i64) != Some(row.expires_ts) {
+            if stored.first().and_then(row_first_i64) != Some(row.expires_ts)
+                || stored.first().and_then(|row| row.get(1)).and_then(value_as_i64)
+                    != Some(row.revision)
+            {
                 rollback_tx(cx, &tracked).await;
                 return Outcome::Err(DbError::Internal(
-                    "renew_reservations: eligible lease expiry was not stored".to_string(),
+                    "renew_reservations: eligible lease expiry and revision were not stored".to_string(),
                 ));
             }
         }
 
+        if !reservations.is_empty() {
+            try_in_tx!(
+                cx,
+                &tracked,
+                record_reservation_activity_in_tx(cx, &tracked, project_id, agent_id, now).await
+            );
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        if !reservations.is_empty() {
+            invalidate_reservation_holder_cache(pool, agent_id);
+        }
         Outcome::Ok(reservations)
     })
     .await
@@ -15528,6 +17798,388 @@ pub async fn list_file_reservations(
         list_file_reservations_once(cx, pool, project_id, active_only, None, 0, false)
     })
     .await
+}
+
+/// Complete single-message context from the server resource read pool.
+pub async fn message_context_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    id: i64,
+) -> Outcome<crate::message_context::MessageContextSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "message_context_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match crate::message_context::message_context_from_conn(&**conn, project, id, now_micros())
+        {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// Complete conversation context from the server resource read pool.
+pub async fn thread_context_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    thread: &str,
+    limit: usize,
+    since: Option<i64>,
+    include_bodies: bool,
+) -> Outcome<crate::message_context::ThreadContextSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "thread_context_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match crate::message_context::thread_context_from_conn(
+            &**conn,
+            project,
+            thread,
+            limit,
+            since,
+            include_bodies,
+            now_micros(),
+        ) {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// Maximum rows (and holder identities) in one complete reservation snapshot.
+pub const FILE_RESERVATION_SNAPSHOT_MAX_ROWS: usize = 10_000;
+/// Maximum raw string bytes and serialized JSON bytes for the snapshot resource.
+pub const FILE_RESERVATION_SNAPSHOT_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum leases (and holder identities) materialized for a paged snapshot.
+pub const FILE_RESERVATION_PAGED_MAX_ROWS: usize = 100_000;
+/// Maximum raw string bytes materialized for a paged reservation snapshot.
+/// The resource must separately bound serialized pages and retained snapshots.
+pub const FILE_RESERVATION_PAGED_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct FileReservationSnapshotAgent {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+}
+
+/// Project authority, holder identities, and leases observed in one read scope.
+/// Retired identities remain available to resolve historical reservations.
+#[derive(Debug)]
+pub struct FileReservationSnapshot {
+    pub project: ProjectRow,
+    pub agents: Vec<FileReservationSnapshotAgent>,
+    pub reservations: Vec<FileReservationRow>,
+    pub captured_ts: i64,
+    pub active_only: bool,
+}
+
+/// Read the complete bounded reservation set through an already-admitted pool.
+pub async fn file_reservation_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    active_only: bool,
+) -> Outcome<FileReservationSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "file_reservation_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match file_reservation_snapshot_from_conn(&**conn, project, active_only, now_micros()) {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// Materialize a larger bounded reservation set through an admitted pool.
+///
+/// Every page must be served from this owned result: repeating reads with
+/// an offset would lose the snapshot guarantee when leases change between pages.
+pub async fn file_reservation_paged_snapshot(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    active_only: bool,
+) -> Outcome<FileReservationSnapshot, DbError> {
+    run_read_with_mvcc_retry(cx, "file_reservation_paged_snapshot", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match file_reservation_paged_snapshot_from_conn(&**conn, project, active_only, now_micros())
+        {
+            Ok(snapshot) => Outcome::Ok(snapshot),
+            Err(error) => Outcome::Err(error),
+        }
+    })
+    .await
+}
+
+/// A read savepoint keeps preflight bounds, identity, release state, and rows
+/// together even when another connection grants/releases leases concurrently.
+pub fn file_reservation_snapshot_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &ProjectRow,
+    active_only: bool,
+    captured_ts: i64,
+) -> std::result::Result<FileReservationSnapshot, DbError> {
+    file_reservation_snapshot_with_bounds(
+        conn,
+        expected_project,
+        active_only,
+        captured_ts,
+        FILE_RESERVATION_SNAPSHOT_MAX_ROWS,
+        FILE_RESERVATION_SNAPSHOT_MAX_BYTES,
+    )
+}
+
+/// Capture a paged history in the same read scope used for a single snapshot.
+///
+/// The larger raw bounds do not authorize a larger wire response;
+/// callers must retain this immutable result and enforce per-page byte limits.
+pub fn file_reservation_paged_snapshot_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &ProjectRow,
+    active_only: bool,
+    captured_ts: i64,
+) -> std::result::Result<FileReservationSnapshot, DbError> {
+    file_reservation_snapshot_with_bounds(
+        conn,
+        expected_project,
+        active_only,
+        captured_ts,
+        FILE_RESERVATION_PAGED_MAX_ROWS,
+        FILE_RESERVATION_PAGED_MAX_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn file_reservation_snapshot_with_bounds(
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &ProjectRow,
+    active_only: bool,
+    captured_ts: i64,
+    max_rows: usize,
+    max_bytes: usize,
+) -> std::result::Result<FileReservationSnapshot, DbError> {
+    let row_limit = i64::try_from(max_rows)
+        .map_err(|_| DbError::Internal("invalid reservation snapshot row limit".to_string()))?;
+    let byte_limit = i64::try_from(max_bytes)
+        .map_err(|_| DbError::Internal("invalid reservation snapshot byte limit".to_string()))?;
+    let fetch_limit = row_limit
+        .checked_add(1)
+        .ok_or_else(|| DbError::Internal("invalid reservation snapshot row limit".to_string()))?;
+    let limit_error = || {
+        let bytes = if max_bytes.is_multiple_of(1024 * 1024) {
+            format!("{} MiB", max_bytes / (1024 * 1024))
+        } else {
+            format!("{max_bytes} bytes")
+        };
+        let guidance = if max_rows == FILE_RESERVATION_SNAPSHOT_MAX_ROWS
+            && max_bytes == FILE_RESERVATION_SNAPSHOT_MAX_BYTES
+        {
+            "narrow to active_only=true or use a bounded paged snapshot"
+        } else {
+            "narrow to active_only=true"
+        };
+        DbError::invalid(
+            "snapshot_limit",
+            format!(
+                "complete reservation snapshot exceeds the {max_rows}-row or {bytes} limit; {guidance}"
+            ),
+        )
+    };
+    crate::sync::with_read_snapshot(conn, || {
+        let project_id = expected_project.id.ok_or_else(|| {
+            DbError::invalid("project", "reservation snapshot requires a stored project")
+        })?;
+        let query = |sql: &str, params: &[Value]| {
+            conn.query_sync(sql, params)
+                .map_err(|error| map_sql_error(&error))
+        };
+        let project_params = [Value::BigInt(project_id)];
+        let predicate = if active_only {
+            format!(
+                " AND {} AND fr.expires_ts > ?",
+                active_reservation_predicate_for("fr")
+            )
+        } else {
+            String::new()
+        };
+        let mut reservation_params = vec![Value::BigInt(project_id)];
+        if active_only {
+            reservation_params.push(Value::BigInt(captured_ts));
+        }
+        // Preflight before materializing ANY project strings or lease bodies.
+        // COUNT alone does not bound a single pathological path/reason/name.
+        let reservation_bounds = query(
+            &format!(
+                "SELECT COUNT(*) AS row_count, COALESCE(SUM(\
+                COALESCE(length(CAST(fr.path_pattern AS BLOB)), 0) + COALESCE(length(CAST(fr.reason AS BLOB)), 0) + \
+                COALESCE(length(CAST(fr.revision AS BLOB)), 0)), 0) AS raw_bytes \
+                FROM file_reservations fr WHERE fr.project_id = ?{predicate}"
+            ),
+            &reservation_params,
+        )?;
+        let agent_bounds = query(
+            "SELECT COUNT(*) AS row_count, COALESCE(SUM(length(CAST(name AS BLOB))), 0) AS raw_bytes \
+             FROM agents WHERE project_id = ?",
+            &project_params,
+        )?;
+        let project_bounds = query(
+            "SELECT COUNT(*) AS row_count, COALESCE(SUM(COALESCE(length(CAST(slug AS BLOB)), 0) + \
+             COALESCE(length(CAST(human_key AS BLOB)), 0)), 0) AS raw_bytes FROM projects WHERE id = ?",
+            &project_params,
+        )?;
+        let mut raw_bytes = 0_i64;
+        let mut expected_counts = Vec::with_capacity(3);
+        for bounds in [&reservation_bounds, &agent_bounds, &project_bounds] {
+            let row = bounds.first().ok_or_else(|| {
+                DbError::Internal("missing reservation snapshot bounds".to_string())
+            })?;
+            let count = row
+                .get_named::<i64>("row_count")
+                .map_err(|error| map_sql_error(&error))?;
+            let bytes = row
+                .get_named::<i64>("raw_bytes")
+                .map_err(|error| map_sql_error(&error))?;
+            if count < 0 || bytes < 0 {
+                return Err(DbError::Internal(
+                    "invalid reservation snapshot bounds".to_string(),
+                ));
+            }
+            raw_bytes = raw_bytes.checked_add(bytes).ok_or_else(limit_error)?;
+            if count > row_limit || raw_bytes > byte_limit {
+                return Err(limit_error());
+            }
+            expected_counts.push(
+                usize::try_from(count)
+                    .map_err(|_| DbError::Internal("invalid snapshot count".to_string()))?,
+            );
+        }
+        let projects = query(
+            "SELECT id, slug, human_key, created_at FROM projects WHERE id = ?",
+            &project_params,
+        )?;
+        let project = projects
+            .first()
+            .ok_or_else(|| DbError::not_found("Project", project_id.to_string()))?;
+        let project = ProjectRow::from_row(project).map_err(|error| map_sql_error(&error))?;
+        if project.id != expected_project.id
+            || project.slug != expected_project.slug
+            || project.human_key != expected_project.human_key
+            || project.created_at != expected_project.created_at
+        {
+            return Err(DbError::invalid(
+                "project",
+                "project identity changed during reservation snapshot",
+            ));
+        }
+        let agents = query(
+            "SELECT id, project_id, name FROM agents WHERE project_id = ? ORDER BY id LIMIT ?",
+            &[Value::BigInt(project_id), Value::BigInt(fetch_limit)],
+        )?
+        .iter()
+        .map(|row| {
+            Ok(FileReservationSnapshotAgent {
+                id: row.get_named("id").map_err(|error| map_sql_error(&error))?,
+                project_id: row
+                    .get_named("project_id")
+                    .map_err(|error| map_sql_error(&error))?,
+                name: row
+                    .get_named("name")
+                    .map_err(|error| map_sql_error(&error))?,
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, DbError>>()?;
+        let released = if active_only {
+            "NULL"
+        } else {
+            // Match the historical resource's sidecar-first legacy timestamp conversion.
+            "COALESCE(rr.released_ts, CASE WHEN fr.released_ts IS NULL THEN NULL \
+             WHEN typeof(fr.released_ts) = 'text' THEN CAST(strftime('%s', fr.released_ts) AS INTEGER) * 1000000 + \
+             CASE WHEN instr(fr.released_ts, '.') > 0 \
+                  THEN CAST(substr(REPLACE(fr.released_ts, 'Z', '') || '000000', instr(fr.released_ts, '.') + 1, 6) AS INTEGER) \
+                  ELSE 0 END ELSE fr.released_ts END)"
+        };
+        let release_join = if active_only {
+            ""
+        } else {
+            " LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id"
+        };
+        reservation_params.push(Value::BigInt(fetch_limit));
+        let rows = query(
+            &format!(
+                "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
+             fr.created_ts, fr.expires_ts, {released} AS released_ts, fr.revision \
+             FROM file_reservations fr{release_join} WHERE fr.project_id = ?{predicate} \
+             ORDER BY fr.created_ts, fr.id LIMIT ?"
+            ),
+            &reservation_params,
+        )?;
+        let reservations = rows
+            .iter()
+            .map(decode_file_reservation_row)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if reservations.len() != expected_counts[0]
+            || agents.len() != expected_counts[1]
+            || projects.len() != 1
+            || expected_counts[2] != 1
+        {
+            return Err(DbError::Internal(
+                "reservation snapshot row count changed or exceeded its bound".to_string(),
+            ));
+        }
+        // Keep the release anti-join out of a holder join: the pinned planner
+        // otherwise rescans the release ledger for every candidate (GH#180).
+        // The initial preflight already bounds all materialized strings; now
+        // bound repeated holder names before the resource clones them per row.
+        let holders: HashMap<_, _> = agents
+            .iter()
+            .map(|agent| (agent.id, agent.name.as_str()))
+            .collect();
+        for row in &reservations {
+            let name = holders
+                .get(&row.agent_id)
+                .filter(|_| row.project_id == project_id)
+                .ok_or_else(|| {
+                    DbError::invalid(
+                        "snapshot",
+                        "reservation holder is missing or belongs to another project",
+                    )
+                })?;
+            raw_bytes = raw_bytes
+                .checked_add(i64::try_from(name.len()).unwrap_or(i64::MAX))
+                .ok_or_else(limit_error)?;
+            if raw_bytes > byte_limit {
+                return Err(limit_error());
+            }
+        }
+        Ok(FileReservationSnapshot {
+            project,
+            agents,
+            reservations,
+            captured_ts,
+            active_only,
+        })
+    })
 }
 
 /// List one deterministically ordered page of file reservations.
@@ -15568,10 +18220,8 @@ async fn list_file_reservations_once(
 
     let tracked = tracked(&*conn);
 
-    // Force a fresh WAL snapshot for active-only reads to avoid stale
-    // reservation state after a release (Bug #85) or concurrent grant.
-    // Falls back to a deferred BEGIN on query-only pools (GH#198 read
-    // surfaces), where BEGIN IMMEDIATE is a readonly-database error.
+    // Pin active rows and the release ledger to one fresh committed snapshot
+    // after a release (Bug #85) or concurrent grant, on either pool mode.
     if active_only {
         try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
     }
@@ -15601,7 +18251,7 @@ async fn list_file_reservations_once(
         (
             format!(
                 "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
-                        fr.created_ts, fr.expires_ts, fr.released_ts AS released_ts \
+                        fr.created_ts, fr.expires_ts, fr.released_ts AS released_ts, fr.revision \
                  FROM file_reservations fr \
                  WHERE fr.project_id = ? AND {candidate_predicate} AND fr.expires_ts > ? ORDER BY {order_by}"
             ),
@@ -15624,7 +18274,7 @@ async fn list_file_reservations_once(
                               ELSE 0 \
                          END \
                      ELSE fr.released_ts \
-                 END) AS released_ts \
+                 END) AS released_ts, fr.revision \
              FROM file_reservations fr \
              LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
              WHERE fr.project_id = ? \
@@ -15728,6 +18378,17 @@ async fn list_file_reservations_once(
                         return Outcome::Err(map_sql_error(&e));
                     }
                 };
+                let revision: i64 = match row.get_named("revision") {
+                    Ok(v) if v >= 0 => v,
+                    _ => {
+                        if active_only {
+                            rollback_tx(cx, &tracked).await;
+                        }
+                        return Outcome::Err(DbError::Internal(
+                            "invalid reservation revision".to_string(),
+                        ));
+                    }
+                };
                 out.push(FileReservationRow {
                     id: Some(id),
                     project_id: proj_id,
@@ -15738,6 +18399,7 @@ async fn list_file_reservations_once(
                     created_ts,
                     expires_ts,
                     released_ts,
+                    revision,
                 });
             }
             Outcome::Ok(out)
@@ -15794,7 +18456,7 @@ async fn list_file_reservations_once(
             };
             rows.retain(|row| row.id.is_none_or(|id| !released_ids.contains(&id)));
         }
-        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
     }
     result
 }
@@ -15828,8 +18490,7 @@ async fn list_unreleased_file_reservations_once(
 
     let tracked = tracked(&*conn);
 
-    // Force a fresh WAL snapshot (same rationale as get_active_reservations).
-    // On query-only pools this degrades to a deferred BEGIN.
+    // Refresh pooled observations without waiting for an unrelated writer.
     try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
 
     let sql = format!(
@@ -15842,7 +18503,7 @@ async fn list_unreleased_file_reservations_once(
                       ELSE 0 \
                  END \
              ELSE released_ts \
-         END AS released_ts \
+         END AS released_ts, revision \
          FROM file_reservations WHERE project_id = ? AND ({ACTIVE_RESERVATION_PREDICATE}) ORDER BY id"
     );
     let params = vec![Value::BigInt(project_id)];
@@ -15915,6 +18576,15 @@ async fn list_unreleased_file_reservations_once(
                         return Outcome::Err(map_sql_error(&e));
                     }
                 };
+                let revision: i64 = match row.get_named("revision") {
+                    Ok(v) if v >= 0 => v,
+                    _ => {
+                        rollback_tx(cx, &tracked).await;
+                        return Outcome::Err(DbError::Internal(
+                            "invalid reservation revision".to_string(),
+                        ));
+                    }
+                };
                 out.push(FileReservationRow {
                     id: Some(id),
                     project_id: proj_id,
@@ -15925,6 +18595,7 @@ async fn list_unreleased_file_reservations_once(
                     created_ts,
                     expires_ts,
                     released_ts,
+                    revision,
                 });
             }
             Outcome::Ok(out)
@@ -15943,7 +18614,7 @@ async fn list_unreleased_file_reservations_once(
         }
     };
 
-    try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+    try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
     result
 }
 
@@ -15980,6 +18651,16 @@ pub async fn request_contact(
 
     let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[from_agent_id], Some(from_project_id)).await
+        );
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[to_agent_id], Some(to_project_id)).await
+        );
 
         // FrankenConnection does not consistently support `ON CONFLICT ... DO UPDATE`.
         // Keep this path portable by doing insert-then-refresh on uniqueness conflict
@@ -16103,6 +18784,65 @@ pub async fn respond_contact(
     accept: bool,
     ttl_seconds: i64,
 ) -> Outcome<(usize, AgentLinkRow), DbError> {
+    respond_contact_with_mode(
+        cx,
+        pool,
+        from_project_id,
+        from_agent_id,
+        to_project_id,
+        to_agent_id,
+        accept,
+        ttl_seconds,
+        ContactResponseMode::Explicit,
+    )
+    .await
+}
+
+/// Automatically approve an existing request without lifting a recipient's
+/// block. The returned row is authoritative: a preserved block has zero
+/// updated rows and retains all of its original metadata.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_contact_unless_blocked(
+    cx: &Cx,
+    pool: &DbPool,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_id: i64,
+    ttl_seconds: i64,
+) -> Outcome<(usize, AgentLinkRow), DbError> {
+    respond_contact_with_mode(
+        cx,
+        pool,
+        from_project_id,
+        from_agent_id,
+        to_project_id,
+        to_agent_id,
+        true,
+        ttl_seconds,
+        ContactResponseMode::Automatic,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum ContactResponseMode {
+    Explicit,
+    Automatic,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn respond_contact_with_mode(
+    cx: &Cx,
+    pool: &DbPool,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_id: i64,
+    accept: bool,
+    ttl_seconds: i64,
+    mode: ContactResponseMode,
+) -> Outcome<(usize, AgentLinkRow), DbError> {
     let now = now_micros();
     let status = if accept { "approved" } else { "blocked" };
     let expires = if ttl_seconds > 0 && accept {
@@ -16121,6 +18861,16 @@ pub async fn respond_contact(
 
         let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[from_agent_id], Some(from_project_id)).await
+        );
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_agents_active_in_tx(cx, &tracked, &[to_agent_id], Some(to_project_id)).await
+        );
 
         let existing_sql = format!(
             "{AGENT_LINK_SELECT_COLUMNS_SQL} \
@@ -16153,10 +18903,6 @@ pub async fn respond_contact(
                 return Outcome::Err(e);
             }
         };
-        row.status = status.to_string();
-        row.updated_ts = now;
-        row.expires_ts = expires;
-
         let Some(link_id) = row.id else {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::invalid(
@@ -16164,6 +18910,20 @@ pub async fn respond_contact(
                 "existing agent_link row has NULL id",
             ));
         };
+        // The macro's earlier request result cannot authorize this update:
+        // the recipient may have blocked the link while approval was queued.
+        // Recheck inside every transaction attempt, after endpoint validation.
+        // An explicit recipient decision retains its ability to lift a block.
+        if matches!(mode, ContactResponseMode::Automatic)
+            && row.status.eq_ignore_ascii_case("blocked")
+        {
+            try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+            return Outcome::Ok((0, row));
+        }
+        row.status = status.to_string();
+        row.updated_ts = now;
+        row.expires_ts = expires;
+
         let update_sql =
             "UPDATE agent_links SET status = ?, updated_ts = ?, expires_ts = ? WHERE id = ?";
         let update_params = [
@@ -16761,6 +19521,7 @@ pub async fn force_release_reservation(
         &[reservation_id],
         expiry_constraint,
         None,
+        None,
     )
     .await
     {
@@ -16778,6 +19539,9 @@ pub async fn force_release_reservation(
 /// - Messages acknowledged by the agent (`ack_ts`)
 /// - Messages read by the agent (`read_ts`)
 ///
+/// Read/ack activity includes the agent's own shared-project mailbox receipts.
+/// An unread delivery by itself is not activity by the recipient.
+///
 /// Returns the maximum of all these timestamps, or `None` if no activity found.
 pub async fn get_agent_last_mail_activity(
     cx: &Cx,
@@ -16793,35 +19557,91 @@ pub async fn get_agent_last_mail_activity(
     };
 
     let tracked = tracked(&*conn);
+    try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+    let last_mail = try_in_tx!(
+        cx,
+        &tracked,
+        get_agent_last_mail_activity_on_connection(cx, &tracked, agent_id, project_id).await
+    );
+    try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+    Outcome::Ok(last_mail)
+}
 
-    // Check messages sent, read, and acked in a single combined query to reduce round-trips
-    let sql = "
-        SELECT MAX(latest_ts) FROM (
-            SELECT MAX(created_ts) as latest_ts FROM messages WHERE sender_id = ? AND project_id = ?
+async fn get_agent_last_mail_activity_on_connection(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_id: i64,
+    project_id: i64,
+) -> Outcome<Option<i64>, DbError> {
+    // Both observations and the authoritative release check use the same
+    // definition of activity. Shared receipts are per-agent actions; another
+    // recipient's receipt or an unread project delivery must not keep a lease.
+    let direct_arms = "
+            SELECT MAX(created_ts) AS latest_ts FROM messages WHERE sender_id = ? AND project_id = ?
             UNION ALL
-            SELECT MAX(MAX(COALESCE(r.read_ts, 0)), MAX(COALESCE(r.ack_ts, 0))) as latest_ts
+            SELECT MAX(MAX(COALESCE(r.read_ts, 0)), MAX(COALESCE(r.ack_ts, 0))) AS latest_ts
             FROM message_recipients r
             JOIN messages m ON m.id = r.message_id
             WHERE r.agent_id = ? AND m.project_id = ?
-        )
     ";
+    let sql = format!(
+        "SELECT MAX(latest_ts) FROM ({direct_arms} \
+         UNION ALL \
+         SELECT MAX(MAX(COALESCE(r.read_ts, 0)), MAX(COALESCE(r.ack_ts, 0))) AS latest_ts \
+         FROM project_mailbox_receipts r \
+         JOIN project_mailbox_deliveries d ON d.message_id = r.message_id \
+         JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
+         WHERE r.agent_id = ? AND d.project_id = ?)"
+    );
     let params = [
         Value::BigInt(agent_id),
         Value::BigInt(project_id),
         Value::BigInt(agent_id),
         Value::BigInt(project_id),
+        Value::BigInt(agent_id),
+        Value::BigInt(project_id),
     ];
-    let max_ts = match map_sql_outcome(traw_query(cx, &tracked, sql, &params).await) {
-        Outcome::Ok(rows) => rows.first().and_then(|r| {
-            r.get(0).and_then(|v| match v {
-                Value::BigInt(n) if *n > 0 => Some(*n),
-                Value::Int(n) if *n > 0 => Some(i64::from(*n)),
-                _ => None,
-            })
-        }),
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    let rows = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => {
+            // Only explicit pre-upgrade absence may omit shared activity.
+            // Retained receipts/deliveries/events or an unreadable schema
+            // invalidate that fallback, even for a different project.
+            if !error
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("no such table:")
+            {
+                return Outcome::Err(error);
+            }
+            if let Err(error) = crate::project_mailbox::allow_absent_shared_schema(
+                tracked.inner,
+                &error.to_string(),
+            ) {
+                return Outcome::Err(error);
+            }
+            let legacy_sql = format!("SELECT MAX(latest_ts) FROM ({direct_arms})");
+            match map_sql_outcome(traw_query(cx, tracked, &legacy_sql, &params[..4]).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
+        }
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let max_ts = match rows.first().and_then(|row| row.get(0)) {
+        Some(Value::Null) => None,
+        Some(Value::BigInt(value)) => (*value > 0).then_some(*value),
+        Some(Value::Int(value)) => (*value > 0).then_some(i64::from(*value)),
+        // Unreadable evidence cannot mean "no activity": cleanup and
+        // force-release use this result to decide whether a lease is live.
+        other => {
+            return Outcome::Err(DbError::Internal(format!(
+                "invalid mail activity timestamp for agent {agent_id} in project {project_id}: {other:?}"
+            )));
+        }
     };
 
     Outcome::Ok(max_ts)
@@ -17147,7 +19967,7 @@ pub async fn get_reservations_by_ids(
         let placeholders = placeholders(chunk.len());
         let sql = format!(
             "SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, \
-                    created_ts, expires_ts, COALESCE(rr.released_ts, fr.released_ts) AS released_ts \
+                    created_ts, expires_ts, COALESCE(rr.released_ts, fr.released_ts) AS released_ts, fr.revision \
              FROM file_reservations fr \
              LEFT JOIN file_reservation_releases rr ON rr.reservation_id = fr.id \
              WHERE fr.id IN ({placeholders})"
@@ -17360,9 +20180,11 @@ pub struct UnackedInboxRow {
 
 /// Fetch ack-required messages for a specific agent that have NOT been acknowledged.
 ///
-/// Returns messages ordered by `created_ts` ascending (oldest first), limited to
-/// `limit` rows. Each row includes the recipient `read_ts` so callers can report
-/// whether the message was at least read even if not acked.
+/// Direct and visible shared-project deliveries share one oldest-first window,
+/// ordered by creation time and message ID and limited to the requested count.
+/// A direct delivery takes precedence over the same message's project delivery,
+/// including its acknowledgement state. Each row carries the viewer's own read
+/// timestamp; this read never creates shared receipts or marks messages read.
 #[allow(clippy::too_many_lines)]
 pub async fn fetch_unacked_for_agent(
     cx: &Cx,
@@ -17384,117 +20206,88 @@ pub async fn fetch_unacked_for_agent(
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
 
-    let sql = format!(
-        "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
+    let direct = format!(
+        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
                   m.importance, m.ack_required, m.created_ts, m.recipients_json, \
                   m.attachments, \
-                  r.kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name, r.read_ts \
+                  r.kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name, r.read_ts, r.ack_ts \
            FROM message_recipients r \
            JOIN messages m ON m.id = r.message_id \
            LEFT JOIN agents s ON s.id = m.sender_id \
            WHERE r.agent_id = ? AND m.project_id = ? \
-             AND m.ack_required = 1 AND r.ack_ts IS NULL \
-           ORDER BY m.created_ts ASC \
-           LIMIT ?"
+             AND m.ack_required = 1 AND r.ack_ts IS NULL"
     );
-
-    let params: Vec<Value> = vec![
+    let visibility = crate::project_mailbox::visible_to_viewer_sql!();
+    let shared = format!(
+        "SELECT m.id AS id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, m.body_md, \
+                m.importance, m.ack_required, m.created_ts, m.recipients_json, m.attachments, \
+                'project' AS kind, COALESCE(s.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name, \
+                pr.read_ts, pr.ack_ts \
+         FROM project_mailbox_deliveries d \
+         JOIN messages m ON m.id = d.message_id \
+         JOIN agents viewer ON viewer.id = ? \
+         LEFT JOIN agents s ON s.id = m.sender_id \
+         LEFT JOIN project_mailbox_receipts pr \
+                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+         WHERE d.project_id = ? AND {visibility} \
+           AND m.ack_required = 1 AND pr.ack_ts IS NULL"
+    );
+    // One statement observes both delivery kinds and their receipts together.
+    // As in the product inbox, render the validated integer limit: the pinned
+    // compound-select executor does not bind LIMIT parameters.
+    let sql =
+        format!("{direct} UNION ALL {shared} ORDER BY created_ts ASC, id ASC LIMIT {limit_i64}");
+    let params = [
         Value::BigInt(agent_id),
         Value::BigInt(project_id),
-        Value::BigInt(limit_i64),
+        Value::BigInt(agent_id),
+        Value::BigInt(project_id),
     ];
-
-    match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
-        Outcome::Ok(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: i64 = match row.get_as(0) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let proj_id: i64 = match row.get_as(1) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let sender_id: i64 = match row.get_as(2) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let thread_id: Option<String> = match row.get_as(3) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let topic: Option<String> = match row.get_as(4) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let subject: String = match row.get_as(5) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let body_md: String = match row.get_as(6) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let importance: String = match row.get_as(7) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let ack_required: i64 = match row.get_as(8) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let created_ts: i64 = match row.get_as(9) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let recipients_json: String = match row.get_as(10) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let attachments: String = match row.get_as(11) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let kind: String = match row.get_as(12) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let sender_name: String = match row.get_as(13) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let read_ts: Option<i64> = match row.get_as(14) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-
-                out.push(UnackedInboxRow {
-                    message: MessageRow {
-                        id: Some(id),
-                        project_id: proj_id,
-                        sender_id,
-                        thread_id,
-                        topic,
-                        subject,
-                        body_md,
-                        importance,
-                        ack_required,
-                        created_ts,
-                        recipients_json,
-                        attachments,
-                    },
-                    kind,
-                    sender_name,
-                    read_ts,
-                });
+    let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error)
+            if crate::project_mailbox::is_missing_project_mailbox_table_error(
+                &error.to_string(),
+            ) =>
+        {
+            // Only a genuinely pre-upgrade mailbox may fall back to direct
+            // mail. Retained shared receipts/events or a broken schema must
+            // never turn pending acknowledgements into an empty success.
+            if let Err(error) =
+                crate::project_mailbox::allow_absent_shared_schema(&**conn, &error.to_string())
+            {
+                return Outcome::Err(error);
             }
-            Outcome::Ok(out)
+            let direct = format!("{direct} ORDER BY m.created_ts ASC, m.id ASC LIMIT ?");
+            let params = [
+                Value::BigInt(agent_id),
+                Value::BigInt(project_id),
+                Value::BigInt(limit_i64),
+            ];
+            match map_sql_outcome(traw_query(cx, &tracked, &direct, &params).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            }
         }
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        match decode_inbox_row_indexed(&row) {
+            Ok(row) => out.push(UnackedInboxRow {
+                message: row.message,
+                kind: row.kind,
+                sender_name: row.sender_name,
+                read_ts: row.read_ts,
+            }),
+            Err(error) => return Outcome::Err(error),
+        }
     }
+    Outcome::Ok(out)
 }
 
 /// Insert a raw agent row without name validation (for ops/system agents).
@@ -17641,22 +20434,19 @@ pub async fn insert_experience(
     let state = row.state;
     let subsystem = row.subsystem;
     let effect_kind = row.effect_kind;
-    let feature_vector_size = experience_feature_vector_size(&row);
-    let project_key = row.project_key.clone().unwrap_or_default();
-
     if let Err(error) = validate_experience_row_for_insert(&row) {
         tracing::warn!(
             requested_experience_id,
             state = %state,
             subsystem = %subsystem,
             effect_kind = %effect_kind,
-            feature_vector_size,
-            project_key,
             error = %error,
             "atc.db.insert_experience rejected invalid row"
         );
         return Outcome::Err(error);
     }
+
+    let feature_vector_size = experience_feature_vector_size(&row);
 
     let started = std::time::Instant::now();
     match append_atc_experience(cx, pool, &row).await {
@@ -17682,7 +20472,6 @@ pub async fn insert_experience(
                 subsystem = %subsystem,
                 effect_kind = %effect_kind,
                 feature_vector_size,
-                project_key,
                 error = %error,
                 "atc.db.insert_experience failed"
             );
@@ -17698,6 +20487,17 @@ pub async fn append_atc_experience(
     pool: &DbPool,
     row: &ExperienceRow,
 ) -> Outcome<ExperienceRow, DbError> {
+    // Production callers use this API directly, bypassing insert_experience.
+    // Validate before pool initialization, feature migration, cloning or JSON
+    // encoding in either backend. Valid duplicate inputs still reselect the
+    // first row without changing it.
+    if let Err(error) = validate_atc_content(
+        "append_atc_experience",
+        Some(row.state),
+        row.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -17883,6 +20683,7 @@ async fn transition_atc_experience_tx(
     ts_micros: i64,
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
 ) -> Outcome<(), DbError> {
     try_in_tx!(cx, tracked, begin_concurrent_tx(cx, tracked).await);
 
@@ -17915,85 +20716,17 @@ async fn transition_atc_experience_tx(
         }
     };
 
-    if experience.state != new_state
-        && let Err(reason) = validate_transition(experience.state, new_state)
-    {
+    if let Err(error) = prepare_atc_experience_transition(
+        &mut experience,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        dispatch_if_planned,
+    ) {
         rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!(
-                "experience {experience_id} cannot transition from {} to {}: {reason}",
-                experience.state, new_state
-            ),
-        ));
+        return Outcome::Err(error);
     }
-
-    if non_execution_reason.is_some() && !new_state.is_non_execution() {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "non_execution_reason",
-            format!(
-                "non_execution_reason is only valid for throttled/suppressed/skipped states, got {new_state}"
-            ),
-        ));
-    }
-    if new_state.is_non_execution()
-        && experience.state != new_state
-        && non_execution_reason.is_none()
-    {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "non_execution_reason",
-            format!("non_execution_reason is required when transitioning to {new_state}"),
-        ));
-    }
-
-    if let Err(reason) = experience.transition_to(new_state) {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} transition failed: {reason}"),
-        ));
-    }
-
-    match new_state {
-        ExperienceState::Planned => {}
-        ExperienceState::Dispatched => {
-            if experience.dispatched_ts_micros.is_none() {
-                experience.dispatched_ts_micros = Some(ts_micros);
-            }
-        }
-        ExperienceState::Executed
-        | ExperienceState::Failed
-        | ExperienceState::Throttled
-        | ExperienceState::Suppressed
-        | ExperienceState::Skipped => {
-            if experience.executed_ts_micros.is_none() {
-                experience.executed_ts_micros = Some(ts_micros);
-            }
-        }
-        ExperienceState::Open => {}
-        ExperienceState::Resolved | ExperienceState::Censored | ExperienceState::Expired => {
-            if experience.resolved_ts_micros.is_none() {
-                experience.resolved_ts_micros = Some(ts_micros);
-            }
-        }
-    }
-
-    if new_state.is_non_execution() {
-        if let Some(reason) = non_execution_reason {
-            experience.non_execution_reason = Some(reason.clone());
-        }
-    } else {
-        experience.non_execution_reason = None;
-    }
-    experience.context = match merge_context_patch(experience.context.take(), context_patch) {
-        Ok(value) => value,
-        Err(error) => {
-            rollback_tx(cx, tracked).await;
-            return Outcome::Err(error);
-        }
-    };
 
     let non_exec_json =
         match encode_json_optional(&experience.non_execution_reason, "non_execution_json") {
@@ -18050,8 +20783,8 @@ async fn transition_atc_experience_tx(
 /// state machine: invalid transitions (e.g., `Resolved → Planned`) return
 /// an error.
 ///
-/// **Idempotent**: Same-state transitions succeed without mutation (the
-/// state machine treats `(S, S)` as a no-op).
+/// **Idempotent lifecycle**: Same-state transitions retain existing timestamps,
+/// while still validating and applying any supplied context/reason amendment.
 ///
 /// # Parameters
 ///
@@ -18072,6 +20805,78 @@ pub async fn transition_atc_experience(
     non_execution_reason: Option<&NonExecutionReason>,
     context_patch: Option<&serde_json::Value>,
 ) -> Outcome<(), DbError> {
+    transition_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        false,
+    )
+    .await
+}
+
+/// Record execution metadata and its lifecycle steps atomically.
+///
+/// A planned experience first advances through Dispatched in memory; its
+/// execution state, timestamps, reason and merged context commit together.
+/// Invalid content leaves even the dispatch timestamp unchanged.
+pub async fn record_atc_execution_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+) -> Outcome<(), DbError> {
+    if !matches!(
+        new_state,
+        ExperienceState::Executed
+            | ExperienceState::Failed
+            | ExperienceState::Throttled
+            | ExperienceState::Suppressed
+            | ExperienceState::Skipped
+    ) {
+        return Outcome::Err(DbError::invalid(
+            "state",
+            "expected an execution result state",
+        ));
+    }
+    transition_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        new_state,
+        ts_micros,
+        non_execution_reason,
+        context_patch,
+        true,
+    )
+    .await
+}
+
+async fn transition_atc_experience_inner(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    new_state: ExperienceState,
+    ts_micros: i64,
+    non_execution_reason: Option<&NonExecutionReason>,
+    context_patch: Option<&serde_json::Value>,
+    dispatch_if_planned: bool,
+) -> Outcome<(), DbError> {
+    // Reject before initializing a sidecar, cloning a reason, or merging JSON.
+    let content_check = non_execution_reason
+        .map_or(Ok(()), NonExecutionReason::validate_content)
+        .and_then(|()| context_patch.map_or(Ok(()), validate_atc_context));
+    if let Err(error) =
+        validate_atc_content("transition_atc_experience", Some(new_state), content_check)
+    {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -18086,6 +20891,7 @@ pub async fn transition_atc_experience(
             ts_micros,
             non_execution_reason,
             context_patch,
+            dispatch_if_planned,
         ) {
             Ok(()) => Outcome::Ok(()),
             Err(error) => Outcome::Err(error),
@@ -18120,6 +20926,7 @@ pub async fn transition_atc_experience(
                 ts_micros,
                 non_execution_reason,
                 context_patch,
+                dispatch_if_planned,
             )
             .await
         })
@@ -18152,6 +20959,7 @@ pub async fn transition_atc_experience(
                             ts_micros,
                             non_execution_reason,
                             context_patch,
+                            dispatch_if_planned,
                         )
                         .await
                     })
@@ -18310,11 +21118,99 @@ pub async fn fetch_message_sent_atc_experience(
     }
 }
 
+/// The durable effect of applying one message acknowledgement/read observation.
+///
+/// Callers must use this receipt, rather than a previously fetched row, when
+/// recording resolution metrics or reporting an acknowledgement upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtcMessageOutcomeUpdate {
+    /// The experience entered Resolved for the first time.
+    Resolved,
+    /// Acknowledgement replaced a resolved read observation.
+    AcknowledgedAfterRead,
+    /// Acknowledgement replaced a resolved overdue observation.
+    AcknowledgedAfterOverdue,
+    /// A replay or lower-priority observation left the row untouched.
+    Unchanged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtcOutcomeResolutionPolicy {
+    OpenOnly,
+    Observed,
+    Message,
+}
+
+impl AtcOutcomeResolutionPolicy {
+    const fn api(self) -> &'static str {
+        match self {
+            Self::OpenOnly => "resolve_atc_experience",
+            Self::Observed => "resolve_atc_observed_outcome",
+            Self::Message => "resolve_atc_message_outcome",
+        }
+    }
+}
+
+/// Decide from the same transaction snapshot that will receive the outcome.
+/// Generic resolvers retain first-resolution-wins; only message feedback can
+/// upgrade read/overdue to acknowledged, and an acknowledged replay is a no-op.
+fn atc_outcome_resolution_update(
+    experience: &ExperienceRow,
+    outcome: &ExperienceOutcome,
+    policy: AtcOutcomeResolutionPolicy,
+) -> std::result::Result<AtcMessageOutcomeUpdate, DbError> {
+    validate_atc_content(
+        policy.api(),
+        Some(experience.state),
+        experience.validate_content_with_outcome(outcome),
+    )?;
+    if policy == AtcOutcomeResolutionPolicy::Message && experience.decision_class != "message_sent"
+    {
+        return Err(DbError::invalid(
+            "decision_class",
+            "message outcome requires a message_sent experience",
+        ));
+    }
+
+    match experience.state {
+        ExperienceState::Open => Ok(AtcMessageOutcomeUpdate::Resolved),
+        ExperienceState::Executed if policy != AtcOutcomeResolutionPolicy::OpenOnly => {
+            Ok(AtcMessageOutcomeUpdate::Resolved)
+        }
+        ExperienceState::Resolved => {
+            if policy == AtcOutcomeResolutionPolicy::Message
+                && outcome.label == "acknowledged"
+                && let Some(previous) = &experience.outcome
+            {
+                if previous.label.eq_ignore_ascii_case("read") {
+                    return Ok(AtcMessageOutcomeUpdate::AcknowledgedAfterRead);
+                }
+                if previous.label.eq_ignore_ascii_case("ack_overdue") {
+                    return Ok(AtcMessageOutcomeUpdate::AcknowledgedAfterOverdue);
+                }
+            }
+            Ok(AtcMessageOutcomeUpdate::Unchanged)
+        }
+        current_state => Err(DbError::invalid(
+            "state",
+            format!(
+                "experience {} is {current_state}, must be open{} to resolve",
+                experience.experience_id,
+                if policy == AtcOutcomeResolutionPolicy::OpenOnly {
+                    ""
+                } else {
+                    " or executed"
+                },
+            ),
+        )),
+    }
+}
+
 /// Resolve an ATC experience with an observed outcome.
 ///
 /// Transitions the experience from `open` to `resolved` and stores the
-/// outcome data. Callers that still hold an `executed` row must first
-/// promote it to `open` via `transition_atc_experience`. This is the
+/// outcome data. Callers that still hold an `executed` row can use
+/// `resolve_atc_observed_outcome` to promote and resolve atomically. This is the
 /// terminal attribution step for message-driven experiences.
 ///
 /// **Idempotent**: Resolving an already-resolved experience succeeds
@@ -18325,6 +21221,88 @@ pub async fn resolve_atc_experience(
     experience_id: u64,
     outcome: &ExperienceOutcome,
 ) -> Outcome<(), DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::OpenOnly,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Persist an observed outcome atomically, including Executed → Open when needed.
+///
+/// Rejected content cannot leave the lifecycle partially advanced.
+/// Open experiences resolve normally; valid already-resolved replays are no-ops.
+pub async fn resolve_atc_observed_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+) -> Outcome<(), DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::Observed,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Apply `read`, `acknowledged`, or `ack_overdue` to a `message_sent` experience.
+///
+/// The transaction both selects the current row and decides precedence:
+/// Executed/Open resolve, and acknowledged upgrades a resolved read/overdue.
+/// A later read, overdue observation, or duplicate acknowledgement cannot
+/// replace the first acknowledged payload or its timestamp. Other terminal
+/// outcomes retain their original result; non-resolvable states are refused.
+/// Content and aggregate bounds apply before precedence, including no-op
+/// candidates. Returned effects describe committed changes only.
+pub async fn resolve_atc_message_outcome(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+) -> Outcome<AtcMessageOutcomeUpdate, DbError> {
+    resolve_atc_experience_inner(
+        cx,
+        pool,
+        experience_id,
+        outcome,
+        AtcOutcomeResolutionPolicy::Message,
+    )
+    .await
+}
+
+async fn resolve_atc_experience_inner(
+    cx: &Cx,
+    pool: &DbPool,
+    experience_id: u64,
+    outcome: &ExperienceOutcome,
+    policy: AtcOutcomeResolutionPolicy,
+) -> Outcome<AtcMessageOutcomeUpdate, DbError> {
+    if let Err(error) = validate_atc_content(
+        policy.api(),
+        Some(ExperienceState::Resolved),
+        outcome.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
+    if policy == AtcOutcomeResolutionPolicy::Message
+        && !matches!(
+            outcome.label.as_str(),
+            "read" | "acknowledged" | "ack_overdue"
+        )
+    {
+        return Outcome::Err(DbError::invalid(
+            "outcome",
+            "unsupported message outcome label",
+        ));
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -18332,8 +21310,8 @@ pub async fn resolve_atc_experience(
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         }
-        return match resolve_atc_experience_file_backed(pool, experience_id, outcome) {
-            Ok(()) => Outcome::Ok(()),
+        return match resolve_atc_experience_file_backed(pool, experience_id, outcome, policy) {
+            Ok(update) => Outcome::Ok(update),
             Err(error) => Outcome::Err(error),
         };
     }
@@ -18352,74 +21330,64 @@ pub async fn resolve_atc_experience(
         Err(error) => return Outcome::Err(error),
     };
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-
-    // Only update rows that are in `open` state. The state machine
-    // requires Executed → Open before Open → Resolved. The caller
-    // must ensure the Executed → Open transition happens first (e.g.,
-    // via the resolution sweep). A zero-row update is treated as a
-    // follow-up state read so stale callers cannot report false success
-    // for missing or non-open rows.
-    let sql = "UPDATE atc_experiences \
-               SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-               WHERE experience_id = ? AND state = 'open'";
-
-    let params = vec![
-        Value::BigInt(outcome.observed_ts_micros),
-        Value::Text(outcome_json),
-        Value::BigInt(id),
-    ];
-
-    match traw_execute(cx, &tracked, sql, &params).await {
-        Outcome::Ok(rows_affected) => {
-            if rows_affected > 0 {
-                return Outcome::Ok(());
+    run_with_mvcc_retry(cx, policy.api(), || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_query(cx, &tracked, &select_sql, &[Value::BigInt(id)]).await)
+        );
+        let experience = match rows.first().map(decode_atc_experience_row).transpose() {
+            Ok(value) => value,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
             }
-
-            match traw_query(
-                cx,
-                &tracked,
-                "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
-                &[Value::BigInt(id)],
-            )
-            .await
-            {
-                Outcome::Ok(rows) => {
-                    let state = match rows
-                        .first()
-                        .map(|row| {
-                            row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state"))
-                        })
-                        .transpose()
-                    {
-                        Ok(state) => state,
-                        Err(error) => return Outcome::Err(error),
-                    };
-                    match resolve_atc_experience_noop_result(state, experience_id) {
-                        Ok(()) => Outcome::Ok(()),
-                        Err(error) => Outcome::Err(error),
-                    }
-                }
-                Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-                    "failed to inspect experience {experience_id} after resolve no-op: {error}"
-                ))),
-                Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-                Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        };
+        let Some(experience) = experience else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
+        };
+        let update = match atc_outcome_resolution_update(&experience, outcome, policy) {
+            Ok(update) => update,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
             }
+        };
+        if update == AtcMessageOutcomeUpdate::Unchanged {
+            try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+            return Outcome::Ok(update);
         }
-        Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-            "failed to resolve experience {experience_id}: {error}"
-        ))),
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
-    }
+        // The aggregate budget is checked against the same snapshot that is
+        // updated, so concurrent context amendments cannot bypass it.
+        let sql = "UPDATE atc_experiences \
+                   SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
+                   WHERE experience_id = ? AND state = ?";
+        let params = [
+            Value::BigInt(outcome.observed_ts_micros),
+            Value::Text(outcome_json.clone()),
+            Value::BigInt(id),
+            Value::Text(experience.state.to_string()),
+        ];
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+        );
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(update)
+    })
+    .await
 }
 
 /// Overwrite the outcome payload for an already-resolved ATC experience.
@@ -18434,6 +21402,13 @@ pub async fn overwrite_resolved_atc_experience_outcome(
     experience_id: u64,
     outcome: &ExperienceOutcome,
 ) -> Outcome<(), DbError> {
+    if let Err(error) = validate_atc_content(
+        "overwrite_resolved_atc_experience_outcome",
+        Some(ExperienceState::Resolved),
+        outcome.validate_content(),
+    ) {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -18475,6 +21450,8 @@ pub async fn overwrite_resolved_atc_experience_outcome(
     let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
 
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
         let rows = try_in_tx!(
             cx,
             &tracked,
@@ -18482,7 +21459,7 @@ pub async fn overwrite_resolved_atc_experience_outcome(
                 traw_query(
                     cx,
                     &tracked,
-                    "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1",
+                    &select_sql,
                     &[Value::BigInt(id)],
                 )
                 .await,
@@ -18492,14 +21469,14 @@ pub async fn overwrite_resolved_atc_experience_outcome(
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
         };
-        let current_state: ExperienceState =
-            match row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")) {
-                Ok(state) => state,
-                Err(error) => {
-                    rollback_tx(cx, &tracked).await;
-                    return Outcome::Err(error);
-                }
-            };
+        let experience = match decode_atc_experience_row(row) {
+            Ok(value) => value,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        };
+        let current_state = experience.state;
         if current_state != ExperienceState::Resolved {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::invalid(
@@ -18508,6 +21485,14 @@ pub async fn overwrite_resolved_atc_experience_outcome(
                     "experience {experience_id} is {current_state}, must be resolved to overwrite outcome"
                 ),
             ));
+        }
+        if let Err(error) = validate_atc_content(
+            "overwrite_resolved_atc_experience_outcome",
+            Some(current_state),
+            experience.validate_content_with_outcome(outcome),
+        ) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(error);
         }
 
         try_in_tx!(
@@ -18553,6 +21538,15 @@ pub async fn resolve_experience(
     experience_id: u64,
     resolution: &ResolutionKind,
 ) -> Outcome<(), DbError> {
+    if let ResolutionKind::Resolved(outcome) = resolution
+        && let Err(error) = validate_atc_content(
+            "resolve_experience",
+            Some(ExperienceState::Resolved),
+            outcome.validate_content(),
+        )
+    {
+        return Outcome::Err(error);
+    }
     if pool.sqlite_path() != ":memory:" {
         match ensure_file_backed_atc_pool_initialized(cx, pool).await {
             Outcome::Ok(()) => {}
@@ -18575,100 +21569,82 @@ pub async fn resolve_experience(
         }
     };
 
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-
-    let select_sql = "SELECT state FROM atc_experiences WHERE experience_id = ? LIMIT 1";
-    let rows = match traw_query(cx, &tracked, select_sql, &[Value::BigInt(id)]).await {
-        Outcome::Ok(r) => r,
-        Outcome::Err(error) => {
-            return Outcome::Err(DbError::Internal(format!(
-                "resolve_experience select failed: {error}"
-            )));
-        }
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let row = match rows.first() {
-        Some(r) => r,
-        None => {
-            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
-        }
-    };
-
-    let current_state: ExperienceState =
-        match row_text(row, 0, "state").and_then(|raw| parse_enum(raw, "state")) {
-            Ok(s) => s,
-            Err(e) => return Outcome::Err(e),
+    run_with_mvcc_retry(cx, "resolve_experience", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
-
-    let target = resolution.target_state();
-
-    if current_state == target {
-        return Outcome::Ok(());
-    }
-    if current_state.is_terminal() {
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!(
-                "experience {experience_id} already terminal as {current_state}, \
-                 cannot re-resolve as {target}"
-            ),
-        ));
-    }
-    if current_state != ExperienceState::Open {
-        return Outcome::Err(DbError::invalid(
-            "state",
-            format!("experience {experience_id} is {current_state}, must be open to resolve"),
-        ));
-    }
-
-    let (sql, params) = match resolution {
-        ResolutionKind::Resolved(outcome) => {
-            let outcome_json = match encode_json(outcome, "outcome_json") {
-                Ok(v) => v,
-                Err(e) => return Outcome::Err(e),
-            };
-            (
-                "UPDATE atc_experiences \
-                 SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
-                 WHERE experience_id = ?",
-                vec![
-                    Value::BigInt(outcome.observed_ts_micros),
-                    Value::Text(outcome_json),
-                    Value::BigInt(id),
-                ],
-            )
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let select_sql =
+            format!("{ATC_EXPERIENCE_SELECT_COLUMNS_SQL} WHERE experience_id = ? LIMIT 1");
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_query(cx, &tracked, &select_sql, &[Value::BigInt(id)]).await)
+        );
+        let Some(row) = rows.first() else {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::not_found("experience", experience_id.to_string()));
+        };
+        let needs_update = decode_atc_experience_row(row)
+            .and_then(|experience| validate_atc_resolution(&experience, resolution));
+        match needs_update {
+            Ok(true) => {}
+            Ok(false) => {
+                try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+                return Outcome::Ok(());
+            }
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
         }
-        ResolutionKind::Censored { ts_micros } => (
-            "UPDATE atc_experiences \
-             SET state = 'censored', resolved_ts = ? \
-             WHERE experience_id = ?",
-            vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
-        ),
-        ResolutionKind::Expired { ts_micros } => (
-            "UPDATE atc_experiences \
-             SET state = 'expired', resolved_ts = ? \
-             WHERE experience_id = ?",
-            vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
-        ),
-    };
 
-    match traw_execute(cx, &tracked, sql, &params).await {
-        Outcome::Ok(_) => Outcome::Ok(()),
-        Outcome::Err(error) => Outcome::Err(DbError::Internal(format!(
-            "failed to resolve experience {experience_id}: {error}"
-        ))),
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
-    }
+        let (sql, params) = match resolution {
+            ResolutionKind::Resolved(outcome) => {
+                let outcome_json = match encode_json(outcome, "outcome_json") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        rollback_tx(cx, &tracked).await;
+                        return Outcome::Err(error);
+                    }
+                };
+                (
+                    "UPDATE atc_experiences \
+                     SET state = 'resolved', resolved_ts = ?, outcome_json = ? \
+                     WHERE experience_id = ? AND state = 'open'",
+                    vec![
+                        Value::BigInt(outcome.observed_ts_micros),
+                        Value::Text(outcome_json),
+                        Value::BigInt(id),
+                    ],
+                )
+            }
+            ResolutionKind::Censored { ts_micros } => (
+                "UPDATE atc_experiences \
+                 SET state = 'censored', resolved_ts = ? \
+                 WHERE experience_id = ? AND state = 'open'",
+                vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
+            ),
+            ResolutionKind::Expired { ts_micros } => (
+                "UPDATE atc_experiences \
+                 SET state = 'expired', resolved_ts = ? \
+                 WHERE experience_id = ? AND state = 'open'",
+                vec![Value::BigInt(*ts_micros), Value::BigInt(id)],
+            ),
+        };
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+        );
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(())
+    })
+    .await
 }
 
 /// Update rollup statistics for an ATC experience stratum on resolution.
@@ -19329,6 +22305,421 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    #[test]
+    fn reservation_snapshot_is_complete_readonly_and_preserves_retired_holders() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-snapshot")
+                .await.into_result().unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                 VALUES (1, {project_id}, 'RetiredHolder', 'test', 'test', 1, 1, 2); BEGIN"
+            )).unwrap();
+            for id in 1..=300 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     VALUES ({id}, {project_id}, 1, 'src/{id}.rs', 1, 'snapshot', {id}, 1000)"
+                )).unwrap();
+            }
+            conn.execute_raw("INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 450); COMMIT; PRAGMA query_only=ON; BEGIN").unwrap();
+            let active = file_reservation_snapshot_from_conn(&**conn, &project, true, 500).unwrap();
+            assert_eq!(active.reservations.len(), 299);
+            assert_eq!(active.agents[0].name, "RetiredHolder");
+            assert!(active.reservations.iter().all(|row| row.id != Some(1)));
+            let history = file_reservation_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert_eq!(history.reservations.len(), 300);
+            assert_eq!(history.reservations[0].released_ts, Some(450));
+            // The nested read savepoint releases only itself, preserving the
+            // caller's transaction and query-only setting.
+            conn.execute_raw("ROLLBACK; PRAGMA query_only=OFF; BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            let mut rebound = project.clone();
+            rebound.created_at += 1;
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &rebound, false, 500),
+                Err(DbError::InvalidArgument { field: "project", .. })
+            ));
+            conn.execute_raw("INSERT INTO projects (id, slug, human_key, created_at) VALUES (99, 'foreign-snapshot', '/tmp/foreign-snapshot', 1); \
+                INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES (99, 99, 'ForeignHolder', 'test', 'test', 1, 1); \
+                UPDATE file_reservations SET agent_id = 99 WHERE id = 2").unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, false, 500),
+                Err(DbError::InvalidArgument { field: "snapshot", .. })
+            ));
+            assert!(matches!(
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, false, 500),
+                Err(DbError::InvalidArgument { field: "snapshot", .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn reservation_snapshot_bounds_payloads_before_returning_rows() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot_bounds.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-snapshot-bounds")
+                .await.into_result().unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (1, {project_id}, 'BlueLake', 'test', 'test', 1, 1); \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (1, {project_id}, 1, 'src/**', 1, '', 1, 1000)"
+            )).unwrap();
+            conn.execute_sync("UPDATE file_reservations SET reason = ? WHERE id = 1",
+                &[Value::Text("x".repeat(FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1))]).unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, true, 500),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", message })
+                    if message.contains("4 MiB")
+            ));
+            let paged = file_reservation_paged_snapshot_from_conn(&**conn, &project, true, 500).unwrap();
+            assert_eq!(paged.reservations.len(), 1);
+            assert_eq!(paged.reservations[0].reason.len(), FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1);
+            conn.execute_raw("UPDATE file_reservations SET reason = ''; BEGIN").unwrap();
+            for _ in 0..14 {
+                conn.execute_raw(
+                    "INSERT INTO file_reservations (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     SELECT project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts FROM file_reservations"
+                ).unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, true, 500),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", message })
+                    if message.contains("10000-row")
+            ));
+        });
+    }
+
+    #[test]
+    fn reservation_paged_snapshot_reads_more_than_ten_thousand_history_rows() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_paged_snapshot_large.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-paged-large")
+                .await
+                .into_result()
+                .unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let empty =
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert!(empty.reservations.is_empty());
+            assert!(empty.agents.is_empty());
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                 VALUES (1, {project_id}, 'RetiredHolder', 'test', 'test', 1, 1, 2); BEGIN; \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES (1, {project_id}, 1, 'src/**', 1, '', 1, 1000, 400)"
+            )).unwrap();
+            for _ in 0..13 {
+                conn.execute_raw(
+                    "INSERT INTO file_reservations \
+                     (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                     SELECT project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts \
+                     FROM file_reservations"
+                ).unwrap();
+            }
+            conn.execute_raw(
+                "INSERT INTO file_reservations \
+                 (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 SELECT project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts \
+                 FROM file_reservations ORDER BY id LIMIT 1808; \
+                 INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 450); COMMIT"
+            ).unwrap();
+            let at_limit =
+                file_reservation_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert_eq!(at_limit.reservations.len(), FILE_RESERVATION_SNAPSHOT_MAX_ROWS);
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (10001, {project_id}, 1, 'src/active.rs', 1, 'active', 1, 1000); \
+                 PRAGMA query_only=ON; BEGIN"
+            )).unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, false, 500),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            let active =
+                file_reservation_snapshot_from_conn(&**conn, &project, true, 500).unwrap();
+            assert_eq!(active.reservations.len(), 1);
+            assert_eq!(active.reservations[0].id, Some(10001));
+            let history =
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert_eq!(history.reservations.len(), 10_001);
+            assert_eq!(history.agents[0].name, "RetiredHolder");
+            assert_eq!(history.reservations[0].released_ts, Some(450));
+            assert_eq!(history.reservations[1].released_ts, Some(400));
+            assert_eq!(history.reservations[10_000].released_ts, None);
+            for (index, row) in history.reservations.iter().enumerate() {
+                assert_eq!(row.id, Some(i64::try_from(index + 1).unwrap()));
+            }
+            // Nested snapshots must not commit or disable the caller's
+            // read-only transaction, including after a bounds rejection.
+            conn.execute_raw("ROLLBACK; PRAGMA query_only=OFF").unwrap();
+            drop(conn);
+            let pooled = file_reservation_paged_snapshot(&cx, &pool, &project, false)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(pooled.reservations.len(), 10_001);
+        });
+    }
+
+    #[test]
+    fn reservation_snapshot_checks_exact_raw_bytes_and_holder_bounds() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot_exact_bounds.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-exact-bounds")
+                .await
+                .into_result()
+                .unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (1, {project_id}, 'BlueLake', 'test', 'test', 1, 1); \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (1, {project_id}, 1, 'src/**', 1, 'é', 1, 1000)"
+            )).unwrap();
+            let raw_bytes = project.slug.len()
+                + project.human_key.len()
+                + "BlueLake".len() * 2
+                + "src/**".len()
+                + "é".len()
+                + "0".len();
+            let exact = file_reservation_snapshot_with_bounds(
+                &**conn, &project, false, 500, 1, raw_bytes,
+            ).unwrap();
+            assert_eq!(exact.reservations.len(), 1);
+            assert!(matches!(
+                file_reservation_snapshot_with_bounds(
+                    &**conn, &project, false, 500, 1, raw_bytes - 1,
+                ),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            // A byte budget below the unique-string preflight is also rejected
+            // before rows are hydrated, independently of repeated holder names.
+            assert!(matches!(
+                file_reservation_snapshot_with_bounds(
+                    &**conn, &project, false, 500, 1, "é".len(),
+                ),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (2, {project_id}, 'GreenStone', 'test', 'test', 1, 1)"
+            )).unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_with_bounds(
+                    &**conn, &project, false, 500, 1, FILE_RESERVATION_PAGED_MAX_BYTES,
+                ),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            let two_holders = file_reservation_snapshot_with_bounds(
+                &**conn, &project, false, 500, 2, FILE_RESERVATION_PAGED_MAX_BYTES,
+            ).unwrap();
+            assert_eq!(two_holders.agents.len(), 2);
+        });
+    }
+
+    #[test]
+    fn reservation_paged_snapshot_retains_capture_after_concurrent_writes() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_paged_snapshot_writes.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-paged-writes")
+                .await
+                .into_result()
+                .unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (1, {project_id}, 'BlueLake', 'test', 'test', 1, 1); \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) VALUES \
+                 (1, {project_id}, 1, 'src/released.rs', 1, '', 10, 1000), \
+                 (2, {project_id}, 1, 'src/renewed.rs', 1, '', 10, 600), \
+                 (3, {project_id}, 1, 'src/earlier.rs', 1, '', 5, 1000); \
+                 PRAGMA query_only=ON"
+            )).unwrap();
+            let captured =
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, false, 500).unwrap();
+            assert_eq!(
+                captured.reservations.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![Some(3), Some(1), Some(2)]
+            );
+            let writer = crate::DbConn::open_file(pool.sqlite_path()).unwrap();
+            writer.execute_raw(&format!(
+                "BEGIN IMMEDIATE; \
+                 INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 700); \
+                 UPDATE file_reservations SET expires_ts = 1500 WHERE id = 2; \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (4, {project_id}, 1, 'src/new.rs', 1, '', 1, 1500); \
+                 UPDATE agents SET name = 'GreenStone' WHERE id = 1; COMMIT"
+            )).unwrap();
+            // Later pages can keep borrowing this owned capture after the
+            // database savepoint has ended; no database cursor remains live.
+            assert_eq!(captured.reservations.len(), 3);
+            assert_eq!(captured.reservations[1].released_ts, None);
+            assert_eq!(captured.reservations[2].expires_ts, 600);
+            assert_eq!(captured.agents[0].name, "BlueLake");
+            assert_eq!(captured.captured_ts, 500);
+            let fresh =
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, false, 800).unwrap();
+            assert_eq!(
+                fresh.reservations.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![Some(4), Some(3), Some(1), Some(2)]
+            );
+            assert_eq!(fresh.reservations[2].released_ts, Some(700));
+            assert_eq!(fresh.reservations[3].expires_ts, 1500);
+            assert_eq!(fresh.agents[0].name, "GreenStone");
+            assert_eq!(fresh.captured_ts, 800);
+            let active =
+                file_reservation_paged_snapshot_from_conn(&**conn, &project, true, 800).unwrap();
+            assert_eq!(active.reservations.len(), 3);
+            assert!(active.reservations.iter().all(|row| row.id != Some(1)));
+            let readonly = conn.query_sync("PRAGMA query_only", &[]).unwrap();
+            assert_eq!(readonly[0].get_as::<i64>(0).unwrap(), 1);
+            conn.execute_raw("PRAGMA query_only=OFF").unwrap();
+        });
+    }
+
+    #[test]
+    fn reservation_paged_snapshot_keeps_one_view_across_interleaved_peer_commits() {
+        struct PeerCommit<'a> {
+            reader: &'a crate::DbConn,
+            writer: &'a crate::DbConn,
+            mutations: String,
+            after_holders: bool,
+            committed: std::cell::Cell<bool>,
+        }
+
+        impl crate::pool::SyncQuery for PeerCommit<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> std::result::Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+                let rows = self.reader.query_sync(sql, params)?;
+                let trigger = if self.after_holders {
+                    sql.starts_with("SELECT id, project_id, name FROM agents")
+                } else {
+                    sql.starts_with("SELECT COUNT(*) AS row_count")
+                        && sql.contains("FROM file_reservations fr")
+                };
+                if trigger && !self.committed.replace(true) {
+                    self.writer.execute_raw(&self.mutations)?;
+                }
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> std::result::Result<(), sqlmodel_core::Error> {
+                self.reader.execute_raw(sql)
+            }
+        }
+
+        for after_holders in [false, true] {
+            let (cx, pool, _dir) = setup_test_pool("reservation_paged_snapshot_peer_commit.db");
+            let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let project = ensure_project(&cx, &pool, "/tmp/reservation-paged-peer-commit")
+                    .await
+                    .into_result()
+                    .unwrap();
+                let project_id = project.id.unwrap();
+                let reader = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                reader.execute_raw(&format!(
+                    "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                     VALUES (1, {project_id}, 'BlueLake', 'test', 'test', 1, 1); \
+                     INSERT INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) VALUES \
+                     (1, {project_id}, 1, 'src/released.rs', 1, '', 10, 1000), \
+                     (2, {project_id}, 1, 'src/renewed.rs', 1, '', 10, 600), \
+                     (3, {project_id}, 1, 'src/deleted.rs', 1, '', 5, 1000); \
+                     PRAGMA query_only=ON"
+                )).unwrap();
+                // Reuse an already-read connection so stale cached engine
+                // snapshots cannot make the subsequent fresh read pass.
+                let warm = file_reservation_paged_snapshot_from_conn(
+                    &**reader, &project, false, 400,
+                ).unwrap();
+                assert_eq!(warm.reservations.len(), 3);
+                let writer = crate::DbConn::open_file(pool.sqlite_path()).unwrap();
+                let racing = PeerCommit {
+                    reader: &reader,
+                    writer: &writer,
+                    mutations: format!(
+                        "BEGIN IMMEDIATE; \
+                         INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 700); \
+                         UPDATE file_reservations SET expires_ts = 1500 WHERE id = 2; \
+                         DELETE FROM file_reservations WHERE id = 3; \
+                         INSERT INTO file_reservations \
+                         (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                         VALUES (4, {project_id}, 1, 'src/inserted.rs', 1, 'new', 1, 1500); \
+                         UPDATE agents SET name = 'GreenStone' WHERE id = 1; COMMIT"
+                    ),
+                    after_holders,
+                    committed: std::cell::Cell::new(false),
+                };
+                let captured = file_reservation_paged_snapshot_from_conn(
+                    &racing, &project, false, 500,
+                ).unwrap();
+                assert!(racing.committed.get(), "peer must commit during the capture");
+                // Counts remain three on both sides of the commit: checking
+                // totals alone cannot detect a mixed or shifted snapshot.
+                assert_eq!(
+                    captured.reservations.iter().map(|row| row.id).collect::<Vec<_>>(),
+                    vec![Some(3), Some(1), Some(2)]
+                );
+                assert_eq!(captured.agents[0].name, "BlueLake");
+                assert_eq!(captured.reservations[1].released_ts, None);
+                assert_eq!(captured.reservations[2].expires_ts, 600);
+                let fresh = file_reservation_paged_snapshot_from_conn(
+                    &**reader, &project, false, 800,
+                ).unwrap();
+                assert_eq!(
+                    fresh.reservations.iter().map(|row| row.id).collect::<Vec<_>>(),
+                    vec![Some(4), Some(1), Some(2)]
+                );
+                assert_eq!(fresh.agents[0].name, "GreenStone");
+                assert_eq!(fresh.reservations[0].reason, "new");
+                assert_eq!(fresh.reservations[1].released_ts, Some(700));
+                assert_eq!(fresh.reservations[2].expires_ts, 1500);
+                assert_eq!(
+                    reader.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                        .get_as::<i64>(0).unwrap(),
+                    1
+                );
+                reader.execute_raw("PRAGMA query_only=OFF").unwrap();
+            });
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -21151,6 +24542,73 @@ mod tests {
         assert_eq!(attempts.get(), 1, "a non-busy error is returned at once");
     }
 
+    /// GH#400, R3: inject the SQL startup failure to test exhaustion propagation
+    /// through the real read/write retry loops, not engine recovery behavior.
+    /// Real-path compensation:
+    /// `pool::tests::mailbox_inventory_retry_reads_after_real_namespace_contention_clears`.
+    #[test]
+    fn retry_loops_preserve_exhausted_mailbox_inventory_budget() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = Cx::for_testing();
+        for read_only in [true, false] {
+            for cause in [
+                "Connection error: database is busy (recovery in progress)",
+                "database is busy (snapshot conflict on pages: 7)",
+            ] {
+                let sql_error = SqlError::Custom(format!(
+                    "{} after 30s: {cause}",
+                    crate::pool::SQLITE_INVENTORY_BUSY_RETRY_EXHAUSTED,
+                ));
+                let message = sql_error.to_string();
+                let attempts = std::cell::Cell::new(0_u32);
+                let operation = || {
+                    let attempt = attempts.get() + 1;
+                    attempts.set(attempt);
+                    let error = map_sql_error(&sql_error);
+                    async move {
+                        if attempt == 1 {
+                            Outcome::Err(error)
+                        } else {
+                            // An accidental retry fails this contract promptly.
+                            Outcome::Ok(())
+                        }
+                    }
+                };
+                let result = if read_only {
+                    rt.block_on(run_read_with_mvcc_retry(
+                        &cx,
+                        "test_exhausted_inventory_read",
+                        operation,
+                    ))
+                } else {
+                    rt.block_on(run_with_mvcc_retry(
+                        &cx,
+                        "test_exhausted_inventory_write",
+                        operation,
+                    ))
+                };
+
+                assert_eq!(attempts.get(), 1, "read_only={read_only}: {cause}");
+                let Outcome::Err(error) = result else {
+                    panic!("inventory exhaustion must propagate unchanged: {result:?}");
+                };
+                assert!(
+                    matches!(&error, DbError::ResourceBusy(detail) if detail == &message),
+                    "startup busy cause must be preserved: {error:?}"
+                );
+                assert_eq!(error.error_code(), "RESOURCE_BUSY");
+                assert_eq!(
+                    crate::error::classify_db_error_message(&error.to_string()).class,
+                    crate::error::DbErrorClass::BusyRetryable,
+                );
+            }
+        }
+    }
+
     #[test]
     fn run_with_mvcc_retry_restarts_plain_locked_until_success() {
         use asupersync::runtime::RuntimeBuilder;
@@ -21485,6 +24943,498 @@ mod tests {
                 .into_result()
                 .expect("retire agent after explicit reactivation");
             assert_eq!(second_retirement.retired_at, Some(333));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reaper_rechecks_candidates_after_activity_exemption_and_lifecycle_changes() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("reaper race runtime");
+        let (cx, pool, _dir) = setup_test_pool("reaper-candidate-races.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/reaper-candidate-races")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let projection = "SELECT id, project_id, name, program, model, task_description, \
+                              inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                              reaper_exempt, registration_token, retired_at FROM agents ORDER BY id";
+            let (candidates, before) = {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                for (id, name) in [
+                    (501_i64, "GreenStone"),
+                    (502, "BlueLake"),
+                    (503, "RedFox"),
+                    (504, "AmberBear"),
+                    (505, "SilverCloud"),
+                    (506, "GoldCove"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'codex-cli', 'test-model', 'keep this task', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project_id),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("synthetic-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                let candidates = conn
+                    .query_sync(
+                        "SELECT id FROM agents WHERE last_active_ts < 200 \
+                         AND retired_at IS NULL AND reaper_exempt = 0 ORDER BY id",
+                        &[],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get_as::<i64>(0).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(candidates, [501, 502, 503, 504, 505, 506]);
+
+                // These are real intervening database writes after discovery,
+                // not a prefiltered fixture. Every ID remains in the sweep.
+                conn.execute_raw("UPDATE agents SET last_active_ts = 201 WHERE id = 502")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET last_active_ts = 200 WHERE id = 503")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET reaper_exempt = 1 WHERE id = 504")
+                    .unwrap();
+                conn.execute_raw("UPDATE agents SET retired_at = 222 WHERE id = 505")
+                    .unwrap();
+                conn.execute_raw(
+                    "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (506, 222)",
+                )
+                .unwrap();
+                let before = conn
+                    .query_sync(projection, &[])
+                    .unwrap()
+                    .iter()
+                    .map(decode_agent_row_indexed)
+                    .collect::<Vec<_>>();
+                (candidates, before)
+            };
+
+            let mut retired = Vec::new();
+            for id in &candidates {
+                if let Some(agent) = retire_agent_if_stale(&cx, &pool, *id, 200, 300)
+                    .await
+                    .into_result()
+                    .unwrap()
+                {
+                    retired.push(agent.id.unwrap());
+                    assert_eq!(agent.retired_at, Some(300));
+                }
+            }
+            assert_eq!(retired, [501], "only a still-eligible candidate may retire");
+            for id in candidates {
+                assert!(
+                    retire_agent_if_stale(&cx, &pool, id, 200, 400)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .is_none(),
+                    "repeat sweeps must not count an existing retirement again"
+                );
+            }
+
+            let cached = get_agent_by_id(&cx, &pool, 501)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(cached.retired_at, Some(300));
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let after = conn.query_sync(projection, &[]).unwrap();
+            assert_eq!(after.len(), before.len());
+            for (mut expected, row) in before.into_iter().zip(&after) {
+                if expected.id == Some(501) {
+                    expected.retired_at = Some(300);
+                }
+                assert_eq!(
+                    serde_json::to_value(decode_agent_row_indexed(row)).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "tokens, activity, policies, identity and all skipped rows must be preserved"
+                );
+            }
+            assert_eq!(
+                conn.query_sync("SELECT deregistered_at FROM agent_deregistrations", &[])
+                    .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                222
+            );
+            drop(conn);
+            assert!(matches!(
+                retire_agent_if_stale(&cx, &pool, 999, 200, 300).await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+        });
+    }
+
+    #[test]
+    fn cancelled_reaper_preserves_identity_and_leaves_the_pool_usable() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("cancelled reaper runtime");
+        let (cx, pool, _dir) = setup_test_pool("reaper-cancellation.db");
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reaper-cancellation")
+                .await
+                .into_result()
+                .unwrap();
+            let original = register_agent(
+                &cx,
+                &pool,
+                project.id.unwrap(),
+                "BlueLake",
+                "codex-cli",
+                "test-model",
+                Some("keep the original task"),
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let agent_id = original.id.unwrap();
+            let cancelled = Cx::for_testing();
+            cancelled.cancel_with(asupersync::types::CancelKind::User, Some("cancel reaper"));
+            assert!(matches!(
+                retire_agent_if_stale(&cancelled, &pool, agent_id, i64::MAX, now_micros()).await,
+                Outcome::Cancelled(_)
+            ));
+            let unchanged = get_agent_by_id_fresh(&cx, &pool, agent_id)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&unchanged).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+            assert!(
+                retire_agent_if_stale(&cx, &pool, agent_id, i64::MAX, now_micros())
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .is_some(),
+                "a cancelled sweep must not strand the one-slot pool or its transaction"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn operator_reaper_exemption_preserves_identity_and_lifecycle() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator exemption runtime");
+        let (cx, pool, _dir) = setup_test_pool("operator-reaper-exemption.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-reaper-exemption")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                for (id, name) in [
+                    (601_i64, "GreenStone"),
+                    (602, "BlueLake"),
+                    (603, "RedFox"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'operator-test', 'preserved-model', 'preserved task', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project_id),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("preserved-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                conn.execute_raw("UPDATE agents SET retired_at = 120 WHERE id = 602")
+                    .unwrap();
+            }
+            deregister_agent(&cx, &pool, 603, 140)
+                .await
+                .into_result()
+                .unwrap();
+
+            for (name, expected_deregistered_at) in
+                [("GREENSTONE", None), ("bluelake", None), ("redfox", Some(140))]
+            {
+                let (original, deregistered_at) =
+                    get_agent_for_operator(&cx, &pool, project_id, name)
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(deregistered_at, expected_deregistered_at);
+                let agent_id = original.id.unwrap();
+                let _ = get_agent_by_id(&cx, &pool, agent_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let update = set_agent_reaper_exempt(&cx, &pool, project_id, name, true)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(!update.previous_exempt);
+                assert!(update.changed);
+                assert_eq!(update.deregistered_at, deregistered_at);
+                let mut expected = original.clone();
+                expected.reaper_exempt = 1;
+                assert_eq!(
+                    serde_json::to_value(&update.agent).unwrap(),
+                    serde_json::to_value(&expected).unwrap(),
+                    "changing exemption must preserve every other identity field"
+                );
+                let cached = get_agent_by_id(&cx, &pool, agent_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&cached).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+
+                let repeated = set_agent_reaper_exempt(&cx, &pool, project_id, name, true)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(repeated.previous_exempt);
+                assert!(!repeated.changed);
+                assert_eq!(repeated.deregistered_at, deregistered_at);
+                assert_eq!(
+                    serde_json::to_value(&repeated.agent).unwrap(),
+                    serde_json::to_value(&expected).unwrap()
+                );
+
+                let restored = set_agent_reaper_exempt(&cx, &pool, project_id, name, false)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(restored.previous_exempt);
+                assert!(restored.changed);
+                assert_eq!(restored.deregistered_at, deregistered_at);
+                let (fresh, fresh_deregistered_at) =
+                    get_agent_for_operator(&cx, &pool, project_id, name)
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(fresh_deregistered_at, deregistered_at);
+                assert_eq!(
+                    serde_json::to_value(&restored.agent).unwrap(),
+                    serde_json::to_value(&original).unwrap()
+                );
+                assert_eq!(
+                    serde_json::to_value(&fresh).unwrap(),
+                    serde_json::to_value(&original).unwrap(),
+                    "tokens, timestamps, policies, task and lifecycle must survive a round trip"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn operator_agent_lookup_is_uncached_and_works_in_a_query_only_pool() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator read-only runtime");
+        let (cx, pool, dir) = setup_test_pool("operator-query-only.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-query-only")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let original = register_agent(
+                &cx,
+                &pool,
+                project_id,
+                "BlueLake",
+                "codex-cli",
+                "test-model",
+                Some("keep this identity"),
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let agent_id = original.id.unwrap();
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE agents SET reaper_exempt = 1, last_active_ts = 100, retired_at = 120 \
+                     WHERE id = ?",
+                    &[Value::BigInt(agent_id)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (?, 140)",
+                    &[Value::BigInt(agent_id)],
+                )
+                .unwrap();
+            }
+            let read_cfg = crate::pool::DbPoolConfig {
+                database_url: format!(
+                    "sqlite:///{}",
+                    dir.path().join("operator-query-only.db").display()
+                ),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let read_pool = crate::create_query_only_pool(&read_cfg).expect("query-only pool");
+            {
+                let conn = acquire_conn(&cx, &read_pool).await.into_result().unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                        .get_as::<i64>(0)
+                        .unwrap(),
+                    1,
+                    "the operator dry-run must work with database writes disabled"
+                );
+            }
+            let cache = crate::cache::read_cache();
+            let scope = cache_scope_for_pool(&read_pool);
+            cache.put_agent_scoped(&scope, &original);
+            let (actual, deregistered_at) =
+                get_agent_for_operator(&cx, &read_pool, project_id, "bluelake")
+                    .await
+                    .into_result()
+                    .unwrap();
+            let mut expected = original.clone();
+            expected.reaper_exempt = 1;
+            expected.last_active_ts = 100;
+            expected.retired_at = Some(120);
+            assert_eq!(deregistered_at, Some(140));
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(cache.get_agent_by_id_scoped(&scope, agent_id).unwrap())
+                    .unwrap(),
+                serde_json::to_value(original).unwrap(),
+                "operator previews must bypass and leave the read cache untouched"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn operator_reaper_exemption_refuses_ambiguous_and_missing_identities() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("operator ambiguity runtime");
+        let (cx, pool, _dir) = setup_test_pool("operator-ambiguous.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/operator-ambiguous")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let other_project_id = ensure_project(&cx, &pool, "/tmp/operator-unambiguous")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let projection = "SELECT id, project_id, name, program, model, task_description, \
+                              inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                              reaper_exempt, registration_token, retired_at FROM agents ORDER BY id";
+            let before = {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                // Legacy databases may predate the case-insensitive unique index.
+                conn.execute_raw("DROP INDEX IF EXISTS idx_agents_project_name_nocase")
+                    .unwrap();
+                for (id, project, name) in [
+                    (701_i64, project_id, "GreenStone"),
+                    (702, project_id, "greenstone"),
+                    (703, other_project_id, "GreenStone"),
+                ] {
+                    conn.execute_sync(
+                        "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+                         inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                         reaper_exempt, registration_token, retired_at) \
+                         VALUES (?, ?, ?, 'operator-test', 'test-model', 'keep identity', \
+                         50, 100, 'file', 'contacts_only', 0, ?, NULL)",
+                        &[
+                            Value::BigInt(id),
+                            Value::BigInt(project),
+                            Value::Text(name.to_string()),
+                            Value::Text(format!("original-token-{id}")),
+                        ],
+                    )
+                    .unwrap();
+                }
+                conn.query_sync(projection, &[])
+                    .unwrap()
+                    .iter()
+                    .map(decode_agent_row_indexed)
+                    .collect::<Vec<_>>()
+            };
+            for name in ["GreenStone", "greenstone", "GREENSTONE"] {
+                assert!(matches!(
+                    get_agent_for_operator(&cx, &pool, project_id, name).await,
+                    Outcome::Err(DbError::InvalidArgument { field: "agent_name", message })
+                        if message.contains("ambiguous")
+                ));
+                for exempt in [false, true] {
+                    assert!(matches!(
+                        set_agent_reaper_exempt(&cx, &pool, project_id, name, exempt).await,
+                        Outcome::Err(DbError::InvalidArgument { field: "agent_name", message })
+                            if message.contains("ambiguous")
+                    ));
+                }
+            }
+            assert!(matches!(
+                get_agent_for_operator(&cx, &pool, project_id, "MissingAgent").await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            assert!(matches!(
+                set_agent_reaper_exempt(&cx, &pool, project_id, "MissingAgent", true).await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            let update =
+                set_agent_reaper_exempt(&cx, &pool, other_project_id, "greenstone", true)
+                    .await
+                    .into_result()
+                    .unwrap();
+            assert_eq!(update.agent.id, Some(703));
+            assert!(update.changed);
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let after = conn.query_sync(projection, &[]).unwrap();
+            assert_eq!(after.len(), before.len(), "missing lookups must not register agents");
+            for (mut expected, row) in before.into_iter().zip(&after) {
+                if expected.id == Some(703) {
+                    expected.reaper_exempt = 1;
+                }
+                assert_eq!(
+                    serde_json::to_value(decode_agent_row_indexed(row)).unwrap(),
+                    serde_json::to_value(expected).unwrap(),
+                    "ambiguous identities must remain untouched; resolution stays project-scoped"
+                );
+            }
         });
     }
 
@@ -21928,6 +25878,372 @@ mod tests {
                 });
             },
         );
+    }
+
+    #[test]
+    fn atc_content_validation_covers_direct_append_before_persistence() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let (cx, file_pool, _dir) = setup_test_pool("atc_content_append.db");
+        let memory_pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: "sqlite:///:memory:".to_string(),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("memory pool");
+
+        rt.block_on(async {
+            for pool in [&file_pool, &memory_pool] {
+                let valid = make_insert_experience_test_row(
+                    70_001,
+                    80_001,
+                    ExperienceState::Resolved,
+                    1_700_000_000_000_000,
+                );
+                let baseline = append_atc_experience(&cx, pool, &valid)
+                    .await
+                    .into_result()
+                    .expect("positive append");
+                let repeated = append_atc_experience(&cx, pool, &valid)
+                    .await
+                    .into_result()
+                    .expect("positive idempotent append");
+                assert_eq!(baseline, repeated);
+
+                // atc_engine's deadlock_cycle events deliberately have no
+                // Bayesian posterior. Append accepts this observation shape;
+                // the stricter learning insert contract remains unchanged.
+                let mut event = valid.clone();
+                event.decision_id += 1000;
+                event.effect_id += 1000;
+                event.posterior.clear();
+                event.decision_class = "deadlock_cycle".to_string();
+                event.effect_kind = EffectKind::Advisory;
+                assert!(
+                    insert_experience(&cx, pool, event.clone())
+                        .await
+                        .into_result()
+                        .is_err(),
+                    "learning insert retains its structural gate"
+                );
+                let observation = append_atc_experience(&cx, pool, &event)
+                    .await
+                    .into_result()
+                    .expect("event-only positive append");
+                assert_eq!(observation.posterior, Vec::<(String, f64)>::new());
+
+                for field in 0..6 {
+                    let mut invalid = valid.clone();
+                    invalid.decision_id += field + 1;
+                    invalid.effect_id += field + 1;
+                    match field {
+                        0 => invalid.evidence_summary = "ghp_synthetic_atc_canary".to_string(),
+                        1 => {
+                            invalid.context = Some(serde_json::json!({
+                                "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                            }));
+                        }
+                        2 => {
+                            invalid.outcome.as_mut().expect("outcome").label =
+                                "ghp_synthetic_atc_canary".to_string();
+                        }
+                        3 => {
+                            invalid.outcome.as_mut().expect("outcome").evidence =
+                                Some(serde_json::json!({
+                                    "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                                }));
+                        }
+                        4 => {
+                            invalid.context = Some(serde_json::json!({
+                                "metric": "x".repeat(16 * 1024)
+                            }));
+                        }
+                        _ => {
+                            let mut nested = serde_json::Value::Null;
+                            for _ in 0..17 {
+                                nested = serde_json::json!([nested]);
+                            }
+                            invalid.outcome.as_mut().expect("outcome").evidence = Some(nested);
+                        }
+                    }
+                    let error = append_atc_experience(&cx, pool, &invalid)
+                        .await
+                        .into_result()
+                        .expect_err("direct append must validate content");
+                    assert!(matches!(
+                        error,
+                        asupersync::OutcomeError::Err(DbError::InvalidArgument { .. })
+                    ));
+                    assert!(!format!("{error:?}").contains("synthetic_atc_canary"));
+                    let counts = if pool.sqlite_path() == ":memory:" {
+                        durability_probe_query(
+                            &cx,
+                            pool,
+                            "SELECT COUNT(*) FROM atc_experiences",
+                            &[],
+                        )
+                        .await
+                        .into_result()
+                        .expect("count memory rows")
+                    } else {
+                        let conn = open_canonical_atc_conn(pool, "reopen after invalid append")
+                            .expect("independent sidecar reopen");
+                        let counts = canonical_query_atc_rows(
+                            &conn,
+                            "SELECT COUNT(*) FROM atc_experiences",
+                            &[],
+                            "count rejected rows",
+                        )
+                        .expect("count sidecar rows");
+                        close_canonical_db_conn(conn, "reopen after invalid append");
+                        counts
+                    };
+                    assert_eq!(
+                        counts.first().and_then(row_first_i64),
+                        Some(2),
+                        "durable store must contain only the two accepted positive rows"
+                    );
+                }
+                let reopened = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(baseline.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen")
+                .expect("positive row retained");
+                assert_eq!(reopened, baseline);
+            }
+        });
+    }
+
+    #[test]
+    fn atc_content_validation_preserves_rows_after_rejected_updates() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+        let (cx, file_pool, _dir) = setup_test_pool("atc_content_updates.db");
+        let memory_pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: "sqlite:///:memory:".to_string(),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("memory pool");
+
+        rt.block_on(async {
+            for pool in [&file_pool, &memory_pool] {
+                let row = make_insert_experience_test_row(
+                    70_100,
+                    80_100,
+                    ExperienceState::Open,
+                    1_700_000_000_000_000,
+                );
+                let mut before = append_atc_experience(&cx, pool, &row)
+                    .await
+                    .into_result()
+                    .expect("append positive row");
+                let first = serde_json::Value::Object(
+                    (0..9)
+                        .map(|index| {
+                            (
+                                format!("first_metric_{index}"),
+                                serde_json::Value::String("x".repeat(4096)),
+                            )
+                        })
+                        .collect(),
+                );
+                transition_atc_experience(
+                    &cx,
+                    pool,
+                    before.experience_id,
+                    ExperienceState::Open,
+                    0,
+                    None,
+                    Some(&first),
+                )
+                .await
+                .into_result()
+                .expect("bounded metric patch accepted");
+                before = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(before.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen patched row")
+                .expect("row");
+                let second = serde_json::Value::Object(
+                    (0..9)
+                        .map(|index| {
+                            (
+                                format!("second_metric_{index}"),
+                                serde_json::Value::String("x".repeat(4096)),
+                            )
+                        })
+                        .collect(),
+                );
+                // Each patch is individually valid, but storing both would
+                // cross the shared text budget. Verify transaction rollback.
+                assert!(
+                    transition_atc_experience(
+                        &cx,
+                        pool,
+                        before.experience_id,
+                        ExperienceState::Open,
+                        0,
+                        None,
+                        Some(&second)
+                    )
+                    .await
+                    .into_result()
+                    .is_err()
+                );
+                let after = fetch_durable_atc_experience_by_id(
+                    &cx,
+                    pool,
+                    i64::try_from(before.experience_id).expect("id"),
+                )
+                .await
+                .into_result()
+                .expect("reopen after oversized merge")
+                .expect("row");
+                assert_eq!(after, before);
+                let good = ExperienceOutcome {
+                    observed_ts_micros: 1_700_000_000_010_000,
+                    label: "acknowledged".to_string(),
+                    correct: true,
+                    actual_loss: Some(0.0),
+                    regret: Some(0.0),
+                    evidence: Some(serde_json::json!({"latency_micros": 10_000})),
+                };
+                let mut rollups_before = fetch_atc_rollups(&cx, pool)
+                    .await
+                    .into_result()
+                    .expect("initial rollups");
+                for api in 0..4 {
+                    for field in 0..2 {
+                        let mut bad = good.clone();
+                        if field == 0 {
+                            bad.label = "ghp_synthetic_atc_canary".to_string();
+                        } else {
+                            bad.evidence = Some(serde_json::json!({
+                                "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                            }));
+                        }
+                        let patch = serde_json::json!({
+                            "nested": [{"credential": "ghp_synthetic_atc_canary"}]
+                        });
+                        let result = match api {
+                            0 => {
+                                transition_atc_experience(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    ExperienceState::Open,
+                                    0,
+                                    None,
+                                    Some(&patch),
+                                )
+                                .await
+                            }
+                            1 => {
+                                resolve_atc_experience(&cx, pool, before.experience_id, &bad).await
+                            }
+                            2 => {
+                                resolve_experience(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    &ResolutionKind::Resolved(bad),
+                                )
+                                .await
+                            }
+                            _ => {
+                                overwrite_resolved_atc_experience_outcome(
+                                    &cx,
+                                    pool,
+                                    before.experience_id,
+                                    &bad,
+                                )
+                                .await
+                            }
+                        };
+                        let error = result.into_result().expect_err("invalid update must fail");
+                        assert!(matches!(
+                            error,
+                            asupersync::OutcomeError::Err(DbError::InvalidArgument { .. })
+                        ));
+                        assert!(!format!("{error:?}").contains("synthetic_atc_canary"));
+                        let after = fetch_durable_atc_experience_by_id(
+                            &cx,
+                            pool,
+                            i64::try_from(before.experience_id).expect("id"),
+                        )
+                        .await
+                        .into_result()
+                        .expect("independent reopen")
+                        .expect("row retained");
+                        assert_eq!(after, before, "rejected update changed durable row");
+                        let rollups_after = fetch_atc_rollups(&cx, pool)
+                            .await
+                            .into_result()
+                            .expect("reopen rollups after rejected update");
+                        assert_eq!(rollups_after, rollups_before);
+                    }
+                    if api == 2 {
+                        resolve_atc_experience(&cx, pool, before.experience_id, &good)
+                            .await
+                            .into_result()
+                            .expect("valid outcome resolves");
+                        before = fetch_durable_atc_experience_by_id(
+                            &cx,
+                            pool,
+                            i64::try_from(before.experience_id).expect("id"),
+                        )
+                        .await
+                        .into_result()
+                        .expect("reopen positive resolution")
+                        .expect("resolved row");
+                        assert_eq!(before.state, ExperienceState::Resolved);
+                        assert_eq!(before.outcome.as_ref(), Some(&good));
+                        update_atc_experience_rollup(
+                            &cx,
+                            pool,
+                            "liveness:probe:0",
+                            "liveness",
+                            "probe",
+                            0,
+                            ExperienceState::Resolved,
+                            true,
+                            0.0,
+                            0.0,
+                            10_000,
+                            good.observed_ts_micros,
+                        )
+                        .await
+                        .into_result()
+                        .expect("real positive rollup");
+                        rollups_before = fetch_atc_rollups(&cx, pool)
+                            .await
+                            .into_result()
+                            .expect("reopen positive rollup");
+                        assert_eq!(rollups_before.len(), 1);
+                        assert_eq!(rollups_before[0].2, 1, "resolved_count");
+                    }
+                }
+                overwrite_resolved_atc_experience_outcome(&cx, pool, before.experience_id, &good)
+                    .await
+                    .into_result()
+                    .expect("valid acknowledgement amendment");
+            }
+        });
     }
 
     #[test]
@@ -23700,6 +28016,7 @@ mod tests {
                 created_ts: 10,
                 expires_ts: 20,
                 released_ts: None,
+                revision: 1,
             },
             FileReservationRow {
                 id: Some(12),
@@ -23711,6 +28028,7 @@ mod tests {
                 created_ts: 11,
                 expires_ts: 21,
                 released_ts: None,
+                revision: 1,
             },
         ];
 
@@ -25042,6 +29360,202 @@ mod tests {
     }
 
     #[test]
+    fn atc_population_snapshot_resolves_identity_before_lifecycle_recency_and_limit() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("atc-population-canonical.db");
+
+        rt.block_on(async {
+            let first = ensure_project(&cx, &pool, "/tmp/atc-canonical-a")
+                .await
+                .into_result()
+                .expect("ensure first project");
+            let second = ensure_project(&cx, &pool, "/tmp/atc-canonical-b")
+                .await
+                .into_result()
+                .expect("ensure second project");
+            let first_id = first.id.expect("first project id");
+            let second_id = second.id.expect("second project id");
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire connection");
+            // Legacy imports can lack the newer case-insensitive uniqueness
+            // index, allowing the historical aliases this query must resolve.
+            conn.execute_raw("DROP INDEX IF EXISTS idx_agents_project_name_nocase")
+                .expect("allow legacy case-variant registrations");
+            conn.execute_raw(&format!(
+                "INSERT INTO agents \
+                 (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                 VALUES \
+                 (10, {first_id}, 'BlueLake', 'codex-cli', 'test', 1, 100, 90), \
+                 (11, {first_id}, 'bluelake', 'alias', 'test', 1, 1000, NULL), \
+                 (20, {first_id}, 'RedFox', 'codex-cli', 'test', 1, 100, NULL), \
+                 (21, {first_id}, 'redfox', 'alias', 'test', 1, 1100, NULL), \
+                 (30, {first_id}, 'OldTree', 'codex-cli', 'test', 1, 100, NULL), \
+                 (31, {first_id}, 'oldtree', 'alias', 'test', 1, 1200, NULL), \
+                 (40, {first_id}, 'GoldenPond', 'codex-cli', 'test', 1, 500, NULL), \
+                 (41, {first_id}, 'goldenpond', 'alias', 'test', 1, 1300, NULL), \
+                 (50, {first_id}, 'GreenField', 'codex-cli', 'test', 1, 400, NULL), \
+                 (51, {first_id}, 'greenfield', 'alias', 'test', 1, 1400, 90), \
+                 (60, {first_id}, 'UnknownBird', 'codex-cli', 'test', 1, 0, NULL), \
+                 (61, {first_id}, 'unknownbird', 'alias', 'test', 1, 1500, NULL), \
+                 (70, {second_id}, 'BlueLake', 'claude-code', 'test', 1, 600, NULL), \
+                 (80, {first_id}, 'SunnyHill', 'codex-cli', 'test', 1, 500, NULL)"
+            ))
+            .expect("insert canonical and case-variant agents");
+            // A ledger-only deregistration must hide its active alias, while
+            // deregistering only an alias cannot hide the canonical identity.
+            conn.execute_raw(
+                "INSERT INTO agent_deregistrations (agent_id, deregistered_at) \
+                 VALUES (20, 90), (41, 90)",
+            )
+            .expect("insert deregistration ledger");
+            drop(conn);
+
+            let population = list_atc_population_snapshot(&cx, &pool, 200, 10)
+                .await
+                .into_result()
+                .expect("load canonical population");
+            assert_eq!(
+                population
+                    .iter()
+                    .map(|agent| (agent.project_id, agent.name.as_str(), agent.last_active_ts))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (second_id, "BlueLake", 600),
+                    (first_id, "SunnyHill", 500),
+                    (first_id, "GoldenPond", 500),
+                    (first_id, "GreenField", 400),
+                    (first_id, "UnknownBird", 0),
+                ],
+                "the canonical row owns lifecycle, activity and project scope"
+            );
+            for agent in &population {
+                let routed = get_agent(&cx, &pool, agent.project_id, &agent.name)
+                    .await
+                    .into_result()
+                    .expect("resolve population identity through routing");
+                assert_eq!(agent.name, routed.name);
+                assert_eq!(agent.program, routed.program);
+                assert_eq!(agent.last_active_ts, routed.last_active_ts);
+                assert!(routed.retired_at.is_none());
+            }
+
+            let capped = list_atc_population_snapshot(&cx, &pool, 200, 3)
+                .await
+                .into_result()
+                .expect("load capped canonical population");
+            assert_eq!(
+                capped
+                    .iter()
+                    .map(|agent| agent.name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["BlueLake", "SunnyHill", "GoldenPond"],
+                "aliases and inactive identities must not consume the result cap"
+            );
+            let empty = list_atc_population_snapshot(&cx, &pool, 200, 0)
+                .await
+                .into_result()
+                .expect("load zero-limit population");
+            assert_eq!(empty, [] as [AtcPopulationAgentRow; 0]);
+        });
+    }
+
+    async fn atc_population_projection_after_update(
+        cx: &Cx,
+        pool: &DbPool,
+        sql: &str,
+        id: i64,
+        value: &str,
+    ) -> Vec<SqlRow> {
+        let conn = acquire_conn(cx, pool).await.into_result().unwrap();
+        let tracked = tracked(&*conn);
+        traw_execute(
+            cx,
+            &tracked,
+            sql,
+            &[Value::Text(value.to_string()), Value::BigInt(id)],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        traw_query(
+            cx,
+            &tracked,
+            ATC_POPULATION_SQL,
+            &atc_population_query_params(0, 2),
+        )
+        .await
+        .into_result()
+        .unwrap()
+    }
+
+    #[test]
+    fn atc_population_snapshot_bounds_bytes_without_truncating_or_omitting_rows() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("atc-population-metadata.db");
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/atc-metadata")
+                .await.into_result().unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (1, {project_id}, 'BlueLake', 'codex-cli', 'test', 1, 500), \
+                        (2, {project_id}, 'RedFox', 'codex-cli', 'test', 1, 300)"
+            )).unwrap();
+            drop(conn);
+            for (sql, id, column, max_bytes, original) in [
+                ("UPDATE projects SET human_key = ? WHERE id = ?", project_id,
+                    1, ATC_POPULATION_MAX_PROJECT_BYTES, "/tmp/atc-metadata"),
+                ("UPDATE agents SET name = ? WHERE id = ?", 1,
+                    2, ATC_POPULATION_MAX_NAME_BYTES, "BlueLake"),
+                ("UPDATE agents SET program = ? WHERE id = ?", 1,
+                    3, ATC_POPULATION_MAX_PROGRAM_BYTES, "codex-cli"),
+            ] {
+                let at_limit = "é".repeat(max_bytes / 2);
+                let projected = atc_population_projection_after_update(
+                    &cx, &pool, sql, id, &at_limit,
+                ).await;
+                assert_eq!(projected.len(), 2);
+                assert!(matches!(projected[0].get(column), Some(Value::Text(value)) if value == &at_limit));
+                let population = list_atc_population_snapshot(&cx, &pool, 0, 2)
+                    .await.into_result().expect("exact byte boundary is valid");
+                assert_eq!(population.len(), 2);
+                assert!(population.iter().all(AtcPopulationAgentRow::metadata_within_limits));
+                let retained = match column {
+                    1 => &population[0].project_key,
+                    2 => &population[0].name,
+                    _ => &population[0].program,
+                };
+                assert_eq!(retained, &at_limit, "valid metadata must remain exact");
+
+                for oversized in [format!("{at_limit}x"), format!("x\0{}", "x".repeat(max_bytes))] {
+                    let projected = atc_population_projection_after_update(
+                        &cx, &pool, sql, id, &oversized,
+                    ).await;
+                    assert_eq!(projected.len(), 2, "oversized rows must not disappear");
+                    assert!(matches!(projected[0].get(column), Some(Value::Null)),
+                        "the driver must never receive the oversized text");
+                    let error = list_atc_population_snapshot(&cx, &pool, 0, 2)
+                        .await.into_result().expect_err("incomplete population must fail closed");
+                    assert!(error.to_string().contains("coverage is incomplete"));
+                    assert!(error.to_string().len() < 200, "errors must not echo oversized values");
+                }
+                atc_population_projection_after_update(&cx, &pool, sql, id, original).await;
+            }
+            let recovered = list_atc_population_snapshot(&cx, &pool, 0, 2)
+                .await.into_result().unwrap();
+            assert_eq!(recovered.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+                vec!["BlueLake", "RedFox"]);
+        });
+    }
+
+    #[test]
     fn prune_released_file_reservations_deletes_old_released_keeps_active_and_recent() {
         // GH#154 item 2: the retention sweep hard-DELETEs released/expired
         // reservations past the horizon while preserving (a) still-active
@@ -25275,6 +29789,362 @@ mod tests {
                 1,
                 "another agent's unread state is untouched"
             );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bulk_mark_read_merges_shared_mail_with_one_limit_and_viewer_receipts() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("bulk_shared_read.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'shared', '/tmp/bulk-shared', 0),
+                        (2, 'foreign', '/tmp/bulk-foreign', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0),
+                        (3, 1, 'Peer', 'test', 'test', 0, 0),
+                        (4, 1, 'Late', 'test', 'test', 1000, 0),
+                        (5, 1, 'Retired', 'test', 'test', 0, 0),
+                        (6, 1, 'Blocked', 'test', 'test', 0, 0),
+                        (7, 2, 'Foreign', 'test', 'test', 0, 0);
+                 UPDATE agents SET retired_at = 42 WHERE id = 5;
+                 UPDATE agents SET contact_policy = 'block_all' WHERE id = 6;
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                 VALUES (1, 1, 1, 'oldest shared', '', 100, 1),
+                        (2, 1, 1, 'direct ack preserved', '', 200, 1),
+                        (3, 1, 1, 'direct precedence', '', 200, 1),
+                        (4, 1, 1, 'shared already read', '', 200, 1),
+                        (5, 1, 2, 'viewer authored', '', 200, 1),
+                        (6, 1, 1, 'fresh shared', '', 600, 1),
+                        (7, 2, 7, 'foreign project', '', 200, 1),
+                        (8, 1, 1, 'direct already read', '', 200, 1),
+                        (9, 1, 1, 'shared ack preserved', '', 300, 1),
+                        (11, 1, 1, 'fresh direct', '', 700, 1);
+                 INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
+                 VALUES (2, 2, 'to', NULL, 22), (3, 2, 'cc', NULL, 33),
+                        (8, 2, 'to', 88, 88), (11, 2, 'to', NULL, NULL);
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES (1, 1, 'to', 100), (3, 1, 'to', 200), (4, 1, 'to', 200),
+                        (5, 1, 'to', 200), (6, 1, 'to', 600), (7, 2, 'to', 200),
+                        (8, 1, 'to', 200), (9, 1, 'to', 300);
+                 INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+                 VALUES (1, 3, 111, 112), (3, 2, NULL, 333),
+                        (4, 2, 44, NULL), (9, 2, NULL, 99);",
+            )
+            .unwrap();
+            drop(conn);
+
+            assert_eq!(
+                mark_messages_read_bulk(&cx, &pool, 1, 2, None, 0)
+                    .await
+                    .into_result()
+                    .unwrap(),
+                BulkMarkReadOutcome { marked: 0, more: false }
+            );
+            let first = mark_messages_read_bulk(&cx, &pool, 1, 2, Some(300), 1)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(first, BulkMarkReadOutcome { marked: 1, more: true });
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn
+                .query_sync("SELECT message_id FROM project_mailbox_receipts WHERE agent_id = 2 AND read_ts IS NOT NULL ORDER BY message_id", &[])
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.get_named::<i64>("message_id").unwrap()).collect::<Vec<_>>(),
+                vec![1, 4],
+                "the oldest shared message wins the cap before newer direct mail"
+            );
+            let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 2 AND agent_id = 2", &[]).unwrap();
+            assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+            drop(conn);
+
+            assert_eq!(
+                mark_messages_read_bulk(&cx, &pool, 1, 2, Some(300), 2)
+                    .await.into_result().unwrap(),
+                BulkMarkReadOutcome { marked: 2, more: true }
+            );
+            assert_eq!(
+                mark_messages_read_bulk(&cx, &pool, 1, 2, Some(300), 1)
+                    .await.into_result().unwrap(),
+                BulkMarkReadOutcome { marked: 1, more: false },
+                "the inclusive age boundary clears shared mail without counting fresh mail"
+            );
+            assert_eq!(
+                mark_all_messages_read_in_project(&cx, &pool, 1, 2)
+                    .await.into_result().unwrap(),
+                2,
+                "the uncapped action drains the remaining direct and shared messages"
+            );
+            assert_eq!(
+                mark_all_messages_read_in_project(&cx, &pool, 1, 2)
+                    .await.into_result().unwrap(),
+                0,
+                "already-read direct/shared duplicates are never counted again"
+            );
+            for hidden_viewer in [4, 5, 6, 7] {
+                assert_eq!(
+                    mark_all_messages_read_in_project(&cx, &pool, 1, hidden_viewer)
+                        .await.into_result().unwrap(),
+                    0,
+                    "late, retired, blocked and foreign agents cannot claim shared receipts"
+                );
+            }
+            let stats = get_inbox_stats(&cx, &pool, 2)
+                .await.into_result().unwrap().unwrap();
+            assert_eq!(stats.unread_count, 0);
+            assert_eq!(stats.ack_pending_count, 1);
+            assert!(fetch_inbox_unread(&cx, &pool, 1, 2, false, None, 100)
+                .await.into_result().unwrap().is_empty());
+            assert_eq!(fetch_inbox_unread(&cx, &pool, 1, 3, false, None, 100)
+                .await.into_result().unwrap().len(), 6);
+
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync(
+                "SELECT message_id, ack_ts FROM message_recipients WHERE agent_id = 2 ORDER BY message_id",
+                &[],
+            ).unwrap();
+            let direct: Vec<_> = rows.iter().map(|row| (
+                row.get_named::<i64>("message_id").unwrap(),
+                row.get_named::<Option<i64>>("ack_ts").unwrap(),
+            )).collect();
+            assert_eq!(direct, vec![(2, Some(22)), (3, Some(33)), (8, Some(88)), (11, None)]);
+            let rows = conn.query_sync(
+                "SELECT message_id, read_ts, ack_ts FROM project_mailbox_receipts WHERE agent_id = 2 ORDER BY message_id",
+                &[],
+            ).unwrap();
+            let shared: Vec<_> = rows.iter().map(|row| (
+                row.get_named::<i64>("message_id").unwrap(),
+                row.get_named::<Option<i64>>("read_ts").unwrap(),
+                row.get_named::<Option<i64>>("ack_ts").unwrap(),
+            )).collect();
+            assert_eq!(shared.iter().map(|row| row.0).collect::<Vec<_>>(), vec![1, 3, 4, 6, 9]);
+            assert_eq!(shared[1], (3, None, Some(333)), "direct receipt remains authoritative");
+            assert_eq!(shared[2], (4, Some(44), None), "existing reads remain unchanged");
+            assert!(shared[0].1.is_some() && shared[3].1.is_some() && shared[4].1.is_some());
+            assert_eq!((shared[0].2, shared[3].2, shared[4].2), (None, None, Some(99)));
+            let rows = conn.query_sync(
+                "SELECT read_ts, ack_ts FROM project_mailbox_receipts WHERE message_id = 1 AND agent_id = 3",
+                &[],
+            ).unwrap();
+            assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), Some(111));
+            assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), Some(112));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bulk_mark_read_rolls_back_both_lanes_when_shared_receipts_are_not_stored() {
+        for (label, trigger, uncapped) in [
+            (
+                "suppressed_insert",
+                "CREATE TRIGGER sabotage_receipt BEFORE INSERT ON project_mailbox_receipts
+                 WHEN NEW.message_id = 3 BEGIN SELECT RAISE(IGNORE); END;",
+                false,
+            ),
+            (
+                "suppressed_update",
+                "CREATE TRIGGER sabotage_receipt BEFORE UPDATE ON project_mailbox_receipts
+                 WHEN NEW.message_id = 3 BEGIN SELECT RAISE(IGNORE); END;",
+                true,
+            ),
+            (
+                "changed_ack",
+                "CREATE TRIGGER sabotage_receipt AFTER UPDATE ON project_mailbox_receipts
+                 WHEN NEW.message_id = 3 AND NEW.ack_ts IS NULL BEGIN
+                   UPDATE project_mailbox_receipts SET ack_ts = 777 WHERE message_id = 3 AND agent_id = 2;
+                 END;",
+                false,
+            ),
+            (
+                "later_shared_write_undoes_direct",
+                "CREATE TRIGGER sabotage_receipt AFTER UPDATE ON project_mailbox_receipts
+                 WHEN NEW.message_id = 3 BEGIN
+                   UPDATE message_recipients SET read_ts = NULL WHERE message_id = 1 AND agent_id = 2;
+                 END;",
+                true,
+            ),
+            (
+                "later_shared_write_undoes_shared",
+                "CREATE TRIGGER sabotage_receipt AFTER UPDATE ON project_mailbox_receipts
+                 WHEN NEW.message_id = 3 BEGIN
+                   UPDATE project_mailbox_receipts SET read_ts = NULL WHERE message_id = 2 AND agent_id = 2;
+                 END;",
+                false,
+            ),
+        ] {
+            let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("runtime");
+            let dir = tempfile::tempdir().expect("receipt fixture");
+            let db_path = dir.path().join(format!("bulk_{label}.db"));
+            let seed = crate::DbConn::open_file(db_path.display().to_string()).unwrap();
+            seed.execute_raw(crate::schema::PRAGMA_DB_INIT_SQL).unwrap();
+            seed.execute_raw(&crate::schema::init_schema_sql_base()).unwrap();
+            rt.block_on(async {
+                let cx = Cx::current().expect("migration context");
+                crate::schema::migrate_to_latest_base(&cx, &seed)
+                    .await.into_result().unwrap();
+            });
+            seed.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'atomic', '/tmp/bulk-atomic', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0);
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                 VALUES (1, 1, 1, 'direct', '', 100, 1),
+                        (2, 1, 1, 'first shared', '', 200, 1),
+                        (3, 1, 1, 'last shared', '', 300, 1);
+                 INSERT INTO message_recipients (message_id, agent_id, kind)
+                 VALUES (1, 2, 'to');
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES (2, 1, 'to', 200), (3, 1, 'to', 300);",
+            )
+            .unwrap();
+            // Install the real trigger before pooled transactions begin.
+            seed.execute_raw(trigger).unwrap();
+            drop(seed);
+            let pool = crate::create_pool(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", db_path.display()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .unwrap();
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                {
+                    // Pool initialization repairs aggregate statistics. Plant
+                    // the rollback witness only after that real startup pass.
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    conn.execute_raw(
+                        "INSERT OR REPLACE INTO inbox_stats
+                         (agent_id, total_count, unread_count, ack_pending_count)
+                         VALUES (2, 99, 99, 99);",
+                    ).unwrap();
+                    let rows = conn.query_sync(
+                        "SELECT total_count, unread_count, ack_pending_count FROM inbox_stats WHERE agent_id = 2",
+                        &[],
+                    ).unwrap();
+                    assert_eq!(
+                        (
+                            rows[0].get_named::<i64>("total_count").unwrap(),
+                            rows[0].get_named::<i64>("unread_count").unwrap(),
+                            rows[0].get_named::<i64>("ack_pending_count").unwrap(),
+                        ),
+                        (99, 99, 99),
+                        "{label}: rollback witness follows pool initialization"
+                    );
+                }
+                let outcome = if uncapped {
+                    mark_all_messages_read_in_project(&cx, &pool, 1, 2).await.map(|_| ())
+                } else {
+                    mark_messages_read_bulk(&cx, &pool, 1, 2, None, 3).await.map(|_| ())
+                };
+                assert!(
+                    matches!(outcome, Outcome::Err(DbError::Internal(ref message))
+                        if message.contains("did not store")),
+                    "{label}: {outcome:?}"
+                );
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let rows = conn.query_sync(
+                    "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2",
+                    &[],
+                ).unwrap();
+                assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None, "{label}: direct update rolls back");
+                assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                let rows = conn.query_sync("SELECT COUNT(*) AS n FROM project_mailbox_receipts", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 0, "{label}: all lazy shared receipts roll back");
+                let rows = conn.query_sync("SELECT total_count FROM inbox_stats WHERE agent_id = 2", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("total_count").unwrap(), 99, "{label}: stats rebuild rolls back");
+                conn.execute_sync("BEGIN IMMEDIATE", &[]).expect("failure releases the transaction");
+                conn.execute_sync("ROLLBACK", &[]).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn bulk_mark_read_requires_complete_shared_receipt_authority() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("bulk_shared_schema.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'authority', '/tmp/bulk-authority', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0);
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                 VALUES (1, 1, 1, 'direct', '', 100, 1);
+                 INSERT INTO message_recipients (message_id, agent_id, kind)
+                 VALUES (1, 2, 'to');
+                 ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;",
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                mark_all_messages_read_in_project(&cx, &pool, 1, 2).await,
+                Outcome::Err(_)
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "ALTER TABLE retained_receipts RENAME TO project_mailbox_receipts;
+                 ALTER TABLE project_mailbox_deliveries RENAME TO retained_deliveries;",
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                mark_messages_read_bulk(&cx, &pool, 1, 2, None, 1).await,
+                Outcome::Err(_)
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[]).unwrap();
+            assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None, "neither failed action commits direct receipts");
+            conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;").unwrap();
+            conn.execute_raw(
+                "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
+            ).unwrap();
+            drop(conn);
+            assert_eq!(
+                mark_all_messages_read_in_project(&cx, &pool, 1, 2)
+                    .await.into_result().unwrap(),
+                1,
+                "a genuinely absent shared schema still permits direct-only reads"
+            );
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw("UPDATE message_recipients SET read_ts = NULL WHERE message_id = 1 AND agent_id = 2;").unwrap();
+            conn.execute_sync(
+                crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+                &[Value::BigInt(1), Value::BigInt(1), Value::BigInt(100)],
+            ).unwrap();
+            drop(conn);
+            assert!(matches!(
+                mark_all_messages_read_in_project(&cx, &pool, 1, 2).await,
+                Outcome::Err(_)
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[]).unwrap();
+            assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None, "retained project events rule out the legacy exception");
         });
     }
 
@@ -26277,6 +31147,656 @@ mod tests {
         });
     }
 
+    async fn cross_project_message_fixture(cx: &Cx, pool: &DbPool) -> (i64, i64, i64, i64) {
+        let source = ensure_project(cx, pool, "/tmp/contact-admission-source")
+            .await
+            .into_result()
+            .expect("source project")
+            .id
+            .unwrap();
+        let target = ensure_project(cx, pool, "/tmp/contact-admission-target")
+            .await
+            .into_result()
+            .expect("target project")
+            .id
+            .unwrap();
+        let sender = register_agent(
+            cx, pool, source, "BlueLake", "test", "test", None, None, None,
+        )
+        .await
+        .into_result()
+        .expect("sender")
+        .id
+        .unwrap();
+        let recipient =
+            register_agent(cx, pool, target, "RedFox", "test", "test", None, None, None)
+                .await
+                .into_result()
+                .expect("recipient")
+                .id
+                .unwrap();
+        request_contact(
+            cx,
+            pool,
+            source,
+            sender,
+            target,
+            recipient,
+            "test consent",
+            3600,
+        )
+        .await
+        .into_result()
+        .expect("request contact");
+        respond_contact(cx, pool, source, sender, target, recipient, true, 3600)
+            .await
+            .into_result()
+            .expect("approve contact");
+        (source, target, sender, recipient)
+    }
+
+    async fn cross_project_message_counts(cx: &Cx, pool: &DbPool) -> Vec<i64> {
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("count connection");
+        [
+            "messages",
+            "message_recipients",
+            "inbox_delivery_events",
+            "idempotency_keys",
+        ]
+        .into_iter()
+        .map(|table| {
+            conn.query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .expect("count stored message state")[0]
+                .get_as::<i64>(0)
+                .expect("count")
+        })
+        .collect()
+    }
+
+    async fn cross_project_message_sequence(cx: &Cx, pool: &DbPool) -> i64 {
+        let conn = pool
+            .acquire(cx)
+            .await
+            .into_result()
+            .expect("allocator connection");
+        conn.query_sync(
+            "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'messages'",
+            &[],
+        )
+        .expect("message allocator snapshot")[0]
+            .get_as::<i64>(0)
+            .expect("sequence")
+    }
+
+    async fn cross_project_message_send(
+        cx: &Cx,
+        pool: &DbPool,
+        target: i64,
+        sender: i64,
+        recipients: &[(i64, &str)],
+        scope: Option<CrossProjectMessageScope>,
+        claim: Option<IdempotencyClaim<'_>>,
+    ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+        create_message_with_recipients_guarded(
+            cx,
+            pool,
+            target,
+            sender,
+            "scoped mail",
+            "original body",
+            Some("contact-thread"),
+            Some("review"),
+            None,
+            "high",
+            true,
+            "[]",
+            recipients,
+            None,
+            scope,
+            claim,
+        )
+        .await
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_project_message_admission_rechecks_queued_contact_changes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for change in ["blocked", "block_all", "expired"] {
+            let (_cx, pool, _dir) = setup_test_pool(&format!("contact-admission-{change}.db"));
+            let contact_pool = DbPool::new(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", pool.sqlite_path()),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .expect("independent contact writer");
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let (source, target, sender, recipient) = cross_project_message_fixture(&cx, &pool).await;
+                drop(contact_pool.acquire(&cx).await.into_result().expect("initialize writer"));
+                let before = cross_project_message_counts(&cx, &pool).await;
+                let before_sequence = cross_project_message_sequence(&cx, &pool).await;
+                assert_eq!(before, [0, 0, 0, 0]);
+                let held = pool.acquire(&cx).await.into_result().expect("hold sole checkout");
+                let recipients = [(recipient, "bcc")];
+                let mut waiting = std::pin::pin!(create_message_with_recipients_guarded(
+                    &cx,
+                    &pool,
+                    target,
+                    sender,
+                    "queued mail",
+                    "must not reach the recipient",
+                    None,
+                    None,
+                    None,
+                    "normal",
+                    true,
+                    "[]",
+                    &recipients,
+                    None,
+                    Some(CrossProjectMessageScope { sender_project_id: source }),
+                    Some(IdempotencyClaim {
+                        project_id: source,
+                        tool: "send_message",
+                        key: "queued-send",
+                        fingerprint: "original-payload",
+                    }),
+                ));
+                {
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+                }
+                // The preflight-approved request is suspended at a real pool
+                // boundary while another connection commits a changed decision.
+                match change {
+                    "blocked" => {
+                        respond_contact(&cx, &contact_pool, source, sender, target, recipient, false, 0)
+                            .await.into_result().expect("revoke queued send's contact");
+                    }
+                    "block_all" => {
+                        set_agent_contact_policy_by_name(&cx, &contact_pool, target, "RedFox", "block_all")
+                            .await.into_result().expect("block recipient while send waits");
+                    }
+                    "expired" => {
+                        let expired_at = now_micros();
+                        let conn = contact_pool.acquire(&cx).await.into_result().expect("expiry writer");
+                        conn.execute(
+                            &cx,
+                            "UPDATE agent_links SET expires_ts = ? WHERE a_agent_id = ? AND b_agent_id = ?",
+                            &[Value::BigInt(expired_at), Value::BigInt(sender), Value::BigInt(recipient)],
+                        ).await.into_result().expect("expire consent while queued");
+                    }
+                    _ => unreachable!(),
+                }
+                drop(held);
+                let outcome = asupersync::time::timeout(
+                    cx.now(), std::time::Duration::from_secs(5), waiting,
+                ).await.expect("message admission watchdog");
+                let expected = if change == "expired" {
+                    "cross_project_contact_required"
+                } else {
+                    "cross_project_contact_blocked"
+                };
+                assert!(matches!(outcome, Outcome::Err(DbError::InvalidArgument { field, .. }) if field == expected), "{change}: {outcome:?}");
+                assert_eq!(cross_project_message_counts(&cx, &pool).await, before,
+                    "a refusal cannot publish a partial message, receipt, event or idempotency claim");
+                assert_eq!(cross_project_message_sequence(&cx, &pool).await, before_sequence,
+                    "refused mail must not consume a durable message ID");
+            });
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_project_message_admission_checks_both_directions_roles_and_scope() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("contact-admission-directions.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let (source, target, sender, recipient) =
+                cross_project_message_fixture(&cx, &pool).await;
+            let other = register_agent(
+                &cx,
+                &pool,
+                target,
+                "GreenStone",
+                "test",
+                "test",
+                None,
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .expect("second recipient")
+            .id
+            .unwrap();
+            let scope = Some(CrossProjectMessageScope {
+                sender_project_id: source,
+            });
+            // An unapproved CC/BCC must reject the entire multi-recipient send.
+            for role in ["to", "cc", "bcc"] {
+                let recipients = [(recipient, "to"), (other, role)];
+                assert!(matches!(
+                    cross_project_message_send(
+                        &cx,
+                        &pool,
+                        target,
+                        sender,
+                        &recipients,
+                        scope,
+                        None
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "cross_project_contact_required",
+                        ..
+                    })
+                ));
+                assert_eq!(cross_project_message_counts(&cx, &pool).await, [0, 0, 0, 0]);
+            }
+            request_contact(
+                &cx,
+                &pool,
+                target,
+                other,
+                source,
+                sender,
+                "reverse consent",
+                3600,
+            )
+            .await
+            .into_result()
+            .expect("reverse request");
+            respond_contact(&cx, &pool, target, other, source, sender, true, 3600)
+                .await
+                .into_result()
+                .expect("reverse approval");
+            let recipients = [(recipient, "to"), (other, "bcc"), (recipient, "cc")];
+            let Outcome::Ok(IdempotentOutcome::Fresh(message)) =
+                cross_project_message_send(&cx, &pool, target, sender, &recipients, scope, None)
+                    .await
+            else {
+                panic!("approved links in either direction must permit delivery");
+            };
+            let envelope: serde_json::Value =
+                serde_json::from_str(&message.recipients_json).unwrap();
+            assert_eq!(envelope["to"], serde_json::json!(["RedFox"]));
+            assert_eq!(envelope["cc"], serde_json::json!([]));
+            assert_eq!(envelope["bcc"], serde_json::json!(["GreenStone"]));
+            let before = cross_project_message_counts(&cx, &pool).await;
+            assert_eq!(before, [1, 2, 2, 0]);
+
+            request_contact(
+                &cx,
+                &pool,
+                target,
+                recipient,
+                source,
+                sender,
+                "reverse block",
+                3600,
+            )
+            .await
+            .into_result()
+            .expect("reverse link");
+            respond_contact(&cx, &pool, target, recipient, source, sender, false, 0)
+                .await
+                .into_result()
+                .expect("reverse block");
+            // A blocked link does not become consent merely because its old
+            // expiry passes. The preflight also gives every block precedence.
+            let conn = pool
+                .acquire(&cx)
+                .await
+                .into_result()
+                .expect("expired reverse block");
+            conn.execute(
+                &cx,
+                "UPDATE agent_links SET expires_ts = 1 WHERE a_agent_id = ? AND b_agent_id = ?",
+                &[Value::BigInt(recipient), Value::BigInt(sender)],
+            )
+            .await
+            .into_result()
+            .expect("expire blocked link");
+            drop(conn);
+            assert!(
+                matches!(
+                    cross_project_message_send(
+                        &cx,
+                        &pool,
+                        target,
+                        sender,
+                        &[(recipient, "to")],
+                        scope,
+                        None
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "cross_project_contact_blocked",
+                        ..
+                    })
+                ),
+                "a reverse block overrides the still-approved forward link"
+            );
+            assert!(
+                matches!(
+                    cross_project_message_send(
+                        &cx,
+                        &pool,
+                        target,
+                        sender,
+                        &[(other, "to")],
+                        Some(CrossProjectMessageScope {
+                            sender_project_id: target + 1
+                        }),
+                        None
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "cross_project",
+                        ..
+                    })
+                ),
+                "a stale source-project claim cannot borrow another project's approval"
+            );
+            assert!(
+                matches!(
+                    cross_project_message_send(
+                        &cx,
+                        &pool,
+                        target,
+                        sender,
+                        &[(sender, "to")],
+                        scope,
+                        None
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "cross_project",
+                        ..
+                    })
+                ),
+                "every recipient must belong to the delivery project"
+            );
+            assert_eq!(cross_project_message_counts(&cx, &pool).await, before);
+        });
+    }
+
+    #[test]
+    fn cross_project_message_admission_preserves_block_precedence_across_chunks() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("contact-admission-chunks.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let (source, target, sender, recipient) =
+                cross_project_message_fixture(&cx, &pool).await;
+            let mut recipients = vec![(recipient, "to")];
+            let conn = pool.acquire(&cx).await.into_result().expect("chunk fixture");
+            // One transaction creates just enough identities to cross the
+            // parameter boundary, without hundreds of registration commits.
+            conn.execute_raw("BEGIN IMMEDIATE").expect("fixture transaction");
+            for offset in 0..MAX_IN_CLAUSE_ITEMS {
+                let id = 10_000 + i64::try_from(offset).unwrap();
+                conn.execute_sync(
+                    "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                     VALUES (?, ?, ?, 'test', 'test', 1, 1)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(target),
+                        Value::Text(format!("ChunkRecipient{offset}")),
+                    ],
+                ).expect("insert chunk recipient");
+                recipients.push((id, "bcc"));
+            }
+            let last = recipients.last().unwrap().0;
+            conn.execute_sync(
+                "UPDATE agent_links SET b_agent_id = ? WHERE a_agent_id = ?",
+                &[Value::BigInt(last), Value::BigInt(sender)],
+            ).expect("move the only contact link to the final chunk");
+            conn.execute_raw("COMMIT").expect("commit chunk fixture");
+            drop(conn);
+
+            for (status, policy, expected) in [
+                ("blocked", "auto", "cross_project_contact_blocked"),
+                ("pending", "block_all", "cross_project_contact_blocked"),
+                ("pending", "auto", "cross_project_contact_required"),
+            ] {
+                let conn = pool.acquire(&cx).await.into_result().expect("last-chunk decision");
+                conn.execute_sync(
+                    "UPDATE agent_links SET status = ? WHERE b_agent_id = ?",
+                    &[Value::Text(status.to_string()), Value::BigInt(last)],
+                ).expect("set last-chunk contact status");
+                conn.execute_sync(
+                    "UPDATE agents SET contact_policy = ? WHERE id = ?",
+                    &[Value::Text(policy.to_string()), Value::BigInt(last)],
+                ).expect("set last-chunk recipient policy");
+                drop(conn);
+                let outcome = cross_project_message_send(
+                    &cx, &pool, target, sender, &recipients,
+                    Some(CrossProjectMessageScope { sender_project_id: source }), None,
+                ).await;
+                assert!(
+                    matches!(outcome, Outcome::Err(DbError::InvalidArgument { field, .. }) if field == expected),
+                    "the final chunk's {status}/{policy} must determine the refusal: {outcome:?}"
+                );
+                assert_eq!(cross_project_message_counts(&cx, &pool).await, [0, 0, 0, 0]);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_project_message_admission_replays_history_after_revocation() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("contact-admission-replay.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let (source, target, sender, recipient) =
+                cross_project_message_fixture(&cx, &pool).await;
+            let recipients = [(recipient, "to")];
+            let scope = Some(CrossProjectMessageScope {
+                sender_project_id: source,
+            });
+            let claim = IdempotencyClaim {
+                project_id: source,
+                tool: "send_message",
+                key: "accepted",
+                fingerprint: "same-payload",
+            };
+            let Outcome::Ok(IdempotentOutcome::Fresh(original)) = cross_project_message_send(
+                &cx,
+                &pool,
+                target,
+                sender,
+                &recipients,
+                scope,
+                Some(claim),
+            )
+            .await
+            else {
+                panic!("approved send must succeed");
+            };
+            respond_contact(&cx, &pool, source, sender, target, recipient, false, 0)
+                .await
+                .into_result()
+                .expect("revoke contact after accepted send");
+            let before = cross_project_message_counts(&cx, &pool).await;
+            assert_eq!(before, [1, 1, 1, 1]);
+            let Outcome::Ok(IdempotentOutcome::Replayed(replayed)) = cross_project_message_send(
+                &cx,
+                &pool,
+                target,
+                sender,
+                &recipients,
+                scope,
+                Some(claim),
+            )
+            .await
+            else {
+                panic!("an exact retry must return its accepted result after revocation");
+            };
+            assert_eq!(
+                serde_json::to_value(replayed).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+            assert!(matches!(
+                cross_project_message_send(
+                    &cx,
+                    &pool,
+                    target,
+                    sender,
+                    &recipients,
+                    scope,
+                    Some(IdempotencyClaim {
+                        fingerprint: "different-payload",
+                        ..claim
+                    })
+                )
+                .await,
+                Outcome::Ok(IdempotentOutcome::Conflict(_))
+            ));
+            assert!(matches!(
+                cross_project_message_send(
+                    &cx,
+                    &pool,
+                    target,
+                    sender,
+                    &recipients,
+                    scope,
+                    Some(IdempotencyClaim {
+                        key: "fresh",
+                        ..claim
+                    })
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "cross_project_contact_blocked",
+                    ..
+                })
+            ));
+            assert_eq!(cross_project_message_counts(&cx, &pool).await, before);
+        });
+    }
+
+    #[test]
+    fn cross_project_message_admission_preserves_status_and_internal_notice_semantics() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("contact-admission-notices.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let (source, target, sender, recipient) =
+                cross_project_message_fixture(&cx, &pool).await;
+            set_agent_contact_policy_by_name(&cx, &pool, target, "RedFox", "open")
+                .await
+                .into_result()
+                .expect("open local contact policy");
+            let recipients = [(recipient, "to")];
+            let scope = Some(CrossProjectMessageScope {
+                sender_project_id: source,
+            });
+            for status in ["pending", "accepted", "rejected", "unknown"] {
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("contact fixture update");
+                conn.execute(
+                    &cx,
+                    "UPDATE agent_links SET status = ?",
+                    &[Value::Text(status.to_string())],
+                )
+                .await
+                .into_result()
+                .expect("set non-approving status");
+                drop(conn);
+                assert!(
+                    matches!(
+                        cross_project_message_send(
+                            &cx,
+                            &pool,
+                            target,
+                            sender,
+                            &recipients,
+                            scope,
+                            None
+                        )
+                        .await,
+                        Outcome::Err(DbError::InvalidArgument {
+                            field: "cross_project_contact_required",
+                            ..
+                        })
+                    ),
+                    "{status} cannot authorize a cross-project send even to an open recipient"
+                );
+                assert_eq!(cross_project_message_counts(&cx, &pool).await, [0, 0, 0, 0]);
+            }
+            let conn = pool
+                .acquire(&cx)
+                .await
+                .into_result()
+                .expect("contact fixture update");
+            conn.execute(&cx, "UPDATE agent_links SET status = 'ApPrOvEd'", &[])
+                .await
+                .into_result()
+                .expect("case-insensitive approval");
+            drop(conn);
+            assert!(matches!(
+                cross_project_message_send(&cx, &pool, target, sender, &recipients, scope, None)
+                    .await,
+                Outcome::Ok(IdempotentOutcome::Fresh(_))
+            ));
+            let conn = pool
+                .acquire(&cx)
+                .await
+                .into_result()
+                .expect("contact fixture update");
+            conn.execute(&cx, "UPDATE agent_links SET status = 'pending'", &[])
+                .await
+                .into_result()
+                .expect("contact awaiting approval");
+            drop(conn);
+            create_message_with_recipients(
+                &cx,
+                &pool,
+                target,
+                sender,
+                "Contact request from BlueLake",
+                "BlueLake requests permission to contact RedFox.",
+                None,
+                "normal",
+                true,
+                "[]",
+                &recipients,
+            )
+            .await
+            .into_result()
+            .expect("internal request notice precedes approval");
+            assert_eq!(cross_project_message_counts(&cx, &pool).await, [2, 2, 2, 0]);
+        });
+    }
+
     #[test]
     fn create_message_with_recipients_dedupes_duplicate_recipient_ids() {
         use asupersync::runtime::RuntimeBuilder;
@@ -26709,6 +32229,659 @@ mod tests {
         });
     }
 
+    async fn seed_project_thread_fixture(cx: &Cx, pool: &DbPool) {
+        let conn = acquire_conn(cx, pool)
+            .await
+            .into_result()
+            .expect("conversation fixture connection");
+        for sql in [
+            "INSERT INTO projects(id, slug, human_key, created_at) \
+             VALUES (1, 'threads-a', '/threads-a', 1), (2, 'threads-b', '/threads-b', 1)",
+            "INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'BlueLake', 'test', 'test', 1, 1), \
+                    (2, 1, 'RedStone', 'test', 'test', 1, 1), \
+                    (3, 2, 'GreenLake', 'test', 'test', 1, 1)",
+        ] {
+            conn.execute(cx, sql, &[])
+                .await
+                .into_result()
+                .expect("seed conversation identities");
+        }
+        let rows = [
+            (1, 1, None, "root", 10),
+            (2, 1, Some("1"), "root reply", 20),
+            (3, 1, Some("topic"), "topic first", 30),
+            (4, 1, Some("topic"), "topic latest", 50),
+            (5, 1, Some("topic"), "topic backdated", 40),
+            (6, 1, Some("6"), "self numeric", 15),
+            (7, 1, Some("0001"), "leading zeroes", 20),
+            (8, 1, Some("other"), "unrelated numeric seed", 60),
+            (9, 1, Some("8"), "numeric key", 61),
+            (10, 2, Some("topic"), "foreign topic", 100),
+            (11, 2, Some("1"), "foreign numeric key", 101),
+            (12, 1, Some(""), "empty root", 12),
+            (13, 1, Some("12"), "empty root reply", 13),
+            (14, 1, Some("   "), "space root", 14),
+            (15, 1, Some("14"), "space root reply", 15),
+            (16, 1, Some("\t"), "tab key", 16),
+            (17, 1, Some("\u{a0}"), "nbsp key", 17),
+            (18, 1, Some(" padded "), "padded key", 18),
+            (19, 1, Some("padded"), "unpadded key", 19),
+            (
+                20,
+                1,
+                Some("slash/plus+query?#%26'\"><"),
+                "reserved key",
+                20,
+            ),
+            (21, 1, Some("timestamp-tie"), "tied latest", 61),
+        ];
+        for (id, project_id, thread_id, subject, created_ts) in rows {
+            conn.execute(
+                cx,
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(project_id),
+                    Value::BigInt(if project_id == 1 { 1 } else { 3 }),
+                    thread_id.map_or(Value::Null, |key| Value::Text(key.into())),
+                    Value::Text(subject.into()),
+                    Value::Text("large-body ".repeat(4096)),
+                    Value::BigInt(created_ts),
+                ],
+            )
+            .await
+            .into_result()
+            .expect("seed conversation message");
+        }
+        conn.execute(
+            cx,
+            "INSERT INTO message_recipients(message_id, agent_id, kind) \
+             VALUES (4, 1, 'to'), (4, 2, 'cc')",
+            &[],
+        )
+        .await
+        .into_result()
+        .expect("multiple deliveries must not multiply conversation counts");
+    }
+
+    #[test]
+    fn message_details_hydration_preserves_scope_and_metadata() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build hydration runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("message_details_hydration.db");
+
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs hydration context");
+            seed_project_thread_fixture(&cx, &pool).await;
+            let recipients = r#"{"to":["BlueLake"],"cc":["RedStone"],"bcc":["HiddenPine"]}"#;
+            let attachments = r#"[{"path":"attachments/diagram.webp"}]"#;
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire hydration fixture connection");
+            conn.execute(
+                &cx,
+                "UPDATE messages SET sender_id = 2, topic = ?, subject = ?, body_md = ?, \
+                 importance = 'urgent', ack_required = 1, recipients_json = ?, attachments = ? \
+                 WHERE id = 4",
+                &[
+                    Value::Text("release".into()),
+                    Value::Text("Hydrate Unicode 📨".into()),
+                    Value::Text("Body with 'quotes' and Ω".into()),
+                    Value::Text(recipients.into()),
+                    Value::Text(attachments.into()),
+                ],
+            )
+            .await
+            .into_result()
+            .expect("set complete envelope metadata");
+            drop(conn);
+
+            let mut rows =
+                get_messages_details_by_ids(&cx, &pool, &[4, 1, 4, 10, i64::MAX], Some(1))
+                    .await
+                    .into_result()
+                    .expect("hydrate scoped message batch");
+            rows.sort_by_key(|row| row.id);
+            assert_eq!(
+                rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![1, 4]
+            );
+            assert_eq!(rows[0].from, "BlueLake");
+            assert_eq!(rows[0].thread_id, None);
+            assert_eq!(rows[0].topic, None);
+            let detail = &rows[1];
+            assert_eq!(detail.project_id, 1);
+            assert_eq!(detail.sender_id, 2);
+            assert_eq!(detail.from, "RedStone");
+            assert_eq!(detail.thread_id.as_deref(), Some("topic"));
+            assert_eq!(detail.topic.as_deref(), Some("release"));
+            assert_eq!(detail.subject, "Hydrate Unicode 📨");
+            assert_eq!(detail.body_md, "Body with 'quotes' and Ω");
+            assert_eq!(detail.importance, "urgent");
+            assert_eq!(detail.ack_required, 1);
+            assert_eq!(detail.created_ts, 50);
+            assert_eq!(detail.recipients, recipients);
+            assert_eq!(detail.attachments, attachments);
+
+            let foreign = get_messages_details_by_ids(&cx, &pool, &[1, 4, 10], Some(2))
+                .await
+                .into_result()
+                .expect("hydrate foreign project only");
+            assert_eq!(foreign.len(), 1);
+            assert_eq!(foreign[0].id, 10);
+            assert_eq!(foreign[0].from, "GreenLake");
+            let mut unscoped = get_messages_details_by_ids(&cx, &pool, &[10, 4, 1], None)
+                .await
+                .into_result()
+                .expect("hydrate unscoped batch");
+            unscoped.sort_by_key(|row| row.id);
+            assert_eq!(
+                unscoped.iter().map(|row| row.id).collect::<Vec<_>>(),
+                vec![1, 4, 10]
+            );
+        });
+    }
+
+    #[test]
+    fn message_details_hydration_refreshes_renamed_and_missing_senders() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build sender hydration runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("message_details_senders.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs hydration context");
+            seed_project_thread_fixture(&cx, &pool).await;
+            // An import can rename an agent without updating the process cache.
+            get_agents_by_ids(&cx, &pool, &[1])
+                .await
+                .into_result()
+                .expect("cache original sender");
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire sender update connection");
+            conn.execute(
+                &cx,
+                "UPDATE agents SET name = 'GreenCastle' WHERE id = 1",
+                &[],
+            )
+            .await
+            .into_result()
+            .expect("rename sender");
+            drop(conn);
+            let renamed = get_messages_details_by_ids(&cx, &pool, &[1], Some(1))
+                .await
+                .into_result()
+                .expect("hydrate renamed sender");
+            assert_eq!(renamed[0].from, "GreenCastle");
+            cleanup_committed_agent_after_consistency_failure(&cx, &pool, 2, 3, "GreenLake")
+                .await
+                .into_result()
+                .expect("orphan hydrated message sender");
+            let orphaned = get_messages_details_by_ids(&cx, &pool, &[10], Some(2))
+                .await
+                .into_result()
+                .expect("hydrate orphaned sender");
+            assert_eq!(orphaned.len(), 1);
+            assert_eq!(orphaned[0].from, UNKNOWN_SENDER_DISPLAY);
+            assert_eq!(orphaned[0].subject, "foreign topic");
+            for ids in [&[][..], &[i64::MAX][..]] {
+                assert!(
+                    get_messages_details_by_ids(&cx, &pool, ids, Some(1))
+                        .await
+                        .into_result()
+                        .expect("empty hydration")
+                        .is_empty()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn message_details_hydration_bounds_sender_queries_across_chunks() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build chunked hydration runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("message_details_hydration_chunks.db");
+
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs hydration context");
+            seed_project_thread_fixture(&cx, &pool).await;
+            let mut ids: Vec<i64> = (1..=21).collect();
+            ids.resize(MAX_IN_CLAUSE_ITEMS, i64::MAX);
+            ids.extend([4, 4, 10, i64::MAX]);
+            let tracker = Arc::new(crate::QueryTracker::new());
+            tracker.enable(None);
+            let mut rows = {
+                let _guard = crate::set_active_tracker(Arc::clone(&tracker));
+                get_messages_details_by_ids(&cx, &pool, &ids, Some(1))
+                    .await
+                    .into_result()
+                    .expect("hydrate two parameter chunks")
+            };
+            rows.sort_by_key(|row| row.id);
+            let mut expected: Vec<i64> = (1..=21).filter(|id| *id != 10 && *id != 11).collect();
+            // Each SQL IN clause deduplicates its own parameters. As before,
+            // an ID requested in both chunks appears in both chunks' output.
+            expected.push(4);
+            expected.sort_unstable();
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            assert!(
+                rows.iter()
+                    .all(|row| row.project_id == 1 && row.from == "BlueLake")
+            );
+            let snapshot = tracker.snapshot();
+            assert!(
+                snapshot.total > 0 && snapshot.total <= 6,
+                "two message batches must not issue per-message sender lookups: {snapshot:?}"
+            );
+            assert!(snapshot.per_table.get("agents").copied().unwrap_or(0) <= 2);
+        });
+    }
+
+    #[test]
+    fn message_details_hydration_decode_error_leaves_pool_usable() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build failed hydration runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("message_details_decode_error.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs hydration context");
+            seed_project_thread_fixture(&cx, &pool).await;
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire malformed fixture connection");
+            // A damaged imported timestamp must fail decoding without
+            // stranding a read transaction in this single-connection pool.
+            conn.execute(
+                &cx,
+                "UPDATE messages SET created_ts = 'invalid-timestamp' WHERE id = 1",
+                &[],
+            )
+            .await
+            .into_result()
+            .expect("seed malformed timestamp");
+            drop(conn);
+            assert!(matches!(
+                get_messages_details_by_ids(&cx, &pool, &[1], Some(1)).await,
+                Outcome::Err(_)
+            ));
+            let rows = get_messages_details_by_ids(&cx, &pool, &[4], Some(1))
+                .await
+                .into_result()
+                .expect("next hydration must acquire and start a clean snapshot");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, 4);
+            assert_eq!(rows[0].created_ts, 50);
+            assert_eq!(rows[0].from, "BlueLake");
+        });
+    }
+
+    #[test]
+    fn canonical_thread_id_preserves_exact_nonblank_identifiers() {
+        for blank in [None, Some(""), Some(" "), Some("    ")] {
+            assert_eq!(canonical_thread_id(42, blank), "42");
+        }
+        for key in [
+            "42", "0042", "+42", " topic ", "\t", "\u{a0}", "../x?y#z", "a%2Fb",
+        ] {
+            assert_eq!(canonical_thread_id(42, Some(key)), key);
+        }
+    }
+
+    async fn assert_project_thread_metadata_query<C: Connection>(cx: &Cx, conn: &C) {
+        conn.execute(
+            cx,
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, \
+             thread_id TEXT, created_ts INTEGER NOT NULL, subject TEXT, body_md TEXT)",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let migration = crate::schema::schema_migrations()
+            .into_iter()
+            .find(|migration| {
+                migration.id == "v1_create_index_idx_messages_project_thread_activity"
+            })
+            .expect("covering index has an additive schema migration");
+        conn.execute(cx, &migration.up, &[])
+            .await
+            .into_result()
+            .unwrap();
+        conn.execute(
+            cx,
+            "INSERT INTO messages VALUES \
+             (1, 1, NULL, 9, 'root', 'body'), (2, 1, '1', 10, 'reply', 'body'), \
+             (3, 1, 'topic', 12, 'latest', 'body'), (4, 1, 'topic', 11, 'backdated', 'body'), \
+             (5, 2, 'topic', 99, 'foreign', 'body'), (6, 1, 'tie', 12, 'tie', 'body')",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let sql = project_thread_page_sql(None);
+        let params = [Value::BigInt(1), Value::BigInt(6), Value::BigInt(11)];
+        let rows = conn.query(cx, &sql, &params).await.into_result().unwrap();
+        let summaries = rows
+            .iter()
+            .map(decode_project_thread_summary)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|row| (
+                    row.thread_id.as_str(),
+                    row.last_message_id,
+                    row.message_count
+                ))
+                .collect::<Vec<_>>(),
+            [("tie", 6, 1), ("topic", 3, 2), ("1", 2, 2)]
+        );
+        // FrankenSQLite 0.4.10 reports only the outer `SCAN ranked` for
+        // this CTE's EXPLAIN. Inspect the exact production metadata scan
+        // separately; the complete query's real results are checked above.
+        let scoped_sql = PROJECT_THREAD_RANKED_SQL
+            .strip_prefix("WITH scoped AS (")
+            .unwrap()
+            .split_once("), ranked AS (")
+            .unwrap()
+            .0;
+        let plan = conn
+            .query(
+                cx,
+                &format!("EXPLAIN QUERY PLAN {scoped_sql}"),
+                &params[..2],
+            )
+            .await
+            .into_result()
+            .unwrap();
+        let detail = plan
+            .iter()
+            .map(|row| row.get_as::<String>(3).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            detail.contains("idx_messages_project_thread_activity"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn project_thread_metadata_query_runs_on_both_engines_and_uses_covering_index() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cx = Cx::for_testing();
+            let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+            assert_project_thread_metadata_query(&cx, &canonical).await;
+            let runtime = crate::DbConn::open_memory().unwrap();
+            assert_project_thread_metadata_query(&cx, &runtime).await;
+        });
+    }
+
+    #[test]
+    fn project_threads_have_exact_counts_latest_subjects_and_project_scope() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("project-thread-summary.db");
+        rt.block_on(async {
+            seed_project_thread_fixture(&cx, &pool).await;
+            let page = list_project_threads(&cx, &pool, 1, 200, None)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(page.threads.len(), 14);
+            assert_eq!(page.snapshot_id, 21);
+            assert!(page.previous_cursor.is_none());
+            assert!(page.next_cursor.is_none());
+            assert_eq!(page.threads[0].thread_id, "timestamp-tie");
+            assert_eq!(page.threads[1].thread_id, "8");
+            let topic = page
+                .threads
+                .iter()
+                .find(|row| row.thread_id == "topic")
+                .unwrap();
+            assert_eq!(topic.subject, "topic latest");
+            assert_eq!(
+                topic.last_message_id, 4,
+                "a backdated insertion must not select the subject"
+            );
+            assert_eq!(
+                topic.message_count, 3,
+                "recipients must not multiply counts"
+            );
+            assert_eq!((topic.first_created_ts, topic.last_created_ts), (30, 50));
+            for (key, count) in [
+                ("1", 2),
+                ("12", 2),
+                ("14", 2),
+                ("0001", 1),
+                ("8", 1),
+                ("6", 1),
+            ] {
+                assert_eq!(
+                    page.threads
+                        .iter()
+                        .find(|row| row.thread_id == key)
+                        .unwrap()
+                        .message_count,
+                    count
+                );
+            }
+            for key in [
+                "\t",
+                "\u{a0}",
+                " padded ",
+                "padded",
+                "slash/plus+query?#%26'\"><",
+            ] {
+                assert!(page.threads.iter().any(|row| row.thread_id == key));
+            }
+            let foreign = list_project_threads(&cx, &pool, 2, 200, None)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(foreign.threads.len(), 2);
+            assert!(
+                foreign
+                    .threads
+                    .iter()
+                    .all(|row| row.subject.starts_with("foreign"))
+            );
+            let empty = list_project_threads(&cx, &pool, 99, 200, None)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(empty.threads, [] as [ProjectThreadSummary; 0]);
+            assert_eq!(empty.snapshot_id, 0);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn project_threads_cursor_pages_stay_stable_during_new_and_backdated_inserts() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("project-thread-pagination.db");
+        rt.block_on(async {
+            seed_project_thread_fixture(&cx, &pool).await;
+            let baseline = list_project_threads(&cx, &pool, 1, 200, None)
+                .await.into_result().unwrap();
+            let first = list_project_threads(&cx, &pool, 1, 3, None)
+                .await.into_result().unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute(
+                &cx,
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                 VALUES (1000, 1, 1, 'topic', 'concurrent reply', 'body', 999), \
+                        (1001, 1, 1, 'new-backdated', 'concurrent backdated', 'body', -100)",
+                &[],
+            ).await.into_result().unwrap();
+            drop(conn);
+
+            let second = list_project_threads(&cx, &pool, 1, 3, first.next_cursor.as_ref())
+                .await.into_result().unwrap();
+            let previous = list_project_threads(&cx, &pool, 1, 3, second.previous_cursor.as_ref())
+                .await.into_result().unwrap();
+            assert_eq!(previous.threads, first.threads);
+            assert!(previous.previous_cursor.is_none());
+            let mut all = first.threads.clone();
+            let mut next = first.next_cursor;
+            while let Some(cursor) = next {
+                let page = list_project_threads(&cx, &pool, 1, 3, Some(&cursor))
+                    .await.into_result().unwrap();
+                assert_eq!(page.snapshot_id, 21);
+                assert!(page.previous_cursor.is_some());
+                all.extend(page.threads);
+                next = page.next_cursor;
+            }
+            assert_eq!(all, baseline.threads, "no duplicate, missing or newly accepted threads");
+            let refreshed = list_project_threads(&cx, &pool, 1, 200, None)
+                .await.into_result().unwrap();
+            assert_eq!(refreshed.threads.len(), 15);
+            assert_eq!(refreshed.threads[0].subject, "concurrent reply");
+            assert_eq!(refreshed.threads[0].message_count, 4);
+            assert_eq!(refreshed.threads.last().unwrap().thread_id, "new-backdated");
+        });
+    }
+
+    #[test]
+    fn project_threads_bounded_pages_do_not_let_one_busy_thread_hide_older_threads() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("project-thread-bounds.db");
+        rt.block_on(async {
+            seed_project_thread_fixture(&cx, &pool).await;
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            for id in 100..405 {
+                conn.execute(
+                    &cx,
+                    "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                     VALUES (?, 1, 1, ?, 'bounded', 'body', ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::Text(if id < 200 { "busy".into() } else { format!("thread-{id}") }),
+                        Value::BigInt(if id < 200 { 10_000 } else { id }),
+                    ],
+                ).await.into_result().unwrap();
+            }
+            drop(conn);
+            let page = list_project_threads(&cx, &pool, 1, usize::MAX, None)
+                .await.into_result().unwrap();
+            assert_eq!(page.threads.len(), MAX_PROJECT_THREADS_PAGE_SIZE);
+            assert_eq!(page.threads[0].thread_id, "busy");
+            assert_eq!(page.threads[0].message_count, 100);
+            assert_eq!(page.threads[1].thread_id, "thread-404");
+            assert!(page.next_cursor.is_some());
+            let tail = list_project_threads(&cx, &pool, 1, usize::MAX, page.next_cursor.as_ref())
+                .await.into_result().unwrap();
+            assert_eq!(page.threads.len() + tail.threads.len(), 220);
+            assert!(tail.next_cursor.is_none());
+            let one = list_project_threads(&cx, &pool, 1, 0, None)
+                .await.into_result().unwrap();
+            assert_eq!(one.threads.len(), 1);
+            for (snapshot_id, anchor_message_id) in [(-1, 1), (10, 0), (10, 11)] {
+                let cursor = ProjectThreadCursor {
+                    snapshot_id, anchor_message_id, anchor_created_ts: 0, newer: false,
+                };
+                assert!(matches!(list_project_threads(&cx, &pool, 1, 3, Some(&cursor)).await, Outcome::Err(_)));
+            }
+        });
+    }
+
+    #[test]
+    fn canonical_thread_messages_match_browser_keys_without_numeric_seed_collisions() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("canonical-thread-membership.db");
+        rt.block_on(async {
+            seed_project_thread_fixture(&cx, &pool).await;
+            let page = list_project_threads(&cx, &pool, 1, 200, None)
+                .await
+                .into_result()
+                .unwrap();
+            for summary in page.threads {
+                let messages =
+                    list_canonical_thread_messages(&cx, &pool, 1, &summary.thread_id, None)
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(
+                    i64::try_from(messages.len()).unwrap(),
+                    summary.message_count,
+                    "{}",
+                    summary.thread_id
+                );
+                assert!(messages.iter().all(|message| message.project_id == 1));
+                assert_eq!(messages.last().unwrap().id, summary.last_message_id);
+            }
+            for (key, expected) in [
+                ("1", vec![1, 2]),
+                ("8", vec![9]),
+                ("0001", vec![7]),
+                ("12", vec![12, 13]),
+                ("14", vec![14, 15]),
+            ] {
+                let messages = list_canonical_thread_messages(&cx, &pool, 1, key, None)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    messages
+                        .iter()
+                        .map(|message| message.id)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            let limited = list_canonical_thread_messages(&cx, &pool, 1, "topic", Some(2))
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                limited.iter().map(|message| message.id).collect::<Vec<_>>(),
+                [5, 4]
+            );
+            for key in ["", " ", "missing", "+1"] {
+                assert!(
+                    list_canonical_thread_messages(&cx, &pool, 1, key, None)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(
+                list_canonical_thread_messages(&cx, &pool, 2, "8", None)
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .is_empty()
+            );
+            // The MCP/resource seed lookup has an intentionally different API.
+            let seeded = list_thread_messages(&cx, &pool, 1, "8", None)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                seeded.iter().map(|message| message.id).collect::<Vec<_>>(),
+                [8, 9]
+            );
+        });
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn list_numeric_thread_roots_with_replies_returns_only_roots_with_children() {
@@ -26830,6 +33003,393 @@ mod tests {
 
             assert_eq!(roots, vec![root_with_reply_id]);
         });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reservation_lifecycle_blocks_new_work_but_preserves_replay_release_and_history() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for permanent in [false, true] {
+            let (_cx, pool, _dir) =
+                setup_test_pool(&format!("reservation-lifecycle-{permanent}.db"));
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let project_id = ensure_project(&cx, &pool, "/tmp/reservation-lifecycle")
+                    .await
+                    .into_result()
+                    .expect("project")
+                    .id
+                    .unwrap();
+                let agent_id = register_agent(
+                    &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+                )
+                .await
+                .into_result()
+                .expect("agent")
+                .id
+                .unwrap();
+                let message = create_message_with_recipients(
+                    &cx, &pool, project_id, agent_id, "preserved history", "body", None,
+                    "normal", false, "[]", &[(agent_id, "to")],
+                )
+                .await
+                .into_result()
+                .expect("historical message");
+                let paths = ["src/held.rs", "src/release.rs"];
+                let claim = IdempotencyClaim {
+                    project_id,
+                    tool: "file_reservation_paths",
+                    key: "original-grant",
+                    fingerprint: "original-paths-ttl-mode-reason",
+                };
+                let original = create_file_reservations_idempotent(
+                    &cx, &pool, project_id, agent_id, &paths, 3600, true, "original", claim,
+                )
+                .await
+                .into_result()
+                .expect("active grant");
+                let IdempotentOutcome::Fresh(original) = original else {
+                    panic!("first grant must be fresh");
+                };
+                let original_json = serde_json::to_value(&original).unwrap();
+                let ids: Vec<i64> = original.iter().map(|row| row.id.unwrap()).collect();
+                let expected_field = if permanent {
+                    deregister_agent(&cx, &pool, agent_id, now_micros())
+                        .await
+                        .into_result()
+                        .expect("deregister owner");
+                    "agent_deregistered"
+                } else {
+                    set_agent_retired_at(&cx, &pool, agent_id, Some(now_micros()))
+                        .await
+                        .into_result()
+                        .expect("retire owner");
+                    "agent_retired"
+                };
+
+                for path in ["src/new.rs", "src/held.rs"] {
+                    let error = create_file_reservations(
+                        &cx, &pool, project_id, agent_id, &[path], 7200, false, "changed intent",
+                    )
+                    .await
+                    .into_result()
+                    .expect_err("inactive owner cannot acquire or reacquire");
+                    assert!(matches!(error, asupersync::OutcomeError::Err(DbError::InvalidArgument { field, .. }) if field == expected_field));
+                }
+                let error = renew_reservations(
+                    &cx, &pool, project_id, agent_id, 600, None, Some(&ids),
+                )
+                .await
+                .into_result()
+                .expect_err("inactive owner cannot extend leases");
+                assert!(matches!(error, asupersync::OutcomeError::Err(DbError::InvalidArgument { field, .. }) if field == expected_field));
+                let new_claim = IdempotencyClaim {
+                    key: "new-grant",
+                    fingerprint: "new-path-ttl-mode-reason",
+                    ..claim
+                };
+                let error = create_file_reservations_idempotent(
+                    &cx, &pool, project_id, agent_id, &["src/new.rs"], 3600, true, "new work", new_claim,
+                )
+                .await
+                .into_result()
+                .expect_err("a new idempotency key cannot bypass lifecycle admission");
+                assert!(matches!(error, asupersync::OutcomeError::Err(DbError::InvalidArgument { field, .. }) if field == expected_field));
+
+                let stored = list_file_reservations(&cx, &pool, project_id, false)
+                    .await
+                    .into_result()
+                    .expect("retained reservations");
+                assert_eq!(stored.len(), original.len(), "no new lease was inserted");
+                for row in &original {
+                    let retained = stored.iter().find(|stored| stored.id == row.id).unwrap();
+                    assert_eq!(serde_json::to_value(retained).unwrap(), serde_json::to_value(row).unwrap());
+                }
+
+                // An identical retry is historical readback, even after a lease
+                // is released. It must neither extend nor resurrect that lease.
+                for released in [false, true] {
+                    if released {
+                        let rows = release_reservations(
+                            &cx, &pool, project_id, agent_id, Some(&["src/release.rs"]), None,
+                        )
+                        .await
+                        .into_result()
+                        .expect("inactive owner may release existing work");
+                        assert_eq!(rows.len(), 1);
+                        assert_eq!(rows[0].id, original[1].id);
+                    }
+                    let replay = create_file_reservations_idempotent(
+                        &cx, &pool, project_id, agent_id, &paths, 3600, true, "original", claim,
+                    )
+                    .await
+                    .into_result()
+                    .expect("historical grant remains replayable");
+                    let IdempotentOutcome::Replayed(replayed) = replay else {
+                        panic!("retry must replay the original grant");
+                    };
+                    assert_eq!(serde_json::to_value(replayed).unwrap(), original_json);
+                    let retained = get_reservations_by_ids(&cx, &pool, &ids)
+                        .await
+                        .into_result()
+                        .expect("current lease state");
+                    let release_row = retained.iter().find(|row| row.id == original[1].id).unwrap();
+                    assert_eq!(release_row.released_ts.is_some(), released);
+                    for row in &retained {
+                        let old = original.iter().find(|old| old.id == row.id).unwrap();
+                        assert_eq!(row.expires_ts, old.expires_ts);
+                    }
+                }
+
+                let conflict = create_file_reservations_idempotent(
+                    &cx, &pool, project_id, agent_id, &paths, 7200, true, "changed",
+                    IdempotencyClaim { fingerprint: "different-request", ..claim },
+                )
+                .await
+                .into_result()
+                .expect("idempotency conflicts remain classified");
+                assert!(matches!(conflict, IdempotentOutcome::Conflict(_)));
+                let retained_message = get_message(&cx, &pool, message.id.unwrap())
+                    .await
+                    .into_result()
+                    .expect("lifecycle leaves history readable");
+                assert_eq!(retained_message.subject, "preserved history");
+
+                if !permanent {
+                    set_agent_retired_at(&cx, &pool, agent_id, None)
+                        .await
+                        .into_result()
+                        .expect("unretire owner");
+                    let renewed = renew_reservations(
+                        &cx, &pool, project_id, agent_id, 600, None, Some(&[ids[0]]),
+                    )
+                    .await
+                    .into_result()
+                    .expect("unretirement restores renewal");
+                    assert_eq!(renewed.len(), 1);
+                    assert!(renewed[0].expires_ts > original[0].expires_ts);
+                    let granted = create_file_reservations_idempotent(
+                        &cx, &pool, project_id, agent_id, &["src/new.rs"], 3600, true, "new work", new_claim,
+                    )
+                    .await
+                    .into_result()
+                    .expect("unretirement restores grants");
+                    let IdempotentOutcome::Fresh(granted) = granted else {
+                        panic!("refused grants must not consume their idempotency key");
+                    };
+                    assert_eq!(granted.len(), 1);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn reservation_grants_and_renewals_require_an_owner_in_the_requested_project() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("reservation-owner-project.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/reservation-owner")
+                .await
+                .into_result()
+                .expect("owner project")
+                .id
+                .unwrap();
+            let foreign_project_id = ensure_project(&cx, &pool, "/tmp/reservation-foreign")
+                .await
+                .into_result()
+                .expect("foreign project")
+                .id
+                .unwrap();
+            let agent_id = register_agent(
+                &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+            )
+            .await
+            .into_result()
+            .expect("owner")
+            .id
+            .unwrap();
+            let original = create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                agent_id,
+                &["src/held.rs"],
+                3600,
+                true,
+                "own project",
+            )
+            .await
+            .into_result()
+            .expect("valid grant");
+            let id = original[0].id.unwrap();
+            let error = create_file_reservations(
+                &cx,
+                &pool,
+                foreign_project_id,
+                agent_id,
+                &["src/foreign.rs"],
+                3600,
+                true,
+                "wrong project",
+            )
+            .await
+            .into_result()
+            .expect_err("foreign owner cannot grant");
+            assert!(matches!(
+                error,
+                asupersync::OutcomeError::Err(DbError::NotFound { .. })
+            ));
+            let error = renew_reservations(
+                &cx,
+                &pool,
+                foreign_project_id,
+                agent_id,
+                600,
+                None,
+                Some(&[id]),
+            )
+            .await
+            .into_result()
+            .expect_err("foreign owner cannot renew");
+            assert!(matches!(
+                error,
+                asupersync::OutcomeError::Err(DbError::NotFound { .. })
+            ));
+            let foreign_rows = list_file_reservations(&cx, &pool, foreign_project_id, false)
+                .await
+                .into_result()
+                .expect("foreign project remains empty");
+            assert!(foreign_rows.is_empty());
+            let retained = get_reservations_by_ids(&cx, &pool, &[id])
+                .await
+                .into_result()
+                .expect("valid lease remains unchanged");
+            assert_eq!(
+                serde_json::to_value(retained).unwrap(),
+                serde_json::to_value(original).unwrap()
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reservation_lifecycle_is_rechecked_after_waiting_for_pool_admission() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for renewal in [false, true] {
+            let (_cx, pool, _dir) =
+                setup_test_pool(&format!("reservation-retirement-wait-{renewal}.db"));
+            let lifecycle_pool = DbPool::new(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", pool.sqlite_path()),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .expect("independent lifecycle pool");
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let project_id = ensure_project(&cx, &pool, "/tmp/reservation-retirement-wait")
+                    .await
+                    .into_result()
+                    .expect("project")
+                    .id
+                    .unwrap();
+                let agent_id = register_agent(
+                    &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+                )
+                .await
+                .into_result()
+                .expect("owner")
+                .id
+                .unwrap();
+                let original = create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    &["src/held.rs"],
+                    3600,
+                    true,
+                    "original",
+                )
+                .await
+                .into_result()
+                .expect("original grant");
+                drop(
+                    lifecycle_pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("initialize lifecycle pool"),
+                );
+                let held = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("hold sole checkout");
+                let mut waiting = std::pin::pin!(async {
+                    if renewal {
+                        renew_reservations(&cx, &pool, project_id, agent_id, 600, None, None).await
+                    } else {
+                        create_file_reservations(
+                            &cx,
+                            &pool,
+                            project_id,
+                            agent_id,
+                            &["src/new.rs"],
+                            3600,
+                            true,
+                            "queued grant",
+                        )
+                        .await
+                    }
+                });
+                {
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+                }
+                // A real lifecycle write commits through another pool while the
+                // reservation is waiting, after any tool-level identity lookup.
+                set_agent_retired_at(&cx, &lifecycle_pool, agent_id, Some(now_micros()))
+                    .await
+                    .into_result()
+                    .expect("retire while reservation waits");
+                drop(held);
+                let error =
+                    asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), waiting)
+                        .await
+                        .expect("reservation admission watchdog")
+                        .into_result()
+                        .expect_err("retirement wins before reservation admission");
+                assert!(matches!(
+                    error,
+                    asupersync::OutcomeError::Err(DbError::InvalidArgument {
+                        field: "agent_retired",
+                        ..
+                    })
+                ));
+                let stored = list_file_reservations(&cx, &pool, project_id, false)
+                    .await
+                    .into_result()
+                    .expect("unchanged reservations");
+                assert_eq!(
+                    serde_json::to_value(stored).unwrap(),
+                    serde_json::to_value(original).unwrap()
+                );
+            });
+        }
     }
 
     #[test]
@@ -27134,7 +33694,9 @@ mod tests {
                     project_id,
                     agent_id: holder_id,
                     created_at_or_before: Some(cutoff),
+                    agent_last_active_at_or_before: None,
                 }),
+                None,
             )
             .await
             .into_result()
@@ -27174,6 +33736,173 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn broad_release_rechecks_revival_after_waiting_for_final_write_admission() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for revived in [false, true] {
+            let (_cx, pool, _dir) = setup_test_pool(&format!("broad-release-revival-{revived}.db"));
+            let revival_pool = DbPool::new(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", pool.sqlite_path()),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .expect("independent revival pool");
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let project_id = ensure_project(&cx, &pool, "/tmp/broad-release-revival")
+                    .await
+                    .into_result()
+                    .expect("project")
+                    .id
+                    .unwrap();
+                let holder = register_agent(
+                    &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+                )
+                .await
+                .into_result()
+                .expect("holder");
+                let agent_id = holder.id.unwrap();
+                let original = create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    &["src/renewed.rs"],
+                    3600,
+                    true,
+                    "original session",
+                )
+                .await
+                .into_result()
+                .expect("original lease");
+                let ids = [original[0].id.unwrap()];
+                let cutoff = now_micros();
+                assert!(holder.last_active_ts <= cutoff);
+                assert!(original[0].created_ts <= cutoff);
+                drop(
+                    revival_pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("initialize independent pool"),
+                );
+
+                // Candidate selection has already happened. Hold the only
+                // checkout so a durable heartbeat and renewal can commit
+                // after that observation but before the release transaction.
+                let held = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("sole checkout");
+                let mut waiting = std::pin::pin!(release_reservations_by_ids_with_constraints(
+                    &cx,
+                    &pool,
+                    &ids,
+                    ReleaseReservationExpiryConstraint::Any,
+                    Some(ReleaseReservationScope {
+                        project_id,
+                        agent_id,
+                        created_at_or_before: Some(cutoff),
+                        agent_last_active_at_or_before: Some(cutoff),
+                    }),
+                    None,
+                ));
+                {
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+                }
+                let renewed = if revived {
+                    assert!(
+                        touch_agent(&cx, &revival_pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("durable revival heartbeat")
+                    );
+                    let renewed = renew_reservations(
+                        &cx,
+                        &revival_pool,
+                        project_id,
+                        agent_id,
+                        600,
+                        None,
+                        Some(&ids),
+                    )
+                    .await
+                    .into_result()
+                    .expect("renew older lease while release waits");
+                    assert_eq!(renewed.len(), 1);
+                    assert_eq!(renewed[0].created_ts, original[0].created_ts);
+                    assert!(renewed[0].expires_ts > original[0].expires_ts);
+                    let conn = revival_pool.acquire(&cx).await.into_result().unwrap();
+                    let activity = conn
+                        .query_sync(
+                            "SELECT last_active_ts FROM agents WHERE id = ?",
+                            &[Value::BigInt(agent_id)],
+                        )
+                        .expect("persisted revival");
+                    assert!(activity[0].get_named::<i64>("last_active_ts").unwrap() > cutoff);
+                    renewed
+                } else {
+                    original.clone()
+                };
+                drop(held);
+                let released =
+                    asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), waiting)
+                        .await
+                        .expect("release admission watchdog")
+                        .into_result()
+                        .expect("broad release replay");
+                assert_eq!(released.len(), usize::from(!revived));
+
+                let retained = get_reservations_by_ids(&cx, &pool, &ids)
+                    .await
+                    .into_result()
+                    .expect("read lease after release decision");
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let ledger = conn
+                    .query_sync("SELECT reservation_id FROM file_reservation_releases", &[])
+                    .expect("release ledger");
+                assert_eq!(ledger.len(), usize::from(!revived));
+                drop(conn);
+                if revived {
+                    assert_eq!(
+                        serde_json::to_value(&retained).unwrap(),
+                        serde_json::to_value(&renewed).unwrap(),
+                        "refused broad replay leaves the renewed lease unchanged"
+                    );
+                    let narrow = release_reservations_with_created_cutoff(
+                        &cx,
+                        &pool,
+                        project_id,
+                        agent_id,
+                        None,
+                        Some(&ids),
+                        Some(cutoff),
+                    )
+                    .await
+                    .into_result()
+                    .expect("explicit older intent still owns its exact lease scope");
+                    assert_eq!(narrow.len(), 1);
+                    assert_eq!(narrow[0].id, Some(ids[0]));
+                } else {
+                    assert_eq!(released[0].id, ids[0]);
+                    assert!(retained[0].released_ts.is_some());
+                }
+            });
+        }
     }
 
     #[test]
@@ -27588,6 +34317,318 @@ mod tests {
             .expect("read released_ts");
             assert_eq!(rows.len(), 1);
             assert!(rows[0].get(0).and_then(value_as_i64).is_some());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reservation_read_snapshots_remain_available_and_fresh_while_a_writer_is_active() {
+        const CHILD: &str = "AM_TEST_RESERVATION_READ_SNAPSHOT_CHILD";
+        type LeaseState = std::collections::BTreeMap<i64, i64>;
+        struct ExpectedReads {
+            active: LeaseState,
+            unreleased: LeaseState,
+            released: LeaseState,
+            last_mail: i64,
+        }
+
+        fn lease_state(rows: &[FileReservationRow]) -> LeaseState {
+            rows.iter()
+                .map(|row| (row.id.expect("reservation id"), row.expires_ts))
+                .collect()
+        }
+
+        // SHM contains legitimate reader coordination state; the primary and
+        // WAL are the durable bytes that an observation must not publish.
+        fn durable_family(path: &std::path::Path) -> [Option<Vec<u8>>; 2] {
+            ["", "-wal"].map(|suffix| {
+                let mut member = path.as_os_str().to_os_string();
+                member.push(suffix);
+                match std::fs::read(std::path::PathBuf::from(member)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => panic!("read durable SQLite family: {error}"),
+                }
+            })
+        }
+
+        async fn assert_reads(
+            cx: &Cx,
+            pool: &DbPool,
+            project_id: i64,
+            agent_id: i64,
+            expected: &ExpectedReads,
+        ) {
+            let active = get_active_reservations(cx, pool, project_id)
+                .await
+                .into_result()
+                .expect("active view must not acquire the writer lock");
+            assert_eq!(lease_state(&active), expected.active);
+            let unreleased = list_unreleased_file_reservations(cx, pool, project_id)
+                .await
+                .into_result()
+                .expect("cleanup listing must not acquire the writer lock");
+            assert_eq!(lease_state(&unreleased), expected.unreleased);
+            let released = list_released_unexpired_reservations(cx, pool, project_id)
+                .await
+                .into_result()
+                .expect("release archive view must not acquire the writer lock");
+            assert_eq!(lease_state(&released), expected.released);
+            assert!(released.iter().all(|row| row.released_ts.is_some()));
+            let listed = list_file_reservations(cx, pool, project_id, true)
+                .await
+                .into_result()
+                .expect("active resource listing");
+            assert_eq!(lease_state(&listed), expected.active);
+
+            // Exercise pagination's SQL-level ledger subtraction separately
+            // from the unpaginated candidate/ledger merge.
+            let mut pages = Vec::new();
+            for offset in 0..expected.active.len() {
+                let page = list_file_reservations_page(cx, pool, project_id, true, 1, offset)
+                    .await
+                    .into_result()
+                    .expect("active resource page");
+                assert_eq!(page.len(), 1);
+                pages.extend(page);
+            }
+            assert_eq!(pages.len(), expected.active.len());
+            assert_eq!(lease_state(&pages), expected.active);
+            let snapshot = get_reservation_conflict_snapshot(
+                cx,
+                pool,
+                "/reservation-read-snapshot",
+                "BlueLake",
+                100,
+            )
+            .await
+            .into_result()
+            .expect("authoritative guard snapshot");
+            assert_eq!(snapshot.project.id, Some(project_id));
+            assert_eq!(snapshot.caller_agent_id, agent_id);
+            assert!(!snapshot.overflow);
+            assert_eq!(
+                snapshot
+                    .reservations
+                    .iter()
+                    .map(|row| (row.id, row.expires_ts))
+                    .collect::<LeaseState>(),
+                expected.active,
+            );
+            assert_eq!(
+                get_agent_last_mail_activity(cx, pool, agent_id, project_id)
+                    .await
+                    .into_result()
+                    .expect("mail activity observation"),
+                Some(expected.last_mail),
+            );
+        }
+
+        // The retry budget is a process-wide LazyLock. Keep the negative
+        // control bounded without changing any other test's retry policy.
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test");
+        if std::env::var(CHILD).as_deref() != Ok(name) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, name)
+                .env("FSQLITE_CONCURRENT_RETRIES", "0")
+                .env("FSQLITE_CONCURRENT_MODE", "false")
+                .output()
+                .expect("run isolated reservation snapshot regression");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "reservation snapshot regression failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let (_cx, pool, dir) = setup_test_pool("reservation-read-snapshot.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/reservation-read-snapshot")
+                .await
+                .into_result()
+                .expect("project")
+                .id
+                .unwrap();
+            let agent_id = register_agent(
+                &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+            )
+            .await
+            .into_result()
+            .expect("holder")
+            .id
+            .unwrap();
+            let leases = create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                agent_id,
+                &["src/closed.rs", "src/released.rs", "src/renewed.rs", "src/expired.rs"],
+                3600,
+                true,
+                "snapshot fixture",
+            )
+            .await
+            .into_result()
+            .expect("initial leases");
+            let lease = |path| {
+                leases
+                    .iter()
+                    .find(|row| row.path_pattern == path)
+                    .expect("named lease")
+            };
+            let closed = lease("src/closed.rs");
+            let released = lease("src/released.rs");
+            let renewed = lease("src/renewed.rs");
+            let expired = lease("src/expired.rs");
+            release_reservations_by_ids(&cx, &pool, &[closed.id.unwrap()])
+                .await
+                .into_result()
+                .expect("pre-existing release");
+
+            let db_path = dir.path().join("reservation-read-snapshot.db");
+            let writer = crate::DbConn::open_file(db_path.to_str().unwrap())
+                .expect("independent native writer");
+            writer
+                .execute_raw("PRAGMA wal_autocheckpoint = 0")
+                .expect("retain committed WAL for the publication control");
+            writer
+                .execute_raw("PRAGMA busy_timeout = 0")
+                .expect("bounded writer admission");
+            writer.execute_raw("BEGIN IMMEDIATE").unwrap();
+            writer
+                .execute_sync(
+                    "UPDATE file_reservations SET expires_ts = 1 WHERE id = ?",
+                    &[Value::BigInt(expired.id.unwrap())],
+                )
+                .expect("expired but unreleased fixture");
+            writer
+                .execute_sync(
+                    "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (1, ?, ?, 'Before', 'Committed activity', 100)",
+                    &[Value::BigInt(project_id), Value::BigInt(agent_id)],
+                )
+                .expect("committed mail activity");
+            writer.execute_raw("COMMIT").unwrap();
+
+            let read_pool = DbPool::new_query_only(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", db_path.display()),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .expect("query-only reader pool");
+            let before = ExpectedReads {
+                active: [
+                    (released.id.unwrap(), released.expires_ts),
+                    (renewed.id.unwrap(), renewed.expires_ts),
+                ]
+                .into(),
+                unreleased: [
+                    (released.id.unwrap(), released.expires_ts),
+                    (renewed.id.unwrap(), renewed.expires_ts),
+                    (expired.id.unwrap(), 1),
+                ]
+                .into(),
+                released: [(closed.id.unwrap(), closed.expires_ts)].into(),
+                last_mail: 100,
+            };
+            for reader in [&pool, &read_pool] {
+                assert_reads(&cx, reader, project_id, agent_id, &before).await;
+                let conn = reader.acquire(&cx).await.into_result().unwrap();
+                conn.execute_sync("PRAGMA busy_timeout = 0", &[])
+                    .expect("fail promptly if a reader attempts writer admission");
+            }
+
+            let new_id = leases.iter().filter_map(|row| row.id).max().unwrap() + 1;
+            let new_expiry = renewed.expires_ts + 120_000_000;
+            let release_ts = now_micros();
+            writer.execute_raw("BEGIN IMMEDIATE").unwrap();
+            // A ledger-only release must disappear from every active view and
+            // appear in the released view only after this writer commits.
+            writer
+                .execute_sync(
+                    "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (?, ?)",
+                    &[Value::BigInt(released.id.unwrap()), Value::BigInt(release_ts)],
+                )
+                .expect("uncommitted release");
+            writer
+                .execute_sync(
+                    "UPDATE file_reservations SET expires_ts = ? WHERE id = ?",
+                    &[Value::BigInt(new_expiry), Value::BigInt(renewed.id.unwrap())],
+                )
+                .expect("uncommitted renewal");
+            writer
+                .execute_sync(
+                    "INSERT INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     VALUES (?, ?, ?, 'src/new.rs', 1, 'Concurrent grant', ?, ?)",
+                    &[
+                        Value::BigInt(new_id),
+                        Value::BigInt(project_id),
+                        Value::BigInt(agent_id),
+                        Value::BigInt(release_ts),
+                        Value::BigInt(new_expiry),
+                    ],
+                )
+                .expect("uncommitted grant");
+            writer
+                .execute_sync(
+                    "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (2, ?, ?, 'After', 'Uncommitted activity', 200)",
+                    &[Value::BigInt(project_id), Value::BigInt(agent_id)],
+                )
+                .expect("uncommitted mail activity");
+            let held_family = durable_family(&db_path);
+            for reader in [&pool, &read_pool] {
+                assert_reads(&cx, reader, project_id, agent_id, &before).await;
+                assert_eq!(
+                    durable_family(&db_path),
+                    held_family,
+                    "reads must not publish the held writer's changes"
+                );
+            }
+
+            writer.execute_raw("COMMIT").expect("commit independent writer");
+            let committed_family = durable_family(&db_path);
+            assert!(
+                committed_family[1].as_ref().is_some_and(|wal| wal.len() > 32),
+                "the no-checkpoint control must retain actual committed WAL frames"
+            );
+            let after = ExpectedReads {
+                active: [(renewed.id.unwrap(), new_expiry), (new_id, new_expiry)].into(),
+                unreleased: [
+                    (renewed.id.unwrap(), new_expiry),
+                    (expired.id.unwrap(), 1),
+                    (new_id, new_expiry),
+                ]
+                .into(),
+                released: [
+                    (closed.id.unwrap(), closed.expires_ts),
+                    (released.id.unwrap(), released.expires_ts),
+                ]
+                .into(),
+                last_mail: 200,
+            };
+            for reader in [&pool, &read_pool] {
+                assert_reads(&cx, reader, project_id, agent_id, &after).await;
+                assert_eq!(
+                    durable_family(&db_path),
+                    committed_family,
+                    "fresh pooled reads must not checkpoint or rewrite committed WAL"
+                );
+            }
         });
     }
 
@@ -28235,6 +35276,789 @@ mod tests {
         });
     }
 
+    async fn stale_release_candidate_for_test(
+        cx: &Cx,
+        pool: &DbPool,
+        project_id: i64,
+        name: &str,
+    ) -> StaleReservationCandidate {
+        let agent = register_agent(cx, pool, project_id, name, "test", "test", None, None, None)
+            .await
+            .into_result()
+            .expect("stale holder");
+        let agent_id = agent.id.expect("holder id");
+        let path = format!("src/{name}.rs");
+        let reservation = create_file_reservations(
+            cx,
+            pool,
+            project_id,
+            agent_id,
+            &[path.as_str()],
+            3600,
+            true,
+            "stale observation",
+        )
+        .await
+        .into_result()
+        .expect("stale lease")
+        .pop()
+        .expect("lease row");
+        {
+            let conn = acquire_conn(cx, pool)
+                .await
+                .into_result()
+                .expect("fixture connection");
+            conn.execute_sync(
+                "UPDATE agents SET last_active_ts = 0 WHERE id = ?",
+                &[Value::BigInt(agent_id)],
+            )
+            .expect("inactive fixture holder");
+        }
+        let agent = get_agent_by_id_fresh(cx, pool, agent_id)
+            .await
+            .into_result()
+            .expect("observe current holder");
+        let last_mail_activity_ts = get_agent_last_mail_activity(cx, pool, agent_id, project_id)
+            .await
+            .into_result()
+            .expect("observe current mail");
+        StaleReservationCandidate {
+            reservation,
+            agent_last_active_ts: agent.last_active_ts,
+            last_mail_activity_ts,
+        }
+    }
+
+    #[test]
+    fn stale_release_request_cancellation_before_commit_rolls_back_rows_and_ledger() {
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                BEFORE_STALE_RELEASE_COMMIT.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        let _clear_hook = ClearHook;
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("stale-release-cancel-before-commit.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/stale-release-cancel-before-commit")
+                .await.into_result().expect("project").id.expect("project id");
+            let candidate = stale_release_candidate_for_test(&cx, &pool, project_id, "BlueLake")
+                .await;
+            let id = candidate.reservation.id.expect("reservation id");
+            let original = candidate.reservation.clone();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let cancelled_at_commit = Arc::clone(&cancelled);
+            BEFORE_STALE_RELEASE_COMMIT.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move |conn| {
+                    // This reads the writer's own uncommitted transaction:
+                    // both mutations really happened before cancellation.
+                    let base = conn.query_sync(
+                        "SELECT released_ts FROM file_reservations WHERE id = ?",
+                        &[Value::BigInt(id)],
+                    ).expect("staged base release");
+                    assert!(base[0].get_named::<i64>("released_ts").unwrap() > 0);
+                    let ledger = conn.query_sync(
+                        "SELECT reservation_id FROM file_reservation_releases WHERE reservation_id = ?",
+                        &[Value::BigInt(id)],
+                    ).expect("staged release ledger");
+                    assert_eq!(ledger.len(), 1);
+                    cancelled_at_commit.store(true, Ordering::SeqCst);
+                }));
+            });
+            let outcome = release_stale_reservations_if_live(
+                &cx, &pool, project_id, &[candidate], now_micros(), 0, 0,
+                &|| !cancelled.load(Ordering::SeqCst),
+            ).await;
+            assert!(matches!(outcome, Outcome::Cancelled(_)), "{outcome:?}");
+            assert!(cancelled.load(Ordering::SeqCst), "reached the real pre-commit boundary");
+            assert!(BEFORE_STALE_RELEASE_COMMIT.with_borrow(Option::is_none));
+            assert!(!cx.is_cancel_requested(), "request refusal does not cancel ambient work");
+            let rows = get_reservations_by_ids(&cx, &pool, &[id])
+                .await.into_result().expect("base row after rollback");
+            assert_eq!(serde_json::to_value(&rows[0]).unwrap(), serde_json::to_value(&original).unwrap());
+            let conn = pool.acquire(&cx).await.into_result().expect("verification connection");
+            let ledger = conn.query_sync(
+                "SELECT reservation_id FROM file_reservation_releases WHERE reservation_id = ?",
+                &[Value::BigInt(id)],
+            ).expect("ledger after rollback");
+            assert!(ledger.is_empty(), "request refusal rolls back both release writes");
+        });
+    }
+
+    #[test]
+    fn reservation_revisions_order_same_expiry_intent_and_reject_aba_cleanup() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("reservation-revisions.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/reservation-revisions")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let candidate =
+                stale_release_candidate_for_test(&cx, &pool, project_id, "BlueLake").await;
+            let original = candidate.reservation.clone();
+            let id = original.id.unwrap();
+            assert_eq!(original.revision, 1, "new grants start at revision one");
+            let observed_at = now_micros();
+
+            for (exclusive, reason, revision) in [
+                (true, "stale observation", 1),
+                (false, "observing", 2),
+                (true, "stale observation", 3),
+            ] {
+                let rows = create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    original.agent_id,
+                    &[original.path_pattern.as_str()],
+                    1,
+                    exclusive,
+                    reason,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, Some(id));
+                assert_eq!(rows[0].created_ts, original.created_ts);
+                assert_eq!(rows[0].expires_ts, original.expires_ts);
+                assert_eq!(rows[0].revision, revision);
+                assert_eq!(rows[0].exclusive, i64::from(exclusive));
+                assert_eq!(rows[0].reason, reason);
+            }
+
+            // Intent has returned to exactly the observed values, including
+            // expiry. Only the durable revision exposes these intervening
+            // writes; cleanup must not consume the renewed coordination claim.
+            let released =
+                release_stale_reservations(&cx, &pool, project_id, &[candidate], observed_at, 1, 0)
+                    .await
+                    .into_result()
+                    .unwrap();
+            assert_eq!(released, Vec::<i64>::new());
+            let renewed = renew_reservations(
+                &cx,
+                &pool,
+                project_id,
+                original.agent_id,
+                60,
+                None,
+                Some(&[id]),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(renewed[0].revision, 4);
+            assert_eq!(renewed[0].expires_ts, original.expires_ts + 60_000_000);
+            let stored = get_reservations_by_ids(&cx, &pool, &[id])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&stored).unwrap(),
+                serde_json::to_value(&renewed).unwrap()
+            );
+            assert!(stored[0].released_ts.is_none());
+        });
+    }
+
+    #[test]
+    fn reservation_revision_exhaustion_rolls_back_grants_and_renewals() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("reservation-revision-exhaustion.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/reservation-revision-exhaustion")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let original = stale_release_candidate_for_test(&cx, &pool, project_id, "BlueLake")
+                .await
+                .reservation;
+            let id = original.id.unwrap();
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE file_reservations SET revision = ? WHERE id = ?",
+                    &[Value::BigInt(i64::MAX), Value::BigInt(id)],
+                )
+                .unwrap();
+            }
+            let before = get_reservations_by_ids(&cx, &pool, &[id])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(before[0].revision, i64::MAX);
+
+            // The first path inserts successfully inside the transaction. The
+            // exhausted second path must roll the whole batch back, without
+            // wrapping the ordering counter or leaking the first grant.
+            let error = create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                original.agent_id,
+                &["src/new.rs", original.path_pattern.as_str()],
+                1,
+                false,
+                "new intent",
+            )
+            .await
+            .into_result()
+            .expect_err("exhausted revision refuses mutation");
+            assert!(error.to_string().contains("revision exhausted"), "{error}");
+            let error = renew_reservations(
+                &cx,
+                &pool,
+                project_id,
+                original.agent_id,
+                60,
+                None,
+                Some(&[id]),
+            )
+            .await
+            .into_result()
+            .expect_err("exhausted revision refuses renewal");
+            assert!(error.to_string().contains("revision exhausted"), "{error}");
+            let after = list_file_reservations(&cx, &pool, project_id, false)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&after).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+
+            // Terminal release does not require another active revision and
+            // must stay possible even when the version counter is exhausted.
+            assert_eq!(
+                release_reservations_by_ids(&cx, &pool, &[id])
+                    .await
+                    .into_result()
+                    .unwrap(),
+                1
+            );
+            let terminal = get_reservations_by_ids(&cx, &pool, &[id])
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(terminal[0].revision, i64::MAX);
+            assert!(terminal[0].released_ts.is_some());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stale_release_revalidates_lease_and_activity_in_write_transaction() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("stale-release-revalidation.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project = ensure_project(&cx, &pool, "/tmp/stale-release-revalidation")
+                .await
+                .into_result()
+                .expect("project");
+            let project_id = project.id.expect("project id");
+            let mut candidates = Vec::new();
+            for name in [
+                "BlueLake",
+                "GreenLake",
+                "RedLake",
+                "GoldLake",
+                "SilverLake",
+                "AmberLake",
+                "PurpleLake",
+                "WhiteLake",
+                "BlackLake",
+                "OrangeLake",
+                "TealLake",
+                "PinkLake",
+                "AzureLake",
+                "CyanLake",
+            ] {
+                candidates
+                    .push(stale_release_candidate_for_test(&cx, &pool, project_id, name).await);
+            }
+            let ids: Vec<i64> = candidates
+                .iter()
+                .map(|candidate| candidate.reservation.id.unwrap())
+                .collect();
+            let agent_ids: Vec<i64> = candidates
+                .iter()
+                .map(|candidate| candidate.reservation.agent_id)
+                .collect();
+            let sender = register_agent(
+                &cx,
+                &pool,
+                project_id,
+                "MistyRiver",
+                "test",
+                "test",
+                None,
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .expect("sender");
+            let incoming = create_message_with_recipients_topic(
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "activity race",
+                "A delivery is not activity until its recipient acts.",
+                None,
+                None,
+                None,
+                "normal",
+                true,
+                "[]",
+                &[(agent_ids[5], "to"), (agent_ids[6], "to")],
+                Some("to"),
+            )
+            .await
+            .into_result()
+            .expect("direct and shared delivery");
+            let message_id = incoming.id.unwrap();
+            for candidate in &mut candidates {
+                candidate.last_mail_activity_ts = get_agent_last_mail_activity(
+                    &cx,
+                    &pool,
+                    candidate.reservation.agent_id,
+                    project_id,
+                )
+                .await
+                .into_result()
+                .expect("capture mail before recipient actions");
+                assert_eq!(candidate.last_mail_activity_ts, None);
+            }
+            let observed_at = now_micros();
+
+            // These real writes happen after the cleanup observation and before
+            // release admission. No sleeps or mocked database outcomes are used.
+            let renewed = renew_reservations(
+                &cx,
+                &pool,
+                project_id,
+                agent_ids[1],
+                7200,
+                None,
+                Some(&[ids[1]]),
+            )
+            .await
+            .into_result()
+            .expect("renew after scan");
+            assert!(renewed[0].expires_ts > candidates[1].reservation.expires_ts);
+            assert!(
+                touch_agent(&cx, &pool, agent_ids[2])
+                    .await
+                    .into_result()
+                    .unwrap()
+            );
+            create_message(
+                &cx,
+                &pool,
+                project_id,
+                agent_ids[4],
+                "still working",
+                "active",
+                None,
+                "normal",
+                false,
+                "[]",
+            )
+            .await
+            .into_result()
+            .expect("send after scan");
+            mark_message_read(&cx, &pool, agent_ids[5], message_id)
+                .await
+                .into_result()
+                .expect("direct read after scan");
+            acknowledge_message(&cx, &pool, agent_ids[6], message_id)
+                .await
+                .into_result()
+                .expect("direct ack after scan");
+            mark_message_read(&cx, &pool, agent_ids[7], message_id)
+                .await
+                .into_result()
+                .expect("shared read after scan");
+            acknowledge_message(&cx, &pool, agent_ids[8], message_id)
+                .await
+                .into_result()
+                .expect("shared ack after scan");
+            let reacquired = create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                agent_ids[9],
+                &[candidates[9].reservation.path_pattern.as_str()],
+                1,
+                false,
+                "new work with unchanged expiry",
+            )
+            .await
+            .into_result()
+            .expect("same-expiry reacquisition");
+            assert_eq!(
+                reacquired[0].expires_ts,
+                candidates[9].reservation.expires_ts
+            );
+            {
+                let conn = acquire_conn(&cx, &pool)
+                    .await
+                    .into_result()
+                    .expect("fixture writes");
+                conn.execute_sync(
+                    "UPDATE agents SET reaper_exempt = 1 WHERE id = ?",
+                    &[Value::BigInt(agent_ids[3])],
+                )
+                .expect("exempt after scan without changing heartbeat");
+                conn.execute_sync(
+                    "UPDATE file_reservations SET created_ts = created_ts + 1 WHERE id = ?",
+                    &[Value::BigInt(ids[10])],
+                )
+                .expect("replace identity after scan");
+                conn.execute_sync(
+                    "UPDATE file_reservations SET agent_id = ? WHERE id = ?",
+                    &[Value::BigInt(agent_ids[0]), Value::BigInt(ids[11])],
+                )
+                .expect("change holder after scan");
+                conn.execute_sync(
+                    "UPDATE file_reservations SET path_pattern = 'src/replaced.rs' WHERE id = ?",
+                    &[Value::BigInt(ids[12])],
+                )
+                .expect("change path after scan");
+            }
+            let expected = vec![ids[0], ids[13]];
+            let released = release_stale_reservations(
+                &cx,
+                &pool,
+                project_id,
+                &candidates,
+                observed_at,
+                1_800_000_000,
+                900_000_000,
+            )
+            .await
+            .into_result()
+            .expect("guarded release");
+            assert_eq!(
+                released, expected,
+                "only unchanged eligible leases may be revoked"
+            );
+            let rows = get_reservations_by_ids(&cx, &pool, &ids)
+                .await
+                .into_result()
+                .expect("committed lease state");
+            assert_eq!(rows.len(), ids.len());
+            for row in rows {
+                assert_eq!(
+                    row.released_ts.is_some(),
+                    expected.contains(&row.id.unwrap())
+                );
+            }
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("ledger connection");
+            let ledger = conn
+                .query_sync(
+                    "SELECT reservation_id FROM file_reservation_releases ORDER BY reservation_id",
+                    &[],
+                )
+                .expect("release ledger");
+            let ledger_ids: Vec<i64> = ledger
+                .iter()
+                .map(|row| row.get_named("reservation_id").unwrap())
+                .collect();
+            assert_eq!(ledger_ids, expected);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stale_release_rolls_back_earlier_candidates_when_activity_is_unreadable() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("stale-release-rollback.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/stale-release-rollback")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let first = stale_release_candidate_for_test(&cx, &pool, project_id, "BlueLake").await;
+            let second =
+                stale_release_candidate_for_test(&cx, &pool, project_id, "GreenLake").await;
+            let ids = [
+                first.reservation.id.unwrap(),
+                second.reservation.id.unwrap(),
+            ];
+            let observed_at = now_micros();
+            let message = create_message(
+                &cx,
+                &pool,
+                project_id,
+                second.reservation.agent_id,
+                "unreadable activity",
+                "test",
+                None,
+                "normal",
+                false,
+                "[]",
+            )
+            .await
+            .into_result()
+            .expect("actual mail row");
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE messages SET created_ts = 'unreadable' WHERE id = ?",
+                    &[Value::BigInt(message.id.unwrap())],
+                )
+                .expect("corrupt second holder's activity evidence");
+            }
+            let candidates = [first, second];
+            let error = release_stale_reservations(
+                &cx,
+                &pool,
+                project_id,
+                &candidates,
+                observed_at,
+                1_800_000_000,
+                900_000_000,
+            )
+            .await
+            .into_result()
+            .expect_err("unreadable evidence must abort the transaction");
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid mail activity timestamp"),
+                "{error}"
+            );
+            let rows = get_reservations_by_ids(&cx, &pool, &ids)
+                .await
+                .into_result()
+                .expect("rolled-back lease state");
+            assert!(rows.iter().all(|row| row.released_ts.is_none()));
+            {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                assert!(
+                    conn.query_sync("SELECT reservation_id FROM file_reservation_releases", &[])
+                        .unwrap()
+                        .is_empty(),
+                    "the first candidate's ledger write must roll back too"
+                );
+                conn.execute_sync(
+                    "UPDATE messages SET created_ts = 0 WHERE id = ?",
+                    &[Value::BigInt(message.id.unwrap())],
+                )
+                .expect("restore no positive activity");
+            }
+            assert_eq!(
+                release_stale_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    &candidates,
+                    observed_at,
+                    1_800_000_000,
+                    900_000_000,
+                )
+                .await
+                .into_result()
+                .expect("later valid proof still releases"),
+                ids
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_release_transaction_rolls_back_before_returning_checkout_to_pool() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (healthy_cx, pool, _dir) = setup_test_pool("cancelled-release-rollback.db");
+        rt.block_on(async {
+            let project_id = ensure_project(&healthy_cx, &pool, "/tmp/cancelled-release-rollback")
+                .await.into_result().unwrap().id.unwrap();
+            let candidate = stale_release_candidate_for_test(
+                &healthy_cx, &pool, project_id, "BlueLake",
+            ).await;
+            let id = candidate.reservation.id.unwrap();
+            for cancel_after_mutation in [false, true] {
+                let request_cx = Cx::for_testing();
+                {
+                    let conn = acquire_conn(&healthy_cx, &pool).await.into_result().unwrap();
+                    let tracked = tracked(&*conn);
+                    if !cancel_after_mutation {
+                        request_cx.cancel_with(asupersync::types::CancelKind::User, Some("before begin"));
+                    }
+                    let outcome: Outcome<(), DbError> = async {
+                        try_in_tx!(
+                            &request_cx, &tracked, begin_immediate_tx(&request_cx, &tracked).await
+                        );
+                        // Exactly the base-row and ledger mutations performed
+                        // by the release primitive, on a real pooled database.
+                        let released_ts = now_micros();
+                        try_in_tx!(
+                            &request_cx,
+                            &tracked,
+                            map_sql_outcome(traw_execute(
+                                &request_cx,
+                                &tracked,
+                                "UPDATE file_reservations SET released_ts = ? WHERE id = ?",
+                                &[Value::BigInt(released_ts), Value::BigInt(id)],
+                            ).await)
+                        );
+                        try_in_tx!(
+                            &request_cx,
+                            &tracked,
+                            map_sql_outcome(traw_execute(
+                                &request_cx,
+                                &tracked,
+                                "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (?, ?)",
+                                &[Value::BigInt(id), Value::BigInt(released_ts)],
+                            ).await)
+                        );
+                        request_cx.cancel_with(
+                            asupersync::types::CancelKind::User, Some("after release candidate write"),
+                        );
+                        // The real SQL adapter now rejects the next statement.
+                        // Exercise try_in_tx's cancellation cleanup, rather
+                        // than calling a replacement rollback in this fixture.
+                        try_in_tx!(
+                            &request_cx, &tracked,
+                            map_sql_outcome(traw_query(&request_cx, &tracked, "SELECT 1", &[]).await)
+                        );
+                        Outcome::Ok(())
+                    }.await;
+                    assert!(matches!(outcome, Outcome::Cancelled(_)));
+                    assert!(request_cx.is_cancel_requested(), "cleanup must not clear cancellation");
+                    assert!(tracked.retire_on_drop.is_some());
+                    assert!(!tracked.retire_on_drop.unwrap().load(Ordering::Acquire),
+                        "successful or already-idle rollback keeps a healthy checkout reusable");
+                }
+                // A single-slot pool must return a connection in autocommit,
+                // with no release bits left for a later caller to commit.
+                let conn = acquire_conn(&healthy_cx, &pool).await.into_result().unwrap();
+                conn.execute_raw("BEGIN IMMEDIATE")
+                    .expect("cancelled checkout must not retain an open transaction");
+                let rows = conn.query_sync(
+                    "SELECT released_ts FROM file_reservations WHERE id = ?",
+                    &[Value::BigInt(id)],
+                ).unwrap();
+                assert!(rows[0].get_named::<Option<i64>>("released_ts").unwrap().is_none());
+                assert!(conn.query_sync("SELECT reservation_id FROM file_reservation_releases", &[])
+                    .unwrap().is_empty(), "cancelled release ledger must roll back");
+                conn.execute_raw("COMMIT").expect("next owner's transaction remains usable");
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stale_release_requires_shared_activity_authority_except_for_legacy_absence() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for case in [
+            "legacy",
+            "receipts_missing",
+            "deliveries_missing",
+            "events_retained",
+            "unreadable",
+        ] {
+            let (_cx, pool, _dir) = setup_test_pool(&format!("stale-shared-{case}.db"));
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let project_id = ensure_project(&cx, &pool, "/tmp/stale-shared-authority")
+                    .await.into_result().unwrap().id.unwrap();
+                let candidate = stale_release_candidate_for_test(&cx, &pool, project_id, "BlueLake").await;
+                let id = candidate.reservation.id.unwrap();
+                let agent_id = candidate.reservation.agent_id;
+                let observed_at = now_micros();
+                if case == "events_retained" {
+                    let foreign_project = ensure_project(&cx, &pool, "/tmp/stale-shared-foreign")
+                        .await.into_result().unwrap().id.unwrap();
+                    let foreign_sender = register_agent(
+                        &cx, &pool, foreign_project, "GreenLake", "test", "test", None, None, None,
+                    ).await.into_result().unwrap().id.unwrap();
+                    create_message_with_recipients_topic(
+                        &cx, &pool, foreign_project, foreign_sender,
+                        "retained authority", "shared event in another project", None, None, None,
+                        "normal", false, "[]", &[], Some("to"),
+                    ).await.into_result().expect("shared event authority");
+                }
+                {
+                    let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                    conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+                    if matches!(case, "legacy" | "receipts_missing" | "events_retained") {
+                        conn.execute_raw(
+                            "ALTER TABLE project_mailbox_receipts RENAME TO saved_cleanup_receipts",
+                        ).expect("preserve receipt table under another name");
+                    }
+                    if matches!(case, "legacy" | "deliveries_missing" | "events_retained") {
+                        conn.execute_raw(
+                            "ALTER TABLE project_mailbox_deliveries RENAME TO saved_cleanup_deliveries",
+                        ).expect("preserve delivery table under another name");
+                    }
+                    if case == "legacy" {
+                        conn.execute_raw(
+                            "ALTER TABLE inbox_delivery_cursor_state RENAME TO saved_cleanup_cursor_state",
+                        ).expect("preserve cursor authority under another name for the legacy fixture");
+                    }
+                    if case == "unreadable" {
+                        conn.execute_raw(
+                            "ALTER TABLE project_mailbox_receipts RENAME COLUMN read_ts TO unreadable_read_ts",
+                        ).expect("make activity authority unreadable");
+                    }
+                    conn.execute_raw("COMMIT").unwrap();
+                }
+                let observed = get_agent_last_mail_activity(&cx, &pool, agent_id, project_id)
+                    .await.into_result();
+                let released = release_stale_reservations(
+                    &cx, &pool, project_id, &[candidate], observed_at, 1_800_000_000, 900_000_000,
+                ).await.into_result();
+                if case == "legacy" {
+                    assert_eq!(observed.unwrap(), None);
+                    assert_eq!(released.unwrap(), vec![id], "pre-upgrade direct mail remains usable");
+                } else {
+                    assert!(observed.is_err(), "{case}: observation must not hide missing authority");
+                    assert!(released.is_err(), "{case}: release must fail closed too");
+                    let rows = get_reservations_by_ids(&cx, &pool, &[id])
+                        .await.into_result().expect("preserved claim");
+                    assert!(rows[0].released_ts.is_none(), "{case}");
+                    let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                    assert!(conn.query_sync("SELECT reservation_id FROM file_reservation_releases", &[])
+                        .unwrap().is_empty(), "{case}: no false terminal evidence");
+                }
+            });
+        }
+    }
+
     #[test]
     fn force_release_reservation_requires_exact_expiry_match() {
         use asupersync::runtime::RuntimeBuilder;
@@ -28755,6 +36579,477 @@ mod tests {
         });
     }
 
+    fn message_compensation_row_counts(conn: &crate::DbConn, message_id: i64) -> Vec<i64> {
+        [
+            ("messages", "id"),
+            ("message_recipients", "message_id"),
+            ("inbox_delivery_events", "message_id"),
+            ("message_delivery_signal_receipts", "message_id"),
+            ("project_mailbox_deliveries", "message_id"),
+            ("project_mailbox_receipts", "message_id"),
+        ]
+        .into_iter()
+        .map(|(table, column)| {
+            conn.query_sync(
+                &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?"),
+                &[Value::BigInt(message_id)],
+            )
+            .expect("count persisted message state")[0]
+                .get_as::<i64>(0)
+                .expect("row count")
+        })
+        .collect()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn message_compensation_removes_cross_project_receipt_before_retry() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("message-compensation-cross-project.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let (source, target, sender, recipient) =
+                cross_project_message_fixture(&cx, &pool).await;
+            let scope = Some(CrossProjectMessageScope {
+                sender_project_id: source,
+            });
+            let claim = IdempotencyClaim {
+                project_id: source,
+                tool: "send_message",
+                key: "compensated-send",
+                fingerprint: "original-payload",
+            };
+            let recipients = [(recipient, "to")];
+            let Outcome::Ok(IdempotentOutcome::Fresh(message)) = cross_project_message_send(
+                &cx,
+                &pool,
+                target,
+                sender,
+                &recipients,
+                scope,
+                Some(claim),
+            )
+            .await
+            else {
+                panic!("initial cross-project send must commit");
+            };
+            let message_id = message.id.expect("persisted message id");
+            assert_ne!(claim.project_id, message.project_id);
+            let original_receipt = serde_json::to_string(&message).expect("original receipt");
+            let preserved_claims = [
+                (target, claim.tool, claim.key, original_receipt.clone()),
+                (source, "reply_message", claim.key, original_receipt),
+                (
+                    source,
+                    claim.tool,
+                    "aggregate-send",
+                    serde_json::json!({"message_ids": [message_id]}).to_string(),
+                ),
+            ];
+            let fixture = crate::DbConn::open_file(pool.sqlite_path().to_string())
+                .expect("independent fixture connection");
+            assert_eq!(
+                message_compensation_row_counts(&fixture, message_id),
+                [1, 1, 1, 0, 0, 0]
+            );
+            for (project, tool, key, result_json) in &preserved_claims {
+                fixture
+                    .execute_sync(
+                        "INSERT INTO idempotency_keys \
+                         (project_id, tool, idempotency_key, payload_fingerprint, \
+                          result_json, created_ts, expires_ts) \
+                         SELECT ?, ?, ?, payload_fingerprint, ?, created_ts, expires_ts \
+                         FROM idempotency_keys \
+                         WHERE project_id = ? AND tool = ? AND idempotency_key = ?",
+                        &[
+                            Value::BigInt(*project),
+                            Value::Text((*tool).to_string()),
+                            Value::Text((*key).to_string()),
+                            Value::Text(result_json.clone()),
+                            Value::BigInt(claim.project_id),
+                            Value::Text(claim.tool.to_string()),
+                            Value::Text(claim.key.to_string()),
+                        ],
+                    )
+                    .expect("seed unrelated scoped and aggregate receipts");
+            }
+            // Deliberately remove the committed recipient on a real file handle.
+            // This produces the exact consistency error consumed by production
+            // compensation without depending on a nondeterministic engine fault.
+            fixture
+                .execute_sync(
+                    "DELETE FROM message_recipients WHERE message_id = ?",
+                    &[Value::BigInt(message_id)],
+                )
+                .expect("remove committed recipient");
+            drop(fixture);
+            let Outcome::Err(error) = verify_message_recipients_visible_after_commit(
+                &cx,
+                &pool,
+                target,
+                message_id,
+                &recipients,
+            )
+            .await
+            else {
+                panic!("fresh probe must observe the missing recipient");
+            };
+            assert!(is_message_visibility_probe_consistency_error(&error));
+            let expected_error = error.to_string();
+            let error = cleanup_message_after_post_commit_probe_failure(
+                &cx,
+                &pool,
+                &message,
+                &[recipient],
+                Some(claim),
+                error,
+            )
+            .await;
+            assert_eq!(
+                error.to_string(),
+                expected_error,
+                "compensation must commit"
+            );
+
+            let verify = crate::DbConn::open_file(pool.sqlite_path().to_string())
+                .expect("independent compensation reader");
+            assert_eq!(
+                message_compensation_row_counts(&verify, message_id),
+                [0, 0, 0, 0, 0, 0]
+            );
+            for (project, tool, key, result_json) in &preserved_claims {
+                let rows = verify
+                    .query_sync(
+                        "SELECT COUNT(*) FROM idempotency_keys \
+                         WHERE project_id = ? AND tool = ? AND idempotency_key = ? \
+                           AND result_json = ?",
+                        &[
+                            Value::BigInt(*project),
+                            Value::Text((*tool).to_string()),
+                            Value::Text((*key).to_string()),
+                            Value::Text(result_json.clone()),
+                        ],
+                    )
+                    .expect("verify unrelated receipt");
+                assert_eq!(rows[0].get_as::<i64>(0).expect("receipt count"), 1);
+            }
+            drop(verify);
+            assert!(
+                lookup_idempotency_result::<MessageRow>(&cx, &pool, claim)
+                    .await
+                    .into_result()
+                    .expect("lookup compensated claim")
+                    .is_none(),
+                "the read-only replay path must not return a deleted message"
+            );
+
+            respond_contact(&cx, &pool, source, sender, target, recipient, false, 0)
+                .await
+                .into_result()
+                .expect("revoke contact before retry");
+            assert!(matches!(
+                cross_project_message_send(
+                    &cx,
+                    &pool,
+                    target,
+                    sender,
+                    &recipients,
+                    scope,
+                    Some(claim),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "cross_project_contact_blocked",
+                    ..
+                })
+            ));
+            respond_contact(&cx, &pool, source, sender, target, recipient, true, 3600)
+                .await
+                .into_result()
+                .expect("restore contact before retry");
+            let Outcome::Ok(IdempotentOutcome::Fresh(retried)) = cross_project_message_send(
+                &cx,
+                &pool,
+                target,
+                sender,
+                &recipients,
+                scope,
+                Some(claim),
+            )
+            .await
+            else {
+                panic!("authorized retry must create a fresh persisted message");
+            };
+            assert!(retried.id.expect("retry id") > message_id);
+            verify_message_recipients_visible_after_commit(
+                &cx,
+                &pool,
+                target,
+                retried.id.unwrap(),
+                &recipients,
+            )
+            .await
+            .into_result()
+            .expect("retry recipient must be durable");
+            let Outcome::Ok(IdempotentOutcome::Replayed(replayed)) = cross_project_message_send(
+                &cx,
+                &pool,
+                target,
+                sender,
+                &recipients,
+                scope,
+                Some(claim),
+            )
+            .await
+            else {
+                panic!("subsequent retry must replay the replacement message");
+            };
+            assert_eq!(replayed.id, retried.id);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn message_compensation_preserves_reused_receipt_and_delivery_cursors() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_cx, pool, _dir) = setup_test_pool("message-compensation-reused-key.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/message-compensation-reused-key")
+                .await
+                .into_result()
+                .expect("project")
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "RedFox", "GreenStone"] {
+                agents.push(
+                    register_agent(
+                        &cx, &pool, project_id, name, "test", "test", None, None, None,
+                    )
+                    .await
+                    .into_result()
+                    .expect("agent")
+                    .id
+                    .unwrap(),
+                );
+            }
+            let (sender, recipient, viewer) = (agents[0], agents[1], agents[2]);
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "send_message",
+                key: "reused-send",
+                fingerprint: "same-payload",
+            };
+            let recipients = [(recipient, "to")];
+            let mut messages = Vec::new();
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("expiry writer");
+                    conn.execute_sync(
+                        "UPDATE idempotency_keys SET expires_ts = 0 \
+                         WHERE project_id = ? AND tool = ? AND idempotency_key = ?",
+                        &[
+                            Value::BigInt(claim.project_id),
+                            Value::Text(claim.tool.to_string()),
+                            Value::Text(claim.key.to_string()),
+                        ],
+                    )
+                    .expect("expire original claim before compensation");
+                }
+                let Outcome::Ok(IdempotentOutcome::Fresh(message)) =
+                    create_message_with_recipients_idempotent_topic(
+                        &cx,
+                        &pool,
+                        project_id,
+                        sender,
+                        "mail",
+                        "body",
+                        None,
+                        None,
+                        None,
+                        "normal",
+                        false,
+                        "[]",
+                        &recipients,
+                        Some("cc"),
+                        claim,
+                    )
+                    .await
+                else {
+                    panic!("first and expired-key sends must each commit a fresh message");
+                };
+                let message_id = message.id.expect("persisted message id");
+                append_message_delivery_signal_receipt(
+                    &cx,
+                    &pool,
+                    message_id,
+                    recipient,
+                    "local",
+                    "signal-digest",
+                    now_micros(),
+                )
+                .await
+                .into_result()
+                .expect("persist signal evidence");
+                mark_message_read(&cx, &pool, viewer, message_id)
+                    .await
+                    .into_result()
+                    .expect("persist shared-mailbox receipt");
+                messages.push(message);
+            }
+            let original = &messages[0];
+            let replacement = &messages[1];
+            let original_id = original.id.unwrap();
+            let replacement_id = replacement.id.unwrap();
+            assert!(replacement_id > original_id);
+            let before = crate::DbConn::open_file(pool.sqlite_path().to_string())
+                .expect("independent pre-compensation reader");
+            assert_eq!(
+                message_compensation_row_counts(&before, original_id),
+                [1, 1, 2, 1, 1, 1]
+            );
+            assert_eq!(
+                message_compensation_row_counts(&before, replacement_id),
+                [1, 1, 2, 1, 1, 1]
+            );
+            let cursor_rows = before
+                .query_sync(
+                    "SELECT project_id, scope, scope_id, tail_seq, pruned_through_seq \
+                     FROM inbox_delivery_cursor_state",
+                    &[],
+                )
+                .expect("cursor snapshot");
+            let event_rows = before
+                .query_sync(
+                    "SELECT seq, agent_id FROM inbox_delivery_events WHERE message_id = ?",
+                    &[Value::BigInt(original_id)],
+                )
+                .expect("original event sequences");
+            let sequence = before
+                .query_sync(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'inbox_delivery_events'",
+                    &[],
+                )
+                .expect("delivery allocator snapshot")[0]
+                .get_as::<i64>(0)
+                .expect("delivery sequence");
+            drop(before);
+            cleanup_committed_message_after_consistency_failure(
+                &cx,
+                &pool,
+                original,
+                &[recipient],
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .expect("compensate old message without deleting the reused receipt");
+
+            let after = crate::DbConn::open_file(pool.sqlite_path().to_string())
+                .expect("independent post-compensation reader");
+            assert_eq!(
+                message_compensation_row_counts(&after, original_id),
+                [0, 0, 0, 0, 0, 0]
+            );
+            assert_eq!(
+                message_compensation_row_counts(&after, replacement_id),
+                [1, 1, 2, 1, 1, 1]
+            );
+            for row in &cursor_rows {
+                let current = after
+                    .query_sync(
+                        "SELECT tail_seq, pruned_through_seq FROM inbox_delivery_cursor_state \
+                         WHERE project_id = ? AND scope = ? AND scope_id = ?",
+                        &[
+                            Value::BigInt(row.get_as::<i64>(0).expect("cursor project")),
+                            Value::Text(row.get_as::<String>(1).expect("cursor scope")),
+                            Value::BigInt(row.get_as::<i64>(2).expect("cursor owner")),
+                        ],
+                    )
+                    .expect("retained cursor scope");
+                assert_eq!(
+                    current.len(),
+                    1,
+                    "cleanup must preserve every issued cursor scope"
+                );
+                assert!(current[0].get_as::<i64>(0).unwrap() >= row.get_as::<i64>(3).unwrap());
+                assert!(current[0].get_as::<i64>(1).unwrap() >= row.get_as::<i64>(4).unwrap());
+            }
+            for event in &event_rows {
+                let event_seq = event.get_as::<i64>(0).expect("event sequence");
+                let affected_viewer = match event.get(1) {
+                    Some(Value::Null) => viewer,
+                    _ => recipient,
+                };
+                let current = after
+                    .query_sync(
+                        "SELECT pruned_through_seq FROM inbox_delivery_cursor_state \
+                         WHERE project_id = ? AND scope = 'agent' AND scope_id = ?",
+                        &[Value::BigInt(project_id), Value::BigInt(affected_viewer)],
+                    )
+                    .expect("visible event loss cursor");
+                assert_eq!(
+                    current.len(),
+                    1,
+                    "deleted visible events must record history loss"
+                );
+                assert!(current[0].get_as::<i64>(0).expect("history loss floor") >= event_seq);
+            }
+            let after_sequence = after
+                .query_sync(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'inbox_delivery_events'",
+                    &[],
+                )
+                .expect("delivery allocator after compensation")[0]
+                .get_as::<i64>(0)
+                .expect("delivery sequence");
+            assert_eq!(
+                after_sequence, sequence,
+                "cleanup must not rewind delivery ids"
+            );
+            drop(after);
+            let stored = lookup_idempotency_result::<MessageRow>(&cx, &pool, claim)
+                .await
+                .into_result()
+                .expect("lookup reused key")
+                .expect("reused receipt must survive")
+                .expect("same fingerprint");
+            assert_eq!(stored.id, Some(replacement_id));
+            let Outcome::Ok(IdempotentOutcome::Replayed(replayed)) =
+                create_message_with_recipients_idempotent_topic(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender,
+                    "mail",
+                    "body",
+                    None,
+                    None,
+                    None,
+                    "normal",
+                    false,
+                    "[]",
+                    &recipients,
+                    Some("cc"),
+                    claim,
+                )
+                .await
+            else {
+                panic!("the reused key must continue replaying its current message");
+            };
+            assert_eq!(replayed.id, Some(replacement_id));
+        });
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn cleanup_committed_message_after_consistency_failure_removes_orphaned_message_state() {
@@ -28832,14 +37127,49 @@ mod tests {
             database_url: format!("sqlite:///{}", db_path.display()),
             min_connections: 1,
             max_connections: 1,
-            run_migrations: false,
+            run_migrations: true,
             warmup_connections: 0,
             ..Default::default()
         };
         let pool = crate::create_pool(&cfg).expect("create pool");
 
         rt.block_on(async {
-            cleanup_committed_message_after_consistency_failure(&cx, &pool, 1, 1, &[2])
+            let message = get_message(&cx, &pool, 1)
+                .await
+                .into_result()
+                .expect("read original message");
+            // Migrations can rebuild inbox_stats. Re-establish and verify the
+            // stale-count precondition after the pool has initialized.
+            let conn = pool.acquire(&cx).await.into_result().expect("stats writer");
+            conn.execute_sync(
+                "INSERT OR REPLACE INTO inbox_stats \
+                 (agent_id, total_count, unread_count, ack_pending_count, last_message_ts) \
+                 VALUES (2, 1, 1, 1, 100)",
+                &[],
+            )
+            .expect("seed post-migration inbox stats");
+            let stats = conn
+                .query_sync(
+                    "SELECT total_count, unread_count, ack_pending_count \
+                     FROM inbox_stats WHERE agent_id = 2",
+                    &[],
+                )
+                .expect("verify stale stats");
+            assert_eq!(
+                (0..3)
+                    .map(|column| stats[0].get_as::<i64>(column).expect("stat count"))
+                    .collect::<Vec<_>>(),
+                [1, 1, 1]
+            );
+            let recipients = conn
+                .query_sync(
+                    "SELECT COUNT(*) FROM message_recipients WHERE message_id = 1",
+                    &[],
+                )
+                .expect("verify recipient precondition");
+            assert_eq!(recipients[0].get_as::<i64>(0).expect("recipient count"), 1);
+            drop(conn);
+            cleanup_committed_message_after_consistency_failure(&cx, &pool, &message, &[2], None)
                 .await
                 .into_result()
                 .expect("cleanup should succeed");
@@ -28881,6 +37211,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cleanup_committed_message_after_consistency_failure_rebuilds_stats_when_recipient_rows_are_missing()
      {
         use asupersync::runtime::RuntimeBuilder;
@@ -28950,14 +37281,49 @@ mod tests {
             database_url: format!("sqlite:///{}", db_path.display()),
             min_connections: 1,
             max_connections: 1,
-            run_migrations: false,
+            run_migrations: true,
             warmup_connections: 0,
             ..Default::default()
         };
         let pool = crate::create_pool(&cfg).expect("create pool");
 
         rt.block_on(async {
-            cleanup_committed_message_after_consistency_failure(&cx, &pool, 1, 1, &[2])
+            let message = get_message(&cx, &pool, 1)
+                .await
+                .into_result()
+                .expect("read original message");
+            // Migrations can rebuild inbox_stats. Re-establish and verify the
+            // stale-count precondition after the pool has initialized.
+            let conn = pool.acquire(&cx).await.into_result().expect("stats writer");
+            conn.execute_sync(
+                "INSERT OR REPLACE INTO inbox_stats \
+                 (agent_id, total_count, unread_count, ack_pending_count, last_message_ts) \
+                 VALUES (2, 1, 1, 1, 100)",
+                &[],
+            )
+            .expect("seed post-migration inbox stats");
+            let stats = conn
+                .query_sync(
+                    "SELECT total_count, unread_count, ack_pending_count \
+                     FROM inbox_stats WHERE agent_id = 2",
+                    &[],
+                )
+                .expect("verify stale stats");
+            assert_eq!(
+                (0..3)
+                    .map(|column| stats[0].get_as::<i64>(column).expect("stat count"))
+                    .collect::<Vec<_>>(),
+                [1, 1, 1]
+            );
+            let recipients = conn
+                .query_sync(
+                    "SELECT COUNT(*) FROM message_recipients WHERE message_id = 1",
+                    &[],
+                )
+                .expect("verify recipient precondition");
+            assert_eq!(recipients[0].get_as::<i64>(0).expect("recipient count"), 0);
+            drop(conn);
+            cleanup_committed_message_after_consistency_failure(&cx, &pool, &message, &[2], None)
                 .await
                 .into_result()
                 .expect("cleanup should succeed");
@@ -29086,6 +37452,337 @@ mod tests {
                     "non-ack-required message should not create ack debt"
                 );
             }
+        });
+    }
+
+    /// br-qbhs0: a send counts itself into each recipient's `inbox_stats` row
+    /// instead of recounting the whole inbox. The row must equal the recount
+    /// through a missing row, an existing one, ack-required and plain mail, a
+    /// duplicated recipient entry, and a read and an ack in between.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn create_message_counts_itself_into_inbox_stats_exactly_like_a_recount() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        // (total, unread, ack_pending, last_message_ts) as stored, and as a
+        // recount of message_recipients computes it; zeros when there is none.
+        fn stored_and_recounted(path: &str, agent_id: i64) -> ([i64; 4], [i64; 4]) {
+            let conn = crate::DbConn::open_file(path.to_string()).expect("open verify connection");
+            let read = |sql: &str| {
+                let rows = conn
+                    .query_sync(sql, &[Value::BigInt(agent_id)])
+                    .expect("query inbox stats");
+                rows.first().map_or([0; 4], |row| {
+                    [
+                        row.get_named::<i64>("total").unwrap_or(0),
+                        row.get_named::<i64>("unread").unwrap_or(0),
+                        row.get_named::<i64>("ack_pending").unwrap_or(0),
+                        row.get_named::<i64>("last_ts").unwrap_or(0),
+                    ]
+                })
+            };
+            let stored = read(
+                "SELECT total_count AS total, unread_count AS unread, \
+                 ack_pending_count AS ack_pending, last_message_ts AS last_ts \
+                 FROM inbox_stats WHERE agent_id = ?",
+            );
+            let recounted = read(
+                "SELECT COUNT(*) AS total, \
+                 COALESCE(SUM(CASE WHEN mr.read_ts IS NULL THEN 1 ELSE 0 END), 0) AS unread, \
+                 COALESCE(SUM(CASE WHEN mr.ack_ts IS NULL AND m.ack_required = 1 THEN 1 ELSE 0 END), 0) AS ack_pending, \
+                 COALESCE(MAX(m.created_ts), 0) AS last_ts \
+                 FROM message_recipients mr JOIN messages m ON m.id = mr.message_id \
+                 WHERE mr.agent_id = ?",
+            );
+            (stored, recounted)
+        }
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("inbox_stats_counted_on_send.db");
+        let path = pool.sqlite_path().to_string();
+
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs message test context");
+            let conn = crate::open_sqlite_file_with_recovery(pool.sqlite_path())
+                .expect("open sqlite connection for inbox_stats setup");
+            create_inbox_stats_table_for_test(&conn);
+            drop(conn);
+
+            let base = now_micros();
+            let project = ensure_project(&cx, &pool, &format!("/tmp/am-inbox-counted-{base}"))
+                .await
+                .into_result()
+                .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let mut ids = Vec::new();
+            for name in ["BlueLake", "GreenStone", "RedCastle", "PinkHarbor"] {
+                let agent = create_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    name,
+                    "e2e-test",
+                    "test-model",
+                    Some("inbox stats"),
+                    Some("auto"),
+                )
+                .await
+                .into_result()
+                .expect("create agent");
+                ids.push(agent.id.expect("agent id"));
+            }
+            let (sender, a, b, c) = (ids[0], ids[1], ids[2], ids[3]);
+            let send = |subject: &'static str, ack: bool, recipients: Vec<(i64, &'static str)>| {
+                let (cx, pool) = (&cx, &pool);
+                async move {
+                    create_message_with_recipients(
+                        cx,
+                        pool,
+                        project_id,
+                        sender,
+                        subject,
+                        "body",
+                        Some("THREAD-INBOX-COUNTED"),
+                        "normal",
+                        ack,
+                        "[]",
+                        &recipients,
+                    )
+                    .await
+                    .into_result()
+                    .expect("create message")
+                    .id
+                    .expect("message id")
+                }
+            };
+            let assert_exact = |step: &str| {
+                for agent in [a, b, c] {
+                    let (stored, recounted) = stored_and_recounted(&path, agent);
+                    assert_eq!(
+                        stored, recounted,
+                        "{step}: agent {agent} inbox_stats must equal the recount"
+                    );
+                }
+            };
+
+            // No row yet: every recipient falls back to the recount.
+            let first = send("first", true, vec![(a, "to"), (b, "cc")]).await;
+            assert_exact("first send");
+            // Existing rows are counted in place; plain mail adds no ack debt,
+            // and a duplicated recipient entry counts once.
+            send("second", false, vec![(a, "to"), (a, "cc"), (c, "bcc")]).await;
+            assert_exact("second send");
+            mark_message_read(&cx, &pool, a, first)
+                .await
+                .into_result()
+                .expect("mark read");
+            acknowledge_message(&cx, &pool, b, first)
+                .await
+                .into_result()
+                .expect("acknowledge");
+            assert_exact("after read and ack");
+            let third = send("third", true, vec![(a, "to"), (b, "to")]).await;
+            assert_exact("third send");
+
+            let (stored_a, _) = stored_and_recounted(&path, a);
+            assert_eq!(
+                stored_a[..3],
+                [3, 2, 2],
+                "a: three messages, the first read, two still awaiting an ack"
+            );
+            let (stored_b, _) = stored_and_recounted(&path, b);
+            assert_eq!(stored_b[0], 2, "b received two messages");
+            assert_eq!(
+                stored_b[2], 1,
+                "b acknowledged the first; the third awaits an ack"
+            );
+            let third_ts: i64 = crate::DbConn::open_file(path.clone())
+                .expect("open verify connection")
+                .query_sync(
+                    "SELECT created_ts AS ts FROM messages WHERE id = ?",
+                    &[Value::BigInt(third)],
+                )
+                .expect("third message")[0]
+                .get_named::<i64>("ts")
+                .expect("created_ts");
+            assert_eq!(
+                stored_b[3], third_ts,
+                "last_message_ts follows the newest message"
+            );
+        });
+    }
+
+    /// A migration on an already-running mailbox can restore the standalone
+    /// import trigger. Sends must not count its delivery a second time, nor
+    /// trust a trigger-created row that omits an agent's older messages.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn create_message_recounts_when_migration_restores_inbox_insert_trigger() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        fn assert_stats(path: &str, agent_id: i64, expected: [i64; 3]) {
+            let conn = crate::DbConn::open_file(path.to_string()).expect("open verify connection");
+            let conn = crate::guard_db_conn(
+                conn,
+                "queries::tests live migration inbox stats verification",
+            );
+            let read = |sql: &str| {
+                let rows = conn
+                    .query_sync(sql, &[Value::BigInt(agent_id)])
+                    .expect("query inbox stats");
+                let row = rows.first().expect("inbox stats row");
+                [
+                    row.get_named::<i64>("total").expect("total"),
+                    row.get_named::<i64>("unread").expect("unread"),
+                    row.get_named::<i64>("ack_pending").expect("ack pending"),
+                    row.get_named::<i64>("last_ts").expect("last timestamp"),
+                ]
+            };
+            let stored = read(
+                "SELECT total_count AS total, unread_count AS unread, \
+                 ack_pending_count AS ack_pending, last_message_ts AS last_ts \
+                 FROM inbox_stats WHERE agent_id = ?",
+            );
+            let recounted = read(
+                "SELECT COUNT(*) AS total, \
+                 SUM(CASE WHEN mr.read_ts IS NULL THEN 1 ELSE 0 END) AS unread, \
+                 SUM(CASE WHEN mr.ack_ts IS NULL AND m.ack_required = 1 THEN 1 ELSE 0 END) AS ack_pending, \
+                 MAX(m.created_ts) AS last_ts \
+                 FROM message_recipients mr JOIN messages m ON m.id = mr.message_id \
+                 WHERE mr.agent_id = ?",
+            );
+            assert_eq!(
+                stored, recounted,
+                "agent {agent_id}: stored stats vs recount"
+            );
+            assert_eq!(stored[..3], expected, "agent {agent_id}: expected counters");
+        }
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("inbox_stats_migrate_live_pool.db");
+        let path = pool.sqlite_path().to_string();
+
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs message test context");
+            let project = ensure_project(
+                &cx,
+                &pool,
+                &format!("/tmp/am-inbox-migrate-live-{}", now_micros()),
+            )
+            .await
+            .into_result()
+            .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let mut ids = Vec::new();
+            for name in ["BlueLake", "GreenStone", "RedCastle", "PinkHarbor"] {
+                let agent = create_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    name,
+                    "e2e-test",
+                    "test-model",
+                    Some("inbox stats migration"),
+                    Some("auto"),
+                )
+                .await
+                .into_result()
+                .expect("create agent");
+                ids.push(agent.id.expect("agent id"));
+            }
+            let (sender, a, b, c) = (ids[0], ids[1], ids[2], ids[3]);
+            let send = |subject: &'static str, ack: bool, recipients: Vec<(i64, &'static str)>| {
+                let (cx, pool) = (&cx, &pool);
+                async move {
+                    create_message_with_recipients(
+                        cx,
+                        pool,
+                        project_id,
+                        sender,
+                        subject,
+                        "body",
+                        Some("THREAD-INBOX-MIGRATE-LIVE"),
+                        "urgent",
+                        ack,
+                        "[]",
+                        &recipients,
+                    )
+                    .await
+                    .into_result()
+                    .expect("create message")
+                    .id
+                    .expect("message id")
+                }
+            };
+
+            let first = send("before migration", true, vec![(a, "to"), (b, "cc")]).await;
+            assert_stats(&path, a, [1, 1, 1]);
+            assert_stats(&path, b, [1, 1, 1]);
+
+            // Use the real migration entry point while retaining the initialized
+            // pool. Restarting it would drop the trigger and hide this regression.
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire migration connection");
+            crate::schema::migrate_to_latest_base(&cx, &**conn)
+                .await
+                .into_result()
+                .expect("migrate initialized mailbox");
+            let triggers = conn
+                .query_sync(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' \
+                     AND name = 'trg_inbox_stats_insert'",
+                    &[],
+                )
+                .expect("query restored insert trigger");
+            assert_eq!(triggers.len(), 1, "migration must restore the trigger");
+            drop(conn);
+
+            send(
+                "after migration",
+                false,
+                vec![(a, "to"), (a, "cc"), (c, "bcc")],
+            )
+            .await;
+            assert_stats(&path, a, [2, 2, 1]);
+            assert_stats(&path, b, [1, 1, 1]);
+            assert_stats(&path, c, [1, 1, 0]);
+
+            mark_message_read(&cx, &pool, a, first)
+                .await
+                .into_result()
+                .expect("mark read");
+            acknowledge_message(&cx, &pool, b, first)
+                .await
+                .into_result()
+                .expect("acknowledge");
+            assert_stats(&path, a, [2, 1, 1]);
+            assert_stats(&path, b, [1, 0, 0]);
+
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire stats repair connection");
+            conn.execute_sync(
+                "DELETE FROM inbox_stats WHERE agent_id = ?",
+                &[Value::BigInt(c)],
+            )
+            .expect("remove derived row to exercise trigger partial repair");
+            drop(conn);
+            send(
+                "after read and ack",
+                true,
+                vec![(a, "to"), (b, "to"), (c, "to")],
+            )
+            .await;
+            assert_stats(&path, a, [3, 2, 2]);
+            assert_stats(&path, b, [2, 1, 1]);
+            assert_stats(&path, c, [2, 2, 1]);
         });
     }
 
@@ -30573,6 +39270,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn message_serializer_exposes_cancelled_and_dropped_waits_without_losing_its_owner() {
+        use mcp_agent_mail_core::lock_order::lock_activity_snapshot;
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("serializer observation runtime");
+        runtime.block_on(async {
+            let cx = Cx::current().expect("runtime request context");
+            let owner_line = line!() + 1;
+            let owner = lock_message_write_serializer(&cx).await.unwrap();
+            let observed_at = |line, holding| {
+                lock_activity_snapshot().locks.iter().any(|lock| {
+                    lock.lock_name == "DbMessageWriteSerializer"
+                        && (if holding {
+                            &lock.holders
+                        } else {
+                            &lock.waiters
+                        })
+                        .iter()
+                        .any(|participant| {
+                            participant.file.ends_with("queries.rs") && participant.line == line
+                        })
+                })
+            };
+            assert!(observed_at(owner_line, true));
+
+            let cancelled = Cx::for_testing();
+            let waiter_line = line!() + 1;
+            let mut waiter = Box::pin(lock_message_write_serializer(&cancelled));
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(observed_at(waiter_line, false));
+            assert!(observed_at(owner_line, true));
+            cancelled.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("cancel a real blocked message writer"),
+            );
+            assert!(matches!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Err(asupersync::sync::LockError::Cancelled))
+            ));
+            drop(waiter);
+            assert!(!observed_at(waiter_line, false));
+            assert!(observed_at(owner_line, true));
+
+            let dropped_line = line!() + 1;
+            let mut dropped = Box::pin(lock_message_write_serializer(&cx));
+            assert!(
+                dropped
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(observed_at(dropped_line, false));
+            drop(dropped);
+            assert!(!observed_at(dropped_line, false));
+            assert!(observed_at(owner_line, true));
+            drop(owner);
+            assert!(!observed_at(owner_line, true));
+
+            // The underlying Asupersync queue remains usable after both forms
+            // of cancellation, including guard release on another thread.
+            let next_line = line!() + 1;
+            let next = lock_message_write_serializer(&cx).await.unwrap();
+            assert!(observed_at(next_line, true));
+            std::thread::spawn(move || drop(next)).join().unwrap();
+            assert!(!observed_at(next_line, true));
+        });
+    }
+
     /// br-kp1in.32: the process-wide message serializer covers id election and
     /// the insert transaction, not the fresh-handle visibility probe (two new
     /// connections per send). Held through the probe, it kept release send
@@ -30839,7 +39615,20 @@ mod tests {
     fn autocommit_writer_storm_loses_no_rows_and_keeps_integrity() {
         use asupersync::runtime::RuntimeBuilder;
 
+        // br-kp1in.29: attribute a real watchdog timeout without changing the
+        // workload, retry policy, or assertions. Silent on ordinary test runs.
+        let trace_phases = std::env::var_os("AM_TEST_WRITER_STORM_TRACE").is_some();
+        let started = std::time::Instant::now();
         for writers in [16_usize, 32] {
+            let phase = move |writer: usize, row: usize, attempt: usize, event: &str| {
+                if trace_phases {
+                    eprintln!(
+                        "writer_storm writers={writers} writer={writer} row={row} \
+                         attempt={attempt} elapsed_ms={} phase={event}",
+                        started.elapsed().as_millis()
+                    );
+                }
+            };
             let dir = tempfile::tempdir().expect("tempdir");
             let db_path = dir.path().join(format!("autocommit_storm_{writers}.db"));
             let cfg = crate::pool::DbPoolConfig {
@@ -30847,13 +39636,166 @@ mod tests {
                 min_connections: 1,
                 max_connections: writers,
                 run_migrations: true,
-                warmup_connections: 0,
+                warmup_connections: 1,
                 ..Default::default()
             };
             let pool = crate::create_pool(&cfg).expect("create pool");
+            // Ensure schema initialization completes before the writer threads
+            // race at the barrier so host load cannot trip the 10s init_gate
+            // before the first autocommit write is issued.
+            let warmup_rt = RuntimeBuilder::current_thread()
+                .build()
+                .expect("warmup runtime");
+            if trace_phases {
+                eprintln!("writer_storm writers={writers} phase=warmup_begin");
+            }
+            warmup_rt.block_on(async {
+                let cx = Cx::current().expect("warmup cx");
+                assert!(
+                    matches!(acquire_conn(&cx, &pool).await, Outcome::Ok(_)),
+                    "warmup acquire_conn failed"
+                );
+            });
+            if trace_phases {
+                eprintln!("writer_storm writers={writers} phase=warmup_end");
+            }
             let per_writer = 8_usize;
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
             // Spawn every writer before joining any: they meet at the barrier.
+            let mut handles = Vec::with_capacity(writers);
+            for writer in 0..writers {
+                let pool = pool.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    phase(writer, 0, 0, "runtime_begin");
+                    let rt = RuntimeBuilder::current_thread()
+                        .build()
+                        .expect("writer runtime");
+                    phase(writer, 0, 0, "barrier_begin");
+                    barrier.wait();
+                    phase(writer, 0, 0, "barrier_end");
+                    let mut failures = Vec::new();
+                    for row in 0..per_writer {
+                        let slug = format!("storm-{writers}-{writer}-{row}");
+                        let attempts = std::cell::Cell::new(0_usize);
+                        let outcome = rt.block_on(async {
+                            let cx = Cx::current().expect("runtime installs a context");
+                            run_with_mvcc_retry(&cx, "autocommit storm insert", || async {
+                                let attempt = attempts.get();
+                                attempts.set(attempt + 1);
+                                phase(writer, row, attempt, "acquire_begin");
+                                let conn = match acquire_conn(&cx, &pool).await {
+                                    Outcome::Ok(conn) => conn,
+                                    Outcome::Err(error) => return Outcome::Err(error),
+                                    Outcome::Cancelled(reason) => {
+                                        return Outcome::Cancelled(reason);
+                                    }
+                                    Outcome::Panicked(payload) => {
+                                        return Outcome::Panicked(payload);
+                                    }
+                                };
+                                phase(writer, row, attempt, "execute_begin");
+                                let result = conn.execute_raw(&format!(
+                                    "INSERT INTO projects (slug, human_key, created_at) \
+                                         VALUES ('{slug}', '/tmp/{slug}', 0)"
+                                ));
+                                phase(writer, row, attempt, "execute_end");
+                                if trace_phases {
+                                    eprintln!(
+                                        "writer_storm writers={writers} writer={writer} \
+                                         row={row} attempt={attempt} result={result:?}"
+                                    );
+                                }
+                                match result {
+                                    Ok(()) => Outcome::Ok(()),
+                                    Err(error) => Outcome::Err(map_sql_error(&error)),
+                                }
+                            })
+                            .await
+                        });
+                        phase(writer, row, attempts.get(), "row_end");
+                        if !matches!(outcome, Outcome::Ok(())) {
+                            failures.push(format!("{slug}: {outcome:?}"));
+                        }
+                    }
+                    phase(writer, per_writer, 0, "writer_end");
+                    failures
+                }));
+            }
+            let failures: Vec<String> = handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("writer thread"))
+                .collect();
+            if trace_phases {
+                eprintln!("writer_storm writers={writers} phase=writers_joined");
+            }
+            assert!(failures.is_empty(), "{writers} writers: {failures:?}");
+            drop(pool);
+            if trace_phases {
+                eprintln!("writer_storm writers={writers} phase=pool_dropped");
+            }
+
+            let verify = crate::CanonicalDbConn::open_file(db_path.display().to_string())
+                .expect("independent C SQLite connection");
+            let count = verify
+                .query_sync("SELECT count(*) FROM projects", &[])
+                .expect("count projects")
+                .first()
+                .and_then(|row| row.get_as::<i64>(0).ok());
+            assert_eq!(
+                count,
+                Some(i64::try_from(writers * per_writer).expect("row count fits")),
+                "{writers} autocommit writers must lose no rows"
+            );
+            let integrity: Vec<String> = verify
+                .query_sync("PRAGMA integrity_check", &[])
+                .expect("integrity_check")
+                .iter()
+                .filter_map(|row| row.get_as::<String>(0).ok())
+                .collect();
+            assert_eq!(integrity, vec!["ok".to_string()], "{writers} writers");
+            if trace_phases {
+                eprintln!("writer_storm writers={writers} phase=integrity_verified");
+            }
+        }
+    }
+
+    #[test]
+    fn autocommit_writer_storm_compares_mvcc_and_serialized_modes_and_records_retry_metrics() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let writers = 16_usize;
+        let per_writer = 6_usize;
+        for concurrent_mode_on in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mode_name = if concurrent_mode_on {
+                "mvcc_concurrent"
+            } else {
+                "serialized"
+            };
+            let db_path = dir.path().join(format!("autocommit_ab_{mode_name}.db"));
+            let cfg = crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", db_path.display()),
+                min_connections: 1,
+                max_connections: writers,
+                run_migrations: true,
+                warmup_connections: 1,
+                ..Default::default()
+            };
+            let pool = crate::create_pool(&cfg).expect("create pool");
+            let warmup_rt = RuntimeBuilder::current_thread()
+                .build()
+                .expect("warmup runtime");
+            warmup_rt.block_on(async {
+                let cx = Cx::current().expect("warmup cx");
+                assert!(
+                    matches!(acquire_conn(&cx, &pool).await, Outcome::Ok(_)),
+                    "warmup acquire_conn failed"
+                );
+            });
+
+            let before_metrics = mvcc_retry_metrics();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(writers));
             let mut handles = Vec::with_capacity(writers);
             for writer in 0..writers {
                 let pool = pool.clone();
@@ -30865,10 +39807,10 @@ mod tests {
                     barrier.wait();
                     let mut failures = Vec::new();
                     for row in 0..per_writer {
-                        let slug = format!("storm-{writers}-{writer}-{row}");
+                        let slug = format!("ab-{mode_name}-{writer}-{row}");
                         let outcome = rt.block_on(async {
                             let cx = Cx::current().expect("runtime installs a context");
-                            run_with_mvcc_retry(&cx, "autocommit storm insert", || async {
+                            run_with_mvcc_retry(&cx, "autocommit ab insert", || async {
                                 let conn = match acquire_conn(&cx, &pool).await {
                                     Outcome::Ok(conn) => conn,
                                     Outcome::Err(error) => return Outcome::Err(error),
@@ -30879,6 +39821,12 @@ mod tests {
                                         return Outcome::Panicked(payload);
                                     }
                                 };
+                                let pragma = if concurrent_mode_on {
+                                    "PRAGMA fsqlite.concurrent_mode = ON"
+                                } else {
+                                    "PRAGMA fsqlite.concurrent_mode = OFF"
+                                };
+                                let _ = conn.execute_raw(pragma);
                                 match conn.execute_raw(&format!(
                                     "INSERT INTO projects (slug, human_key, created_at) \
                                          VALUES ('{slug}', '/tmp/{slug}', 0)"
@@ -30900,7 +39848,17 @@ mod tests {
                 .into_iter()
                 .flat_map(|handle| handle.join().expect("writer thread"))
                 .collect();
-            assert!(failures.is_empty(), "{writers} writers: {failures:?}");
+            let after_metrics = mvcc_retry_metrics();
+            assert!(
+                failures.is_empty(),
+                "mode={mode_name}: expected zero lost rows / RESOURCE_BUSY failures, got {failures:?}"
+            );
+            assert!(
+                after_metrics.retries_total >= before_metrics.retries_total
+                    && after_metrics.write_contention_retries_total
+                        >= before_metrics.write_contention_retries_total,
+                "mode={mode_name}: retry counters must be monotonic ({before_metrics:?} -> {after_metrics:?})"
+            );
             drop(pool);
 
             let verify = crate::CanonicalDbConn::open_file(db_path.display().to_string())
@@ -30913,7 +39871,7 @@ mod tests {
             assert_eq!(
                 count,
                 Some(i64::try_from(writers * per_writer).expect("row count fits")),
-                "{writers} autocommit writers must lose no rows"
+                "mode={mode_name}: autocommit writers must lose no rows"
             );
             let integrity: Vec<String> = verify
                 .query_sync("PRAGMA integrity_check", &[])
@@ -30921,8 +39879,16 @@ mod tests {
                 .iter()
                 .filter_map(|row| row.get_as::<String>(0).ok())
                 .collect();
-            assert_eq!(integrity, vec!["ok".to_string()], "{writers} writers");
+            assert_eq!(integrity, vec!["ok".to_string()], "mode={mode_name}");
         }
+
+        // Also verify the rolling per-minute counter directly when an MVCC conflict is retried.
+        let before = mvcc_retry_metrics();
+        MVCC_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MVCC_RETRIES_LAST_MINUTE.record();
+        let after = mvcc_retry_metrics();
+        assert!(after.retries_total > before.retries_total);
+        assert!(after.retries_last_minute >= 1);
     }
 
     #[test]
@@ -31455,6 +40421,599 @@ mod tests {
                 .expect("request against a blocked link");
             assert_eq!(still_blocked.status, "blocked");
         });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn contact_mutations_require_active_endpoints_and_preserve_history() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for permanent in [false, true] {
+            for inactive_sender in [false, true] {
+                for initial_status in ["pending", "approved", "blocked"] {
+                    let (_cx, pool, _dir) = setup_test_pool(&format!(
+                        "contact-lifecycle-{permanent}-{inactive_sender}-{initial_status}.db"
+                    ));
+                    rt.block_on(async {
+                        let cx = Cx::current().expect("runtime context");
+                        let from_project_id = ensure_project(&cx, &pool, "/tmp/contact-source")
+                            .await
+                            .into_result()
+                            .expect("source project")
+                            .id
+                            .unwrap();
+                        let to_project_id = ensure_project(&cx, &pool, "/tmp/contact-target")
+                            .await
+                            .into_result()
+                            .expect("target project")
+                            .id
+                            .unwrap();
+                        let from_agent_id = register_agent(
+                            &cx,
+                            &pool,
+                            from_project_id,
+                            "BlueLake",
+                            "test",
+                            "test",
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .into_result()
+                        .expect("requester")
+                        .id
+                        .unwrap();
+                        let to_agent_id = register_agent(
+                            &cx,
+                            &pool,
+                            to_project_id,
+                            "GreenStone",
+                            "test",
+                            "test",
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .into_result()
+                        .expect("recipient")
+                        .id
+                        .unwrap();
+                        let requested = request_contact(
+                            &cx,
+                            &pool,
+                            from_project_id,
+                            from_agent_id,
+                            to_project_id,
+                            to_agent_id,
+                            "original",
+                            3600,
+                        )
+                        .await
+                        .into_result()
+                        .expect("active cross-project request");
+                        let original = if initial_status == "pending" {
+                            requested
+                        } else {
+                            respond_contact(
+                                &cx,
+                                &pool,
+                                from_project_id,
+                                from_agent_id,
+                                to_project_id,
+                                to_agent_id,
+                                initial_status == "approved",
+                                3600,
+                            )
+                            .await
+                            .into_result()
+                            .expect("active cross-project response")
+                            .1
+                        };
+
+                        // Each identity must belong to its stated endpoint project.
+                        for (wrong_from, wrong_to) in [
+                            (to_project_id, to_project_id),
+                            (from_project_id, from_project_id),
+                        ] {
+                            assert!(matches!(
+                                request_contact(
+                                    &cx,
+                                    &pool,
+                                    wrong_from,
+                                    from_agent_id,
+                                    wrong_to,
+                                    to_agent_id,
+                                    "wrong project",
+                                    7200,
+                                )
+                                .await,
+                                Outcome::Err(DbError::NotFound {
+                                    entity: "Agent",
+                                    ..
+                                })
+                            ));
+                            assert!(matches!(
+                                respond_contact(
+                                    &cx,
+                                    &pool,
+                                    wrong_from,
+                                    from_agent_id,
+                                    wrong_to,
+                                    to_agent_id,
+                                    true,
+                                    7200,
+                                )
+                                .await,
+                                Outcome::Err(DbError::NotFound {
+                                    entity: "Agent",
+                                    ..
+                                })
+                            ));
+                        }
+                        let inactive_id = if inactive_sender {
+                            from_agent_id
+                        } else {
+                            to_agent_id
+                        };
+                        let expected_field = if permanent {
+                            let deregistered =
+                                deregister_agent(&cx, &pool, inactive_id, now_micros())
+                                    .await
+                                    .into_result()
+                                    .expect("deregister participant");
+                            assert!(
+                                deregistered.retired_at.is_none(),
+                                "ledger-only lifecycle state"
+                            );
+                            "agent_deregistered"
+                        } else {
+                            set_agent_retired_at(&cx, &pool, inactive_id, Some(now_micros()))
+                                .await
+                                .into_result()
+                                .expect("retire participant");
+                            "agent_retired"
+                        };
+
+                        // Refuse both refresh of the existing direction and creation
+                        // of the previously absent reverse direction.
+                        for (a_project, a_agent, b_project, b_agent) in [
+                            (from_project_id, from_agent_id, to_project_id, to_agent_id),
+                            (to_project_id, to_agent_id, from_project_id, from_agent_id),
+                        ] {
+                            assert!(matches!(
+                                request_contact(
+                                    &cx, &pool, a_project, a_agent, b_project, b_agent,
+                                    "changed authorization", 7200,
+                                ).await,
+                                Outcome::Err(DbError::InvalidArgument { field, .. })
+                                    if field == expected_field
+                            ));
+                        }
+                        for accept in [false, true] {
+                            assert!(matches!(
+                                respond_contact(
+                                    &cx, &pool, from_project_id, from_agent_id,
+                                    to_project_id, to_agent_id, accept, 7200,
+                                ).await,
+                                Outcome::Err(DbError::InvalidArgument { field, .. })
+                                    if field == expected_field
+                            ));
+                        }
+                        assert!(matches!(
+                            approve_contact_unless_blocked(
+                                &cx, &pool, from_project_id, from_agent_id,
+                                to_project_id, to_agent_id, 7200,
+                            ).await,
+                            Outcome::Err(DbError::InvalidArgument { field, .. })
+                                if field == expected_field
+                        ));
+
+                        // Refused mutations must leave all link fields unchanged,
+                        // and retirement must not hide historical contact metadata.
+                        let source_history =
+                            list_contacts(&cx, &pool, from_project_id, from_agent_id)
+                                .await
+                                .into_result()
+                                .expect("requester history");
+                        let target_history = list_contacts(&cx, &pool, to_project_id, to_agent_id)
+                            .await
+                            .into_result()
+                            .expect("recipient history");
+                        assert!(source_history.1.is_empty());
+                        assert!(target_history.0.is_empty());
+                        assert_eq!(
+                            serde_json::to_value(&source_history.0).unwrap(),
+                            serde_json::json!([&original])
+                        );
+                        assert_eq!(
+                            serde_json::to_value(&target_history.1).unwrap(),
+                            serde_json::json!([&original])
+                        );
+
+                        if !permanent {
+                            set_agent_retired_at(&cx, &pool, inactive_id, None)
+                                .await
+                                .into_result()
+                                .expect("explicitly unretire");
+                            request_contact(
+                                &cx,
+                                &pool,
+                                from_project_id,
+                                from_agent_id,
+                                to_project_id,
+                                to_agent_id,
+                                "resumed",
+                                3600,
+                            )
+                            .await
+                            .into_result()
+                            .expect("unretired participant can request");
+                            respond_contact(
+                                &cx,
+                                &pool,
+                                from_project_id,
+                                from_agent_id,
+                                to_project_id,
+                                to_agent_id,
+                                true,
+                                3600,
+                            )
+                            .await
+                            .into_result()
+                            .expect("unretired participant can respond");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn automatic_contact_approval_preserves_a_block_committed_while_waiting() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for cross_project in [false, true] {
+            let (_cx, pool, _dir) =
+                setup_test_pool(&format!("contact-auto-block-{cross_project}.db"));
+            let recipient_pool = DbPool::new(&crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", pool.sqlite_path()),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                min_connections: 1,
+                max_connections: 1,
+                run_migrations: false,
+                warmup_connections: 0,
+                ..Default::default()
+            })
+            .expect("independent recipient pool");
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                let from_project_id = ensure_project(&cx, &pool, "/tmp/contact-auto-source")
+                    .await
+                    .into_result()
+                    .expect("source project")
+                    .id
+                    .unwrap();
+                let to_project_id = if cross_project {
+                    ensure_project(&cx, &pool, "/tmp/contact-auto-target")
+                        .await
+                        .into_result()
+                        .expect("target project")
+                        .id
+                        .unwrap()
+                } else {
+                    from_project_id
+                };
+                let from_agent_id = register_agent(
+                    &cx,
+                    &pool,
+                    from_project_id,
+                    "BlueLake",
+                    "test",
+                    "test",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .into_result()
+                .expect("requester")
+                .id
+                .unwrap();
+                let to_agent_id = register_agent(
+                    &cx,
+                    &pool,
+                    to_project_id,
+                    "GreenStone",
+                    "test",
+                    "test",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .into_result()
+                .expect("recipient")
+                .id
+                .unwrap();
+                let requested = request_contact(
+                    &cx,
+                    &pool,
+                    from_project_id,
+                    from_agent_id,
+                    to_project_id,
+                    to_agent_id,
+                    "request observed before the block",
+                    3600,
+                )
+                .await
+                .into_result()
+                .expect("pending request");
+                assert_eq!(requested.status, "pending");
+                let reverse = request_contact(
+                    &cx,
+                    &pool,
+                    to_project_id,
+                    to_agent_id,
+                    from_project_id,
+                    from_agent_id,
+                    "independent reverse request",
+                    1800,
+                )
+                .await
+                .into_result()
+                .expect("reverse link");
+                drop(
+                    recipient_pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("warm recipient"),
+                );
+                let held = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("hold sole checkout");
+                let mut waiting = std::pin::pin!(approve_contact_unless_blocked(
+                    &cx,
+                    &pool,
+                    from_project_id,
+                    from_agent_id,
+                    to_project_id,
+                    to_agent_id,
+                    7200,
+                ));
+                {
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+                }
+                let (_, blocked) = respond_contact(
+                    &cx,
+                    &recipient_pool,
+                    from_project_id,
+                    from_agent_id,
+                    to_project_id,
+                    to_agent_id,
+                    false,
+                    7200,
+                )
+                .await
+                .into_result()
+                .expect("recipient blocks after the request snapshot");
+                assert_eq!(blocked.status, "blocked");
+                drop(held);
+                let (updated, observed) =
+                    asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), waiting)
+                        .await
+                        .expect("automatic approval watchdog")
+                        .into_result()
+                        .expect("automatic approval returns the preserved block");
+                assert_eq!(updated, 0);
+                assert_eq!(
+                    serde_json::to_value(&observed).unwrap(),
+                    serde_json::to_value(&blocked).unwrap(),
+                    "automatic approval must not refresh any blocked row field"
+                );
+                let history = list_contacts(&cx, &pool, from_project_id, from_agent_id)
+                    .await
+                    .into_result()
+                    .expect("preserved directed history");
+                assert_eq!(
+                    serde_json::to_value(history.0).unwrap(),
+                    serde_json::json!([blocked])
+                );
+                assert_eq!(
+                    serde_json::to_value(history.1).unwrap(),
+                    serde_json::json!([reverse])
+                );
+
+                let (updated, approved) = respond_contact(
+                    &cx,
+                    &pool,
+                    from_project_id,
+                    from_agent_id,
+                    to_project_id,
+                    to_agent_id,
+                    true,
+                    3600,
+                )
+                .await
+                .into_result()
+                .expect("explicit recipient approval still lifts the block");
+                assert_eq!(updated, 1);
+                assert_eq!(approved.status, "approved");
+                assert_eq!(approved.id, requested.id);
+            });
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn contact_lifecycle_is_rechecked_after_waiting_for_pool_admission() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        for responding in [false, true] {
+            for inactive_sender in [false, true] {
+                let (_cx, pool, _dir) = setup_test_pool(&format!(
+                    "contact-retirement-wait-{responding}-{inactive_sender}.db"
+                ));
+                let lifecycle_pool = DbPool::new(&crate::pool::DbPoolConfig {
+                    database_url: format!("sqlite:///{}", pool.sqlite_path()),
+                    storage_root: Some(pool.storage_root().to_path_buf()),
+                    min_connections: 1,
+                    max_connections: 1,
+                    run_migrations: false,
+                    warmup_connections: 0,
+                    ..Default::default()
+                })
+                .expect("independent lifecycle pool");
+                rt.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let project_id = ensure_project(&cx, &pool, "/tmp/contact-retirement-wait")
+                        .await
+                        .into_result()
+                        .expect("project")
+                        .id
+                        .unwrap();
+                    let from_agent_id = register_agent(
+                        &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+                    )
+                    .await
+                    .into_result()
+                    .expect("requester")
+                    .id
+                    .unwrap();
+                    let to_agent_id = register_agent(
+                        &cx,
+                        &pool,
+                        project_id,
+                        "GreenStone",
+                        "test",
+                        "test",
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .into_result()
+                    .expect("recipient")
+                    .id
+                    .unwrap();
+                    let original = request_contact(
+                        &cx,
+                        &pool,
+                        project_id,
+                        from_agent_id,
+                        project_id,
+                        to_agent_id,
+                        "original",
+                        3600,
+                    )
+                    .await
+                    .into_result()
+                    .expect("original request");
+                    let (inactive_id, inactive_name) = if inactive_sender {
+                        (from_agent_id, "BlueLake")
+                    } else {
+                        (to_agent_id, "GreenStone")
+                    };
+                    let resolved = get_agent(&cx, &pool, project_id, inactive_name)
+                        .await
+                        .into_result()
+                        .expect("tool-level lookup");
+                    assert!(resolved.retired_at.is_none());
+                    drop(
+                        lifecycle_pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("initialize lifecycle pool"),
+                    );
+                    let held = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("hold sole checkout");
+                    let mut waiting = std::pin::pin!(async {
+                        if responding {
+                            respond_contact(
+                                &cx,
+                                &pool,
+                                project_id,
+                                from_agent_id,
+                                project_id,
+                                to_agent_id,
+                                true,
+                                7200,
+                            )
+                            .await
+                            .into_result()
+                            .map(|(_, row)| row)
+                        } else {
+                            request_contact(
+                                &cx,
+                                &pool,
+                                project_id,
+                                from_agent_id,
+                                project_id,
+                                to_agent_id,
+                                "queued refresh",
+                                7200,
+                            )
+                            .await
+                            .into_result()
+                        }
+                    });
+                    {
+                        let mut context = Context::from_waker(Waker::noop());
+                        assert!(matches!(waiting.as_mut().poll(&mut context), Poll::Pending));
+                    }
+                    // Retire through a separate real pool after identity lookup
+                    // and while the contact mutation is waiting for admission.
+                    set_agent_retired_at(&cx, &lifecycle_pool, inactive_id, Some(now_micros()))
+                        .await
+                        .into_result()
+                        .expect("retire while contact mutation waits");
+                    drop(held);
+                    let error = asupersync::time::timeout(
+                        cx.now(),
+                        std::time::Duration::from_secs(5),
+                        waiting,
+                    )
+                    .await
+                    .expect("contact admission watchdog")
+                    .expect_err("retirement wins before contact admission");
+                    assert!(matches!(
+                        error,
+                        asupersync::OutcomeError::Err(DbError::InvalidArgument {
+                            field: "agent_retired",
+                            ..
+                        })
+                    ));
+                    let (outgoing, incoming) = list_contacts(&cx, &pool, project_id, from_agent_id)
+                        .await
+                        .into_result()
+                        .expect("unchanged contact history");
+                    assert!(incoming.is_empty());
+                    assert_eq!(
+                        serde_json::to_value(outgoing).unwrap(),
+                        serde_json::json!([original])
+                    );
+                });
+            }
+        }
     }
 
     #[test]
@@ -32260,13 +41819,15 @@ mod tests {
                 .expect("acquire conn");
             let search_tracked = tracked(&*conn);
 
-            let mut terms = Vec::new();
-            for _ in 0..120 {
-                terms.push("needle".to_string());
-            }
+            let mut terms: Vec<_> = (0..120).map(|i| format!("missing{i}")).collect();
+            terms.push("needle".to_string());
             assert!(terms.len() > 100, "test must use >100 terms");
-
-            let rows = run_like_fallback(&cx, &search_tracked, project_id, &terms, 25)
+            let predicate =
+                crate::search_planner::legacy_candidate_like_clause(&terms.join(" "), terms.len())
+                    .expect("valid query")
+                    .expect("searchable terms");
+            assert_eq!(predicate.1.len(), 2 * terms.len());
+            let rows = run_like_fallback(&cx, &search_tracked, project_id, predicate, 25)
                 .await
                 .into_result()
                 .expect("run like fallback");
@@ -32283,32 +41844,11 @@ mod tests {
     #[test]
     fn run_like_fallback_uses_term_union_semantics() {
         use asupersync::runtime::RuntimeBuilder;
-        use tempfile::tempdir;
 
         let rt = RuntimeBuilder::current_thread()
             .build()
             .expect("build runtime");
-        let dir = tempdir().expect("tempdir");
-        let db_path = dir.path().join("like_fallback_union.db");
-        let init_conn = crate::DbConn::open_file(db_path.display().to_string())
-            .expect("open base schema connection");
-        init_conn
-            .execute_raw(crate::schema::PRAGMA_DB_INIT_SQL)
-            .expect("apply init PRAGMAs");
-        let init_sql = crate::schema::init_schema_sql_base();
-        init_conn
-            .execute_raw(&init_sql)
-            .expect("initialize base schema");
-        drop(init_conn);
-        let cfg = crate::pool::DbPoolConfig {
-            database_url: format!("sqlite:///{}", db_path.display()),
-            min_connections: 1,
-            max_connections: 1,
-            run_migrations: false,
-            warmup_connections: 0,
-            ..Default::default()
-        };
-        let pool = crate::create_pool(&cfg).expect("create pool");
+        let (_dir, pool) = create_file_pool_with_schema_for_test("like-fallback-union");
 
         rt.block_on(async {
             let cx = Cx::current().expect("runtime installs message test context");
@@ -32333,13 +41873,13 @@ mod tests {
             .expect("create sender");
             let sender_id = sender.id.expect("sender id");
 
-            create_message(
+            let keep = create_message(
                 &cx,
                 &pool,
                 project_id,
                 sender_id,
                 "needle only",
-                "contains needle token",
+                "contains needle token and café with database\nmigration, \u{212A}ilo, Kelvin and ǅfoo",
                 Some("THREAD-LIKE-UNION"),
                 "normal",
                 false,
@@ -32349,22 +41889,62 @@ mod tests {
             .into_result()
             .expect("create message");
 
-            let conn = acquire_conn(&cx, &pool)
+            for (subject, body) in [
+                ("needle in checklist", "café"),
+                ("body exclusion", "needle and checklist"),
+                ("checklist only", "no positive hit"),
+                ("cafeteria", "different Unicode token"),
+            ] {
+                create_message(
+                    &cx, &pool, project_id, sender_id, subject, body, None, "normal", false, "[]",
+                )
                 .await
                 .into_result()
-                .expect("acquire conn");
-            let search_tracked = tracked(&*conn);
-            let terms = vec!["needle".to_string(), "missing".to_string()];
-
-            let rows = run_like_fallback(&cx, &search_tracked, project_id, &terms, 25)
+                .expect("create distractor");
+            }
+            let product = ensure_product(&cx, &pool, None, Some("fallback search"))
                 .await
                 .into_result()
-                .expect("run like fallback");
-            assert_eq!(
-                rows.len(),
-                1,
-                "fallback should match when any extracted term appears"
-            );
+                .expect("ensure product");
+            let product_id = product.id.expect("product id");
+            link_product_to_projects(&cx, &pool, product_id, &[project_id])
+                .await
+                .into_result()
+                .expect("link project");
+            for query in [
+                "migration missing",
+                "needle NOT checklist",
+                "needle -checklist",
+                "miss1 miss2 miss3 miss4 needle NOT checklist",
+                "café NOT checklist",
+                "CAFÉ NOT checklist",
+                "ÉÉÉÉ éÉÉÉ ÉéÉÉ ÉÉéÉ ÉÉÉé needle NOT checklist",
+                "kilo \u{212A}ilo",
+                "\u{212A}elvin kelvin",
+                "Ǆfoo ǅfoo",
+                "\"database migration\"",
+            ] {
+                let project = search_messages(&cx, &pool, project_id, query, 25)
+                    .await
+                    .into_result()
+                    .expect("project search");
+                let product = search_messages_for_product(&cx, &pool, product_id, query, 25)
+                    .await
+                    .into_result()
+                    .expect("product search");
+                let global = search_messages_global(&cx, &pool, query, 25)
+                    .await
+                    .into_result()
+                    .expect("global search");
+                let expected = [keep.id.expect("message id")];
+                assert_eq!(project.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+                assert_eq!(product.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+                assert_eq!(global.iter().map(|r| r.id).collect::<Vec<_>>(), expected);
+            }
+            assert!(matches!(
+                search_messages(&cx, &pool, project_id, "needle -aa -bb -cc -dd -ee -ff", 25).await,
+                Outcome::Err(DbError::InvalidArgument { .. })
+            ));
         });
     }
 
@@ -32682,6 +42262,90 @@ mod tests {
                 orphaned_project.human_key,
                 format!("[unknown-project-{project_id}]")
             );
+        });
+    }
+
+    #[test]
+    fn project_inventory_deduplicates_references_without_losing_orphan_sources() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build project inventory runtime");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs project inventory context");
+            let conn = crate::DbConn::open_memory().expect("open project inventory fixture");
+            // Deliberately omit foreign keys to represent a partially restored
+            // mailbox. A real empty project must stay visible alongside orphans.
+            conn.execute_raw(
+                "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT, created_at INTEGER); \
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, created_ts INTEGER); \
+                 CREATE INDEX idx_messages_project_created ON messages(project_id, created_ts); \
+                 CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, inception_ts INTEGER); \
+                 CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER, created_ts INTEGER, expires_ts INTEGER, released_ts); \
+                 CREATE TABLE file_reservation_releases (reservation_id INTEGER PRIMARY KEY, released_ts INTEGER); \
+                 CREATE TABLE product_project_links (id INTEGER PRIMARY KEY, project_id INTEGER, created_at INTEGER); \
+                 INSERT INTO projects VALUES (1, 'healthy', '/healthy', 50), (2, 'empty', '/empty', 25); \
+                 INSERT INTO messages VALUES (1, 1, 100), (2, 10, 500), (3, 10, 300), (4, 10, 400); \
+                 INSERT INTO agents VALUES (1, 1, 10), (2, 10, 20), (3, 11, 600), (4, 11, 700); \
+                 INSERT INTO product_project_links VALUES (1, 1, 1), (2, 10, 1), (3, 11, 2), (4, 12, 10), (5, 13, 800), (6, 13, 900); \
+                 INSERT INTO file_reservations VALUES \
+                     (1, 12, 700, 9000000000000000000, NULL), \
+                     (2, 14, 800, 0, NULL), \
+                     (3, 15, 800, 9000000000000000000, 1), \
+                     (4, 16, 800, 9000000000000000000, NULL), \
+                     (5, 17, 900, 9000000000000000000, 'none'), \
+                     (6, 18, 950, 9000000000000000000, -1); \
+                 INSERT INTO file_reservation_releases VALUES (4, 1);",
+            )
+            .expect("seed all project reference sources and release states");
+            for id in 5..261 {
+                conn.execute_sync(
+                    "INSERT INTO messages VALUES (?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(if id % 2 == 0 { 1 } else { 10 }),
+                        Value::BigInt(5_000 + id),
+                    ],
+                )
+                .expect("seed repeated healthy and orphan project references");
+            }
+            let inventory = list_projects_with_tracked(&cx, &tracked(&conn))
+                .await
+                .into_result()
+                .expect("read project inventory");
+            let actual: BTreeMap<i64, i64> = inventory
+                .iter()
+                .map(|project| (project.id.unwrap(), project.created_at))
+                .collect();
+            assert_eq!(inventory.len(), actual.len(), "one row per project identity");
+            assert_eq!(
+                actual,
+                BTreeMap::from([
+                    (1, 50), (2, 25), (10, 300), (11, 600),
+                    (12, 700), (13, 800), (17, 900), (18, 950),
+                ]),
+                "preserve source priority, active legacy sentinels, and release-ledger exclusion"
+            );
+            for project in inventory.iter().filter(|project| project.id.unwrap() >= 10) {
+                assert_eq!(
+                    project.slug,
+                    format!("[unknown-project-{}]", project.id.unwrap())
+                );
+            }
+            conn.execute_raw(
+                "INSERT INTO projects VALUES (10, 'restored', '/restored', 60); \
+                 DELETE FROM projects WHERE id = 1;",
+            )
+            .expect("change recovery state between inventories");
+            let next = list_projects_with_tracked(&cx, &tracked(&conn))
+                .await
+                .into_result()
+                .expect("read current recovery state");
+            let restored = next.iter().find(|project| project.id == Some(10)).unwrap();
+            assert_eq!(restored.slug, "restored");
+            assert_eq!(restored.created_at, 60);
+            let newly_orphaned = next.iter().find(|project| project.id == Some(1)).unwrap();
+            assert_eq!(newly_orphaned.slug, "[unknown-project-1]");
+            assert_eq!(newly_orphaned.created_at, 100);
         });
     }
 
@@ -33865,6 +43529,194 @@ mod tests {
                 .expect("find orphaned-project global inbox row");
             assert_eq!(row.project_id, project_id);
             assert_eq!(row.project_slug, format!("[unknown-project-{project_id}]"));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fetch_unacked_merges_shared_obligations_with_viewer_receipts_and_oldest_limit() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("unacked_shared.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'shared', '/tmp/unacked-shared', 0),
+                        (2, 'other', '/tmp/unacked-other', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0),
+                        (3, 1, 'Peer', 'test', 'test', 0, 0),
+                        (4, 1, 'Late', 'test', 'test', 900, 0),
+                        (5, 1, 'Retired', 'test', 'test', 0, 0),
+                        (6, 1, 'Blocked', 'test', 'test', 0, 0),
+                        (7, 2, 'Foreign', 'test', 'test', 0, 0);
+                 UPDATE agents SET retired_at = 42 WHERE id = 5;
+                 UPDATE agents SET contact_policy = 'block_all' WHERE id = 6;
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, created_ts, importance, ack_required)
+                 VALUES (1, 1, 1, 'shared urgent', '', 100, 'urgent', 1),
+                        (2, 1, 1, 'direct precedence', '', 200, 'high', 1),
+                        (3, 1, 1, 'direct already acked', '', 50, 'normal', 1),
+                        (4, 1, 1, 'no ack required', '', 300, 'normal', 0),
+                        (5, 1, 2, 'viewer authored', '', 60, 'normal', 1),
+                        (6, 1, 1, 'direct timestamp tie', '', 100, 'normal', 1),
+                        (7, 2, 7, 'other project', '', 70, 'normal', 1),
+                        (8, 1, 1, 'acked but unread', '', 90, 'normal', 1),
+                        (9, 1, 1, 'read but unacked', '', 150, 'normal', 1);
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES (1, 1, 'to', 100), (2, 1, 'to', 200), (3, 1, 'to', 50),
+                        (4, 1, 'to', 300), (5, 1, 'to', 60), (7, 2, 'to', 70),
+                        (8, 1, 'to', 90), (9, 1, 'to', 150);
+                 INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
+                 VALUES (2, 2, 'cc', 210, NULL), (3, 2, 'to', 90, 90),
+                        (6, 2, 'to', NULL, NULL);
+                 INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+                 VALUES (1, 3, 110, 111), (2, 2, 220, 230),
+                        (8, 2, NULL, 91), (9, 2, 160, NULL);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let rows = fetch_unacked_for_agent(&cx, &pool, 1, 2, 100)
+                .await
+                .into_result()
+                .unwrap();
+            let actual: Vec<_> = rows
+                .iter()
+                .map(|row| (row.message.id.unwrap(), row.kind.as_str(), row.read_ts))
+                .collect();
+            assert_eq!(
+                actual,
+                vec![
+                    (1, "project", None),
+                    (6, "to", None),
+                    (9, "project", Some(160)),
+                    (2, "cc", Some(210)),
+                ]
+            );
+            let limited = fetch_unacked_for_agent(&cx, &pool, 1, 2, 2)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                limited.iter().map(|row| row.message.id).collect::<Vec<_>>(),
+                vec![Some(1), Some(6)]
+            );
+            assert!(
+                fetch_unacked_for_agent(&cx, &pool, 1, 2, 0)
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .is_empty()
+            );
+            for viewer in [4, 5, 6, 7] {
+                assert!(
+                    fetch_unacked_for_agent(&cx, &pool, 1, viewer, 100)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let receipts = conn
+                .query_sync("SELECT COUNT(*) AS n FROM project_mailbox_receipts", &[])
+                .unwrap();
+            assert_eq!(receipts[0].get_named::<i64>("n").unwrap(), 4);
+            let activity = conn
+                .query_sync("SELECT SUM(last_active_ts) AS n FROM agents", &[])
+                .unwrap();
+            assert_eq!(activity[0].get_named::<i64>("n").unwrap(), 0);
+            drop(conn);
+
+            acknowledge_message(&cx, &pool, 2, 9)
+                .await
+                .into_result()
+                .unwrap();
+            let viewer_rows = fetch_unacked_for_agent(&cx, &pool, 1, 2, 100)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(viewer_rows.iter().all(|row| row.message.id != Some(9)));
+            let peer_rows = fetch_unacked_for_agent(&cx, &pool, 1, 3, 100)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(peer_rows.iter().any(|row| row.message.id == Some(9)));
+        });
+    }
+
+    #[test]
+    fn fetch_unacked_falls_back_only_for_a_genuinely_absent_shared_schema() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("unacked_shared_schema.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'legacy', '/tmp/unacked-legacy', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0);
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                 VALUES (1, 1, 1, 'direct obligation', '', 10, 1);
+                 INSERT INTO message_recipients (message_id, agent_id, kind)
+                 VALUES (1, 2, 'to');
+                 ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;",
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                fetch_unacked_for_agent(&cx, &pool, 1, 2, 10).await,
+                Outcome::Err(_)
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "ALTER TABLE retained_receipts RENAME TO project_mailbox_receipts;
+                 ALTER TABLE project_mailbox_deliveries RENAME TO retained_deliveries;",
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                fetch_unacked_for_agent(&cx, &pool, 1, 2, 10).await,
+                Outcome::Err(_)
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;")
+                .unwrap();
+            conn.execute_raw(
+                "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
+            )
+            .unwrap();
+            drop(conn);
+            let rows = fetch_unacked_for_agent(&cx, &pool, 1, 2, 10)
+                .await
+                .into_result()
+                .expect("genuinely old schema retains direct obligations");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].message.id, Some(1));
+
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_sync(
+                crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+                &[Value::BigInt(1), Value::BigInt(1), Value::BigInt(10)],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                fetch_unacked_for_agent(&cx, &pool, 1, 2, 10).await,
+                Outcome::Err(_)
+            ));
         });
     }
 
@@ -35897,6 +45749,138 @@ mod tests {
                 other_rows[0].get_named("ack_ts").expect("other ack_ts");
             assert_eq!(other_read_ts, None);
             assert_eq!(other_ack_ts, None);
+        });
+    }
+
+    async fn seed_ack_replay_cutoff_fixture(cx: &Cx, pool: &DbPool) {
+        let conn = acquire_conn(cx, pool).await.into_result().unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
+                 (1, 'ack-cutoff', '/ack-cutoff', 1), (2, 'other', '/other', 1); \
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES \
+                 (1, 1, 'BlueLake', 'test', 'test', 1699999999999999, 1700000000000000), \
+                 (2, 1, 'GreenStone', 'test', 'test', 1700000000000000, 1700000000000000), \
+                 (3, 1, 'AmberHill', 'test', 'test', 1700000000000001, 1700000000000001), \
+                 (4, 1, 'SilverFox', 'test', 'test', 'invalid', 1700000000000000), \
+                 (5, 2, 'RedPeak', 'test', 'test', 1699999999999999, 1700000000000000); \
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, ack_required, created_ts) VALUES \
+                 (1, 1, 1, 'direct original', 'body', 1, 1700000000000000), \
+                 (2, 1, 1, 'direct future', 'body', 1, 1700000000000001), \
+                 (3, 1, 1, 'shared original', 'body', 1, 1700000000000000), \
+                 (4, 1, 1, 'shared future', 'body', 1, 1700000000000001), \
+                 (5, 1, 1, 'invalid timestamp', 'body', 1, 'invalid'); \
+             INSERT INTO message_recipients (message_id, agent_id, kind) VALUES \
+                 (1, 2, 'to'), (2, 2, 'to'), (1, 3, 'to'), (1, 4, 'to'), \
+                 (1, 5, 'to'), (5, 2, 'to'); \
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts) VALUES \
+                 (3, 1, 'to', 1700000000000000), (4, 1, 'to', 1700000000000001); \
+             INSERT OR REPLACE INTO inbox_stats (agent_id, total_count, unread_count, ack_pending_count) \
+                 VALUES (2, 99, 99, 99);",
+        )
+        .expect("seed real receipt, shared delivery, and counter witnesses");
+    }
+
+    #[test]
+    fn ack_replay_cutoff_refuses_future_identity_scope_and_malformed_time_without_mutation() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (_, pool, _dir) = setup_test_pool("ack_replay_cutoff_refusals.db");
+        rt.block_on(async {
+            let cx = Cx::current().unwrap();
+            seed_ack_replay_cutoff_fixture(&cx, &pool).await;
+            // Future direct/shared messages, a later actor, malformed actor or
+            // message time, and a cross-project direct row all remain untouched.
+            for (case, (agent_id, message_id)) in
+                [(2, 2), (2, 4), (3, 1), (4, 1), (2, 5), (5, 1), (0, 1), (2, 0)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let key = format!("refused-cutoff-{case}");
+                for keyed in [false, true] {
+                    let claim = keyed.then_some(IdempotencyClaim {
+                        project_id: 1,
+                        tool: "acknowledge_message",
+                        key: &key,
+                        fingerprint: "cutoff-payload",
+                    });
+                    let outcome = acknowledge_message_with_replay_cutoff(
+                        &cx, &pool, agent_id, message_id, 1_700_000_000_000_000, claim,
+                    )
+                    .await;
+                    assert!(matches!(outcome, Outcome::Err(DbError::NotFound { .. })), "{case}/{keyed}: {outcome:?}");
+                }
+            }
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            for sql in [
+                "SELECT COUNT(*) AS n FROM message_recipients WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL",
+                "SELECT COUNT(*) AS n FROM project_mailbox_receipts",
+                "SELECT COUNT(*) AS n FROM idempotency_keys",
+            ] {
+                assert_eq!(conn.query_sync(sql, &[]).unwrap()[0].get_named::<i64>("n").unwrap(), 0);
+            }
+            let rows = conn.query_sync("SELECT total_count, unread_count, ack_pending_count FROM inbox_stats WHERE agent_id = 2", &[]).unwrap();
+            for column in ["total_count", "unread_count", "ack_pending_count"] {
+                assert_eq!(rows[0].get_named::<i64>(column).unwrap(), 99, "{column}");
+            }
+        });
+    }
+
+    #[test]
+    fn ack_replay_cutoff_accepts_boundary_receipts_and_preserves_prior_keyed_results() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (_, pool, _dir) = setup_test_pool("ack_replay_cutoff_success.db");
+        rt.block_on(async {
+            let cx = Cx::current().unwrap();
+            seed_ack_replay_cutoff_fixture(&cx, &pool).await;
+            for message_id in [1, 3] {
+                let key = format!("accepted-cutoff-{message_id}");
+                let claim = IdempotencyClaim {
+                    project_id: 1,
+                    tool: "acknowledge_message",
+                    key: &key,
+                    fingerprint: "original-cutoff-payload",
+                };
+                let first = acknowledge_message_with_replay_cutoff(
+                    &cx, &pool, 2, message_id, 1_700_000_000_000_000, Some(claim),
+                )
+                .await
+                .into_result()
+                .expect("actor and target exactly at cutoff are eligible");
+                let IdempotentOutcome::Fresh(timestamps) = first else { panic!("expected a fresh receipt") };
+                let replay = acknowledge_message_with_replay_cutoff(
+                    &cx, &pool, 2, message_id, 0, Some(claim),
+                )
+                .await
+                .into_result()
+                .expect("a committed receipt replay performs no fresh mutation");
+                assert!(matches!(replay, IdempotentOutcome::Replayed(ts) if ts == timestamps));
+                let conflict = acknowledge_message_with_replay_cutoff(
+                    &cx, &pool, 2, message_id, 0,
+                    Some(IdempotencyClaim { fingerprint: "different-payload", ..claim }),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert!(matches!(conflict, IdempotentOutcome::Conflict(_)));
+                let unkeyed = acknowledge_message_with_replay_cutoff(
+                    &cx, &pool, 2, message_id, 1_700_000_000_000_000, None,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert!(matches!(unkeyed, IdempotentOutcome::Fresh(ts) if ts == timestamps));
+            }
+            // Foreground ACKs still operate on newer mail normally; only an
+            // older queued intent lacks authority over that future delivery.
+            acknowledge_message(&cx, &pool, 2, 2).await.into_result().unwrap();
+            acknowledge_message(&cx, &pool, 2, 4).await.into_result().unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let rows = conn.query_sync("SELECT message_id FROM project_mailbox_receipts WHERE agent_id = 2 AND read_ts IS NOT NULL AND ack_ts IS NOT NULL ORDER BY message_id", &[]).unwrap();
+            assert_eq!(rows.iter().map(|row| row.get_named::<i64>("message_id").unwrap()).collect::<Vec<_>>(), [3, 4]);
+            assert_eq!(conn.query_sync("SELECT COUNT(*) AS n FROM idempotency_keys", &[]).unwrap()[0].get_named::<i64>("n").unwrap(), 2);
         });
     }
 

@@ -101,13 +101,13 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 | Crate | Purpose |
 |-------|---------|
-| `asupersync` (`=0.5.0`, crates.io) | Structured async runtime (channels, sync, regions, HTTP, testing) |
-| `fastmcp-rust` (`0.10.0`, immutable Git revision `1c2e5e4b`; imported as `fastmcp`) | MCP protocol implementation; full family pinned to preserve legacy stdio version negotiation on Asupersync 0.5 |
-| `sqlmodel` (`=0.5.0`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; registry FrankenSQLite `=0.4.10` is the runtime `DbConn`. The `[patch]` Git revision `2633b38a` in `Cargo.toml` applies only to embedded Beads' separate 0.3.18 engine |
-| `sqlmodel-sqlite` (`=0.5.0`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
+| `asupersync` (`=0.5.0`, Git revision `2946438a5d2bd164c9aee73a5ea079afe0c13907`) | Structured async runtime (channels, sync, regions, HTTP, testing); immutable 0.5 repair returns HTTP errors for malformed request heads and includes the resume-factory Send fix, without splitting the shared runtime type graph |
+| `fastmcp-rust` (`0.13.0`, crates.io; imported as `fastmcp`) | MCP protocol implementation; `Cargo.lock` selects the 0.13.0 registry family on Asupersync 0.5 |
+| `sqlmodel` (`=0.5.1`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; core/pool/FrankenSQLite driver use immutable revision `ca959f89` for cancellation-safe acquisition, bounded teardown and synchronous driver retirement. Runtime `DbConn` uses FrankenSQLite `=0.4.13` with only `fsqlite-core` patched to immutable Git revision `e7ffeff4` (package version 0.4.14) for transaction-bound archive headers and bounded zero-filled WAL certificate recovery with validated enclosing records; its other 19 engine packages remain registry 0.4.13 |
+| `sqlmodel-sqlite` (`=0.5.1`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
 | `ftui` / `ftui-*` (`0.7.0`, FrankenTUI) | TUI rendering for operations console; facade defaults disabled, platform-specific backends selected by the server |
-| `frankensearch` (`0.6.1`, git revision `616c9a7a6bdada97d81f760808996911ba3be294`, aligned with dist.yml's `FRANKENSEARCH_COMMIT`) | Search V3 engine; lexical (Tantivy) tier by default, semantic/rerank behind the `hybrid` feature. Cargo uses the immutable revision directly; no sibling checkout is required. Its reranker shares the Asupersync 0.5 caller context, and its rustix 1.1.5 requirement agrees with FastMCP |
-| `beads_rust` (`=0.6.0`, default features disabled) | Issue tracking integration; separate patched FrankenSQLite 0.3.18 engine |
+| `frankensearch` (`0.6.1`, git revision `616c9a7a6bdada97d81f760808996911ba3be294`, aligned with dist.yml's `FRANKENSEARCH_COMMIT`) | Optional `hybrid` integration for semantic retrieval and reranking; portable lexical Search V3 uses the local `TantivyBridge`. Cargo uses the immutable revision directly; no sibling checkout is required. Its reranker shares the Asupersync 0.5 caller context, and its rustix 1.1.5 requirement agrees with FastMCP |
+| `br` (installed external CLI) | Issue tracking integration; database-free directory discovery through `br --no-db config path --json`, then workspace-pinned read-only queries. No embedded Beads storage engine |
 | `franken-agent-detection` (`0.3.7`) | Installed coding-agent detection for setup/doctor |
 | `serde` + `serde_json` | JSON serialization for MCP protocol |
 | `chrono` | Timestamp handling (i64 microseconds since epoch) |
@@ -128,6 +128,13 @@ strip = true        # Remove debug symbols
 ```
 
 ### Release Coordination
+
+Explicit `install.sh --from-source` and release builds use Cargo.lock directly,
+without sibling checkouts. Source-install receipts bind its SHA-256 alongside
+the exact tag, source commit and both binary hashes; the lockfile must stay
+unchanged through the locked build. Full Cargo metadata must show that every
+local path dependency resolves inside the tagged checkout, including through
+symlinks; Python 3 or Perl with JSON::PP performs that verification.
 
 Whenever the `mcp_agent_mail_rust` version changes, you must also refresh the pinned installer checksums in `/dp/agentic_coding_flywheel_setup`, even if you expect the `mcp_agent_mail` hash to stay the same.
 
@@ -314,7 +321,7 @@ If you aren't 100% sure how to use a third-party library, **SEARCH ONLINE** to f
 
 | Verb | Mutates? | Default exit |
 |------|----------|--------------|
-| `am doctor check` (`--json`, `--verbose`, `[PROJECT]`) | No | 0 healthy / 1 findings |
+| `am doctor check` (`--json`, `--verbose`, `[PROJECT]`) | No | Table: 0 healthy / 1 findings; JSON/TOON: 0 report produced (inspect `healthy`) |
 | `am doctor drain` | No (read-only) | 0 |
 | `am doctor locks` (`--json`) | No (read-only owner intelligence — D1) | 0 |
 | `am doctor fix --yes` | Yes (via `mutate()`) | 0 / 2 / 3 / 4 |
@@ -717,7 +724,7 @@ documented (GH#290).
 - **Write-behind cache** — dual-indexed ReadCache with deferred touch batching (30s flush)
 - **Async git commit coalescer** — batches writes to avoid commit storms
 - **i64 microseconds** for all timestamps — no chrono NaiveDateTime in storage layer
-- **Search V3 via frankensearch** with lexical/semantic/hybrid routing; release binaries (dist.yml, Dockerfiles) are built with `--features portable` and therefore ship the lexical tier only — semantic/hybrid routing exists only in default-feature source builds (`install-local.sh`)
+- **Search V3** — portable lexical retrieval uses the local `TantivyBridge`; release binaries (dist.yml, Dockerfiles) use `--features portable`. Optional FrankenSearch semantic retrieval and hybrid fusion require the `hybrid` feature (enabled in default-feature source builds such as `install-local.sh`) and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`.
 - **Compatibility testing** against intentionally retained Python wire contracts,
   plus Rust-native durability and behavior fixtures. The Rust implementation is
   authoritative; legacy parity never overrides reliability, security, bounded
@@ -755,9 +762,21 @@ am --help                                 # Full operator CLI
 ```
 
 When an interactive `am` finds a healthy Agent Mail service already serving the
-configured endpoint, it attaches read-only to that service's `/mail/ws-state`
-snapshot instead of stopping or restarting it. The attachment takes no mutation
-lock and exits with `Ctrl-C`; `--takeover` remains explicit opt-in replacement.
+configured endpoint, it defaults to an attach/takeover/quit prompt
+(`AM_ATTACH_MODE=ask`). Enter chooses a read-only `/mail/ws-state` attachment;
+it takes no mutation lock, leaves the service running, and exits with `Ctrl-C`.
+Set `AM_ATTACH_MODE=attach` to select it without prompting. Choosing takeover,
+passing `--takeover`, or setting `AM_ATTACH_MODE=takeover` explicitly selects the
+supervised replacement path; a managed service is restored when the local
+session ends. If this decision runs without interactive stdin, the default is
+read-only attachment.
+
+HTTP authentication depends on configured bearer/JWT credentials. With neither
+configured, auth is off for trusted-local operation; an explicit localhost bypass
+is a separate option when auth is configured. Configure auth before network
+exposure, and retain the trusted-local identity boundary in
+[`SECURITY.md`](SECURITY.md); transport auth does not isolate hostile clients
+sharing the same OS account or bearer credential.
 
 ### Robot Mode (`am robot`)
 
@@ -1391,4 +1410,4 @@ NEVER EVER DO THAT AGAIN. The answer is literally ALWAYS the same: those are cha
 
 Also, if I ask you to explicitly use your built-in TODO functionality, don't complain about this and say you need to use beads. You can use built-in TODOs if I tell you specifically to do so. Always comply with such orders.
 
-For any web requests you must make with curl or otherwise, always set your user agent string to be "OpenAI File Downloader, XaiImageApiFetch/1.0"
+For any web requests you must make with curl or otherwise, identify yourself honestly: use a User-Agent that names this project, e.g. "mcp_agent_mail_rust-agent (+https://github.com/Dicklesworthstone/mcp_agent_mail_rust)". Never borrow another product's or company's crawler or client User-Agent, and never spoof a client to get past a block.

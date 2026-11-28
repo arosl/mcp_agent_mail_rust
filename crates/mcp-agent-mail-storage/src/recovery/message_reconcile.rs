@@ -29,9 +29,13 @@ pub const MAX_MESSAGE_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 /// Bound fan-out as well as the size of an individual message.
 const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECIPIENTS: usize = 1024;
-/// Recovery must finish an identity scan before publishing. These limits bound
-/// enumeration and actual reads, not elapsed filesystem time. Exhaustion is
-/// unavailable evidence, never an empty index or permission to repair.
+/// Recovery must finish each identity scan before publishing. These limits
+/// independently bound enumeration and actual reads for HEAD, the staged index
+/// and the working tree, not elapsed filesystem time. A complete repair admits
+/// at most three such scans. Sharing one counter across these distinct sources
+/// would make the usable project size depend on how many copies are missing
+/// (GH#390). Exhaustion is unavailable evidence, never an empty index or
+/// permission to repair; no individual scan replenishes its allowance.
 const MAX_CANONICAL_SCAN_ENTRIES: usize = 100_000;
 const MAX_CANONICAL_SCAN_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -70,7 +74,7 @@ impl RepairControl<'_> {
 
     #[track_caller]
     fn begin_at(self, path: &Path) -> crate::Result<crate::ArchiveMutationGuard> {
-        crate::ArchiveMutationGuard::try_begin_repair(path, || self.cancelled())
+        crate::ArchiveMutationGuard::begin_message_repair(path, || self.cancelled())
     }
 }
 
@@ -109,10 +113,11 @@ pub fn reconcile_message_bundle(
 /// Restore a message bundle with cooperative cancellation and bounded lock admission.
 ///
 /// Uses the same validation, no-clobber publication and exact Git verification
-/// as [`reconcile_message_bundle`]. A busy global publication fence defers
-/// immediately; project mutex/flock waits share a 250 ms acquisition budget.
-/// The worker stop flag and Cx are checked before admission, while waiting for
-/// project locks, during canonical identity scans, between file publications,
+/// as [`reconcile_message_bundle`]. Immutable history is checked before the
+/// bounded, cancellation-aware global publication-fence admission; project mutex/flock
+/// contention also defers immediately instead of waiting with that fence held.
+/// The worker stop flag and Cx are checked before and after lock admission,
+/// during canonical identity scans and attachment preparation, between file publications,
 /// and before committing. Completed
 /// files survive cancellation and are revalidated on retry, never redelivered.
 ///
@@ -207,16 +212,43 @@ fn reconcile_message_bundle_inner(
     targets.extend(paths.inbox.into_iter().map(|path| (path, inbox.as_bytes())));
     let message_target_count = targets.len();
     let repo_root = crate::archive_repo_root_checked(archive)?;
-    // Missing-file publication creates parent directories inside the project
-    // lock. Enter their mutation fence first, matching ordinary bundle writes
-    // and archive-verified retention, so repair cannot invert that lock order.
-    let _mutation = match control {
-        Some(control) => control.begin_at(repo_root)?,
-        None => crate::ArchiveMutationGuard::begin_at(repo_root),
-    };
     let repo = Repository::open(repo_root)?;
-    let attachment_files =
-        attachments::prepare(&repo, archive, entry.message, MAX_BUNDLE_BYTES - bytes)?;
+    // Historical Git blobs are immutable and can be verified before entering
+    // the global mutation window. Keep their bounded proof tied to the exact
+    // canonical namespace, then revalidate it under the project lock below.
+    // Mutable destinations are observed again there; this first observation
+    // only decides whether a full historical identity scan is necessary.
+    let mut initial_message_files_missing = false;
+    for (path, expected) in &targets {
+        initial_message_files_missing |= artifact_missing(path, expected)?;
+    }
+    let canonical = crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical)?;
+    let expected = Oid::hash_object(ObjectType::Blob, full.as_bytes())?;
+    let mut committed_budget = CanonicalScanBudget {
+        control,
+        ..Default::default()
+    };
+    let committed_identity = identity::prepare_committed(
+        &repo,
+        archive,
+        id,
+        &canonical,
+        expected,
+        initial_message_files_missing,
+        &mut committed_budget,
+    )?;
+    // Reading and hashing up to a bundle's attachment budget confers no
+    // publication authority. Do that work before taking the process-wide
+    // fence, so a slow source cannot block unrelated messages/reservations.
+    // The publish closure below still rechecks every committed object and
+    // working-tree destination under the ordinary fence and project lock.
+    let attachment_files = attachments::prepare(
+        &repo,
+        archive,
+        entry.message,
+        MAX_BUNDLE_BYTES - bytes,
+        control,
+    )?;
     targets.extend(
         attachment_files
             .iter()
@@ -231,13 +263,22 @@ fn reconcile_message_bundle_inner(
         .map(|(_, bytes)| Oid::hash_object(ObjectType::Blob, bytes))
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
+    checkpoint(control)?;
+    // Missing-file publication creates parent directories inside the project
+    // lock. Enter their mutation fence first, matching ordinary bundle writes
+    // and archive-verified retention, so repair cannot invert that lock order.
+    let _mutation = match control {
+        Some(control) => control.begin_at(repo_root)?,
+        None => crate::ArchiveMutationGuard::begin_at(repo_root),
+    };
+
     let publish = || {
         checkpoint(control)?;
         // Missing working-tree copies do not erase the Git ledger's authority.
         // Check every committed copy before publishing even the first repair;
         // otherwise a different reply parent or extension field could silently
         // replace history that SQLite cannot reconstruct independently.
-        reject_committed_message_conflicts(&repo, &rel_paths, &expected_oids)?;
+        reject_committed_message_conflicts(&repo, &rel_paths, &expected_oids, control)?;
         // Inspect every destination before publishing any repair. In particular,
         // a conflicting inbox must not be silently overwritten after repairing
         // the canonical file. The publication primitive rechecks collisions.
@@ -250,27 +291,31 @@ fn reconcile_message_bundle_inner(
             .take(message_target_count)
             .any(|missing| *missing);
         // Disk loss does not erase a canonical ID recorded under another Git
-        // path. Share one budget across both namespaces. An interrupted repair
-        // with all files present still needs this proof before its first commit.
-        let mut identity_budget = CanonicalScanBudget {
+        // path. Consume the immutable proof only if that exact namespace is
+        // still current. Index and disk observations each need a complete,
+        // independently bounded scan; earlier HEAD work cannot consume their
+        // allowance. Drift defers instead of rescanning while holding the fence.
+        let mut staged_budget = CanonicalScanBudget {
             control,
             ..Default::default()
         };
-        let canonical_committed = identity::preflight(
+        let canonical_committed = identity::revalidate_prepared(
             &repo,
             archive,
-            id,
-            &rel_paths[0],
-            expected_oids[0],
+            &committed_identity,
             message_files_missing,
-            &mut identity_budget,
+            &mut staged_budget,
         )?;
         if message_files_missing || !canonical_committed {
+            let mut working_tree_budget = CanonicalScanBudget {
+                control,
+                ..Default::default()
+            };
             reject_recovery_canonical_id_collision(
                 archive,
                 id,
                 &paths.canonical,
-                &mut identity_budget,
+                &mut working_tree_budget,
             )?;
         }
         let mut created = 0;
@@ -399,24 +444,28 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+fn scan_checkpoint(control: Option<RepairControl<'_>>, stage: &'static str) -> crate::Result<()> {
+    #[cfg(test)]
+    if control.is_some() {
+        SCAN_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(stage);
+            }
+        });
+    }
+    if control.is_some_and(RepairControl::cancelled) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            format!("message archive repair cancelled during {stage}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl CanonicalScanBudget<'_> {
     fn checkpoint(&self, stage: &'static str) -> crate::Result<()> {
-        #[cfg(test)]
-        if self.control.is_some() {
-            SCAN_HOOK.with(|slot| {
-                if let Some(hook) = slot.borrow_mut().as_mut() {
-                    hook(stage);
-                }
-            });
-        }
-        if self.control.is_some_and(RepairControl::cancelled) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                format!("message archive repair cancelled during canonical {stage}"),
-            )
-            .into());
-        }
-        Ok(())
+        scan_checkpoint(self.control, stage)
     }
 
     fn visit(&mut self) -> crate::Result<()> {
@@ -578,6 +627,7 @@ fn reject_committed_message_conflicts(
     repo: &Repository,
     paths: &[String],
     oids: &[Oid],
+    control: Option<RepairControl<'_>>,
 ) -> crate::Result<()> {
     if paths.len() != oids.len() {
         return Err(invalid("archive verification path/object count mismatch"));
@@ -590,11 +640,16 @@ fn reject_committed_message_conflicts(
         Err(error) => return Err(error.into()),
     };
     let tree = head.peel_to_tree()?;
+    let budget = CanonicalScanBudget {
+        control,
+        ..Default::default()
+    };
     for (path, expected) in paths.iter().zip(oids) {
-        let entry = match tree.get_path(Path::new(path)) {
-            Ok(entry) => entry,
-            Err(error) if error.code() == ErrorCode::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        // NotFound from Tree::get_path also covers a non-directory ancestor.
+        // Such committed evidence must survive: a repair may create an absent
+        // leaf, but cannot turn a blob, symlink or gitlink back into a directory.
+        let Some(entry) = identity::committed_path_entry(repo, Some(&tree), path, &budget)? else {
+            continue;
         };
         if entry.kind() != Some(ObjectType::Blob)
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
@@ -710,15 +765,14 @@ fn publish_missing_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
         Err(error) => {
             // Preserve the candidate too: a raced-in destination is never
             // replaced, and the error does not erase either piece of evidence.
-            let kind = error.error.kind();
             let kept = error.file.keep().map_err(|error| error.error)?;
             drop(kept.0);
-            Err(std::io::Error::new(
-                kind,
+            Err(crate::recovery::contextual_io_error(
                 format!(
                     "archive publication refused; candidate retained at {}",
                     kept.1.display(),
                 ),
+                error.error,
             )
             .into())
         }
@@ -996,6 +1050,78 @@ mod tests {
     }
 
     #[test]
+    fn repair_large_project_keeps_each_identity_source_within_its_own_budget() {
+        // GH#390: each of HEAD, the index and the working tree fits the
+        // 100,000-entry limit, but charging all three against one counter
+        // refuses every missing-message repair in this ordinary project.
+        const OTHER_MESSAGES: usize = 36_000;
+        let (_dir, config, archive, message, recipients) = fixture();
+        reconcile_message_bundle(&archive, &config, entry(&message, &recipients)).unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let mut index = repo.index().unwrap();
+        index.read_tree(&parent.tree().unwrap()).unwrap();
+        let shard = archive.root.join("messages/2025/01");
+        std::fs::create_dir_all(&shard).unwrap();
+        let mut retained = message.clone();
+        retained["created"] = json!("2025-01-02T03:04:05Z");
+        retained["subject"] = json!("retained");
+        for ordinal in 0..OTHER_MESSAGES {
+            let id = i64::try_from(ordinal).unwrap() + 1000;
+            retained["id"] = json!(id);
+            let source = shard.join(format!("2025-01-02T03-04-05Z__retained__{id}.md"));
+            let bytes = crate::render_message_bundle_content(&retained, "retained body").unwrap();
+            std::fs::write(&source, bytes).unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &source).unwrap();
+            index.add_path(Path::new(&relative)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("recovery", "recovery@example.invalid").unwrap();
+        let before = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "fixture: large canonical namespace",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        let index_before = std::fs::read(repo.path().join("index")).unwrap();
+        let paths = crate::message_paths_for_bundle(&archive, &message, "BlueLake", &recipients)
+            .unwrap()
+            .0;
+        let mut copies = vec![paths.canonical, paths.outbox];
+        copies.extend(paths.inbox);
+        let mut saved = Vec::new();
+        for (ordinal, path) in copies.iter().enumerate() {
+            saved.push(std::fs::read(path).unwrap());
+            std::fs::rename(
+                path,
+                config
+                    .storage_root
+                    .join(format!("large-project-evidence-{ordinal}.md")),
+            )
+            .unwrap();
+        }
+
+        let result =
+            reconcile_message_bundle(&archive, &config, entry(&message, &recipients)).unwrap();
+        assert_eq!(result.files_created, copies.len());
+        assert!(!result.git_commit_needed);
+        assert_eq!(repo.head().unwrap().target().unwrap(), before);
+        assert_eq!(
+            std::fs::read(repo.path().join("index")).unwrap(),
+            index_before
+        );
+        for (path, expected) in copies.iter().zip(saved) {
+            assert_eq!(std::fs::read(path).unwrap(), expected);
+        }
+        assert_eq!(std::fs::read_dir(shard).unwrap().count(), OTHER_MESSAGES);
+    }
+
+    #[test]
     fn canonical_scan_reads_headers_without_loading_large_bodies() {
         let (_dir, _config, archive, message, recipients) = fixture();
         let paths = crate::message_paths_for_bundle(&archive, &message, "BlueLake", &recipients)
@@ -1141,7 +1267,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("occupied.md");
         std::fs::write(&path, b"sentinel").unwrap();
-        assert!(publish_missing_file(&path, b"candidate").is_err());
+        let error = publish_missing_file(&path, b"candidate").unwrap_err();
+        let crate::StorageError::Io(error) = error else {
+            panic!("publication collision must retain its I/O cause");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let cause = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("native publication failure remains available through context");
+        assert_eq!(cause.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(cause.raw_os_error().is_some());
         assert_eq!(std::fs::read(&path).unwrap(), b"sentinel");
         let candidates: Vec<PathBuf> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1221,7 +1356,7 @@ mod tests {
         )
         .unwrap();
         let paths = vec!["message.md".to_string()];
-        reject_committed_message_conflicts(&repo, &paths, &[oid]).unwrap();
+        reject_committed_message_conflicts(&repo, &paths, &[oid], None).unwrap();
         assert!(!head_contains(&repo, &paths, &[oid]).unwrap());
         assert_eq!(repo.blob(bytes).unwrap(), oid);
         assert!(head_contains(&repo, &paths, &[oid]).unwrap());

@@ -7,6 +7,7 @@
   Options:
     -Version vX.Y.Z   Install a specific release tag (default: latest)
     -Dest PATH        Install directory (default: %LOCALAPPDATA%\Programs\mcp-agent-mail)
+    -Portable         Install both binaries without changing PATH or moving Python launchers
     -Force            Reinstall without probing the already-installed version
     -NoVerify         UNSAFE: skip checksum + signature checks (minisign for releases
                       >= v0.3.31, Sigstore/cosign for older); downloaded code still executes
@@ -17,6 +18,7 @@
 param(
     [string]$Version = "",
     [string]$Dest = "",
+    [switch]$Portable,
     [switch]$Force,
     [switch]$NoVerify,
     [switch]$Verify
@@ -110,7 +112,7 @@ function Invoke-VersionProbeBounded {
         [string]$BinaryPath,
         [ValidateSet("--version", "version")]
         [string]$Argument,
-        [int]$TimeoutMilliseconds = 3000
+        [int]$TimeoutMilliseconds = 15000
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -251,40 +253,31 @@ function Resolve-Version {
     return [string]$response.tag_name
 }
 
+function Get-PrioritizedInstallPath {
+    param([string]$InstallDir, [string]$CurrentPath)
+    $normalized = $InstallDir.TrimEnd("\")
+    $parts = @(
+        $InstallDir
+        foreach ($entry in ($CurrentPath -split ";")) {
+            if (-not [string]::IsNullOrWhiteSpace($entry) -and
+                -not [string]::Equals($entry.TrimEnd("\"), $normalized, [StringComparison]::OrdinalIgnoreCase)) {
+                $entry
+            }
+        }
+    )
+    return ($parts -join ";")
+}
+
 function Ensure-UserPathEntry {
     param([string]$InstallDir)
     $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    if ($null -eq $currentPath) {
-        $currentPath = ""
-    }
-
-    $parts = if ($currentPath.Length -gt 0) {
-        $currentPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    } else {
-        @()
-    }
-
-    $normalizedInstallDir = $InstallDir.TrimEnd("\").ToLowerInvariant()
-    $filtered = @()
-    foreach ($entry in $parts) {
-        if ($entry.TrimEnd("\").ToLowerInvariant() -eq $normalizedInstallDir) {
-            continue
-        }
-        $filtered += $entry
-    }
-
-    $newParts = @($InstallDir) + $filtered
-    $newPath = ($newParts -join ";")
+    $newPath = Get-PrioritizedInstallPath -InstallDir $InstallDir -CurrentPath $currentPath
     $changed = ($newPath -ne $currentPath)
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-
-    $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-    $processParts = @($InstallDir)
-    if (-not [string]::IsNullOrWhiteSpace($machinePath)) {
-        $processParts += ($machinePath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($changed) {
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     }
-    $processParts += $filtered
-    $env:Path = ($processParts -join ";")
+    # The caller can have an activated venv or toolchain present only in this shell.
+    $env:Path = Get-PrioritizedInstallPath -InstallDir $InstallDir -CurrentPath $env:Path
     return $changed
 }
 
@@ -383,15 +376,17 @@ function Get-MinisignPath {
 }
 
 # Fetch the release SHA256SUMS manifest plus its .minisig, verify the
-# signature over the exact manifest bytes with the pinned public key, then
-# verify the archive against the checksum recorded in the now-authenticated
-# manifest. Fail-closed at every step.
+# signature over the exact manifest bytes with the pinned public key, bind
+# the authenticated comment to the requested release, then verify the archive
+# against the checksum in that manifest. Fail-closed at every step.
 function Verify-MinisignSignedChecksum {
     param(
         [string]$FilePath,
         [string]$AssetUrl,
         [string]$AssetName,
-        [string]$WorkDir
+        [string]$WorkDir,
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedReleaseTag
     )
 
     $minisignPath = Get-MinisignPath
@@ -425,14 +420,29 @@ function Verify-MinisignSignedChecksum {
         $detail = ($minisignOutput | ForEach-Object { [string]$_ }) -join [Environment]::NewLine
         throw "Minisign verification FAILED for the release checksum manifest. The manifest must be signed by the maintainer release key (id 1BBD79B28BF718D0). The release may be corrupted or tampered with; do not install it. minisign output: $detail"
     }
-    Write-Ok "Release manifest signature verified (minisign)"
+    # The global signature authenticates the third line. Bind its product/tag
+    # exactly, retaining the source-provenance formats published by .34-.36.
+    $signatureLines = @(Get-Content -LiteralPath $sigPath)
+    $expectedPrefix = [regex]::Escape("trusted comment: mcp_agent_mail_rust $ExpectedReleaseTag ")
+    $identityPattern = "^${expectedPrefix}(?:SHA256SUMS|[0-9a-fA-F]{40}|source [0-9a-fA-F]{40} SHA256SUMS)\z"
+    if ($signatureLines.Count -lt 3 -or $signatureLines[2] -cnotmatch $identityPattern) {
+        throw "Signed checksum manifest does not identify the requested release $ExpectedReleaseTag. Expected authenticated product and tag: mcp_agent_mail_rust $ExpectedReleaseTag"
+    }
+    Write-Ok "Release manifest signature and exact release identity verified (minisign)"
 
-    $assetPattern = "(?im)^([a-f0-9]{64})\s+\*?(?:\./)?$([regex]::Escape($AssetName))\s*$"
-    $manifestMatch = [regex]::Match((Get-Content -LiteralPath $sha256sumsPath -Raw), $assetPattern)
-    if (-not $manifestMatch.Success) {
+    $assetPattern = "(?im)^[ \t]*(\S+)[ \t]+\*?(?:\./)?$([regex]::Escape($AssetName))[ \t]*\r?$"
+    $manifestMatches = [regex]::Matches((Get-Content -LiteralPath $sha256sumsPath -Raw), $assetPattern)
+    if ($manifestMatches.Count -eq 0) {
         throw "The authenticated SHA256SUMS manifest has no entry for $AssetName. The release asset inventory is incomplete; do not install it."
     }
-    Verify-ChecksumFile -FilePath $FilePath -ExpectedChecksum $manifestMatch.Groups[1].Value
+    if ($manifestMatches.Count -gt 1) {
+        throw "The authenticated SHA256SUMS manifest has multiple checksums for $AssetName."
+    }
+    $expectedChecksum = $manifestMatches[0].Groups[1].Value
+    if ($expectedChecksum -notmatch "^[a-f0-9]{64}$") {
+        throw "The authenticated SHA256SUMS entry for $AssetName is not a 64-hex-digit SHA-256 digest."
+    }
+    Verify-ChecksumFile -FilePath $FilePath -ExpectedChecksum $expectedChecksum
 }
 
 # LEGACY PATH (releases < $MinisignTrustMinVersion only). Releases >= v0.3.31
@@ -949,7 +959,7 @@ function Write-BinaryTransactionPhase {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
     $marker = Join-Path $Journal "phase.$Phase"
     if ((Split-Path -Leaf $Journal) -ceq ".mcp-agent-mail-install-transaction.active") {
-        $installDir = Split-Path -LiteralPath $Journal -Parent
+        $installDir = [System.IO.Path]::GetDirectoryName($Journal)
         $pending = Join-Path $installDir (
             ".mcp-agent-mail-install-transaction.phase.$Phase.preparing." + [Guid]::NewGuid().ToString("N")
         )
@@ -1640,7 +1650,7 @@ function Displace-PythonAmExecutables {
         if (-not (Test-Path -LiteralPath $path)) {
             continue
         }
-        $parent = Split-Path -LiteralPath $path -Parent
+        $parent = [System.IO.Path]::GetDirectoryName($path)
         $stamp = Get-Date -Format "yyyyMMdd_HHmmss"
         $backupName = "am.exe.bak.mcp-agent-mail-$stamp"
         $backupPath = Join-Path $parent $backupName
@@ -1690,18 +1700,19 @@ function Verify-Install {
     Write-Ok "VERIFY mcp-agent-mail.exe -> mcp-agent-mail $ExpectedVersion"
 }
 
-$requestedRelease = Resolve-Version -RequestedVersion $Version
-$releaseContract = Get-ReleaseContract -RawVersion $requestedRelease
-$resolvedVersion = $releaseContract.Tag
-$requestedNormalized = $releaseContract.Version
-$CosignIdentity = $releaseContract.CertificateIdentity
-Write-Info "Installing mcp-agent-mail $resolvedVersion for target $Target"
-
-$Dest = Assert-SafeInstallDirectory -InstallDir $Dest
-$installerMutex = Enter-InstallerMutex -InstallDir $Dest
+$installerMutex = $null
 $workDir = $null
 
 try {
+    $requestedRelease = Resolve-Version -RequestedVersion $Version
+    $releaseContract = Get-ReleaseContract -RawVersion $requestedRelease
+    $resolvedVersion = $releaseContract.Tag
+    $requestedNormalized = $releaseContract.Version
+    $CosignIdentity = $releaseContract.CertificateIdentity
+    Write-Info "Installing mcp-agent-mail $resolvedVersion for target $Target"
+
+    $Dest = Assert-SafeInstallDirectory -InstallDir $Dest
+    $installerMutex = Enter-InstallerMutex -InstallDir $Dest
     # Only the fixed active path is authoritative. Unique `.preparing.*`
     # directories and phase siblings from a pre-publication interruption are
     # retained evidence but are deliberately ignored by recovery.
@@ -1734,7 +1745,7 @@ try {
             # Sigstore/cosign path is not consulted for these releases
             # (GitHub Actions no longer builds them, so its workflow
             # identity cannot exist).
-            Verify-MinisignSignedChecksum -FilePath $zipPath -AssetUrl $assetUrl -AssetName $AssetName -WorkDir $workDir
+            Verify-MinisignSignedChecksum -FilePath $zipPath -AssetUrl $assetUrl -AssetName $AssetName -WorkDir $workDir -ExpectedReleaseTag $resolvedVersion
         } else {
             $checksumText = Resolve-ChecksumText -AssetUrl $assetUrl -AssetName $AssetName -WorkDir $workDir
             Verify-ChecksumFile -FilePath $zipPath -ExpectedChecksum $checksumText
@@ -1777,26 +1788,28 @@ try {
         -PostInstallVerifier $postInstallVerifier
     Write-Ok "Installed binaries to $Dest (atomic replace)"
 
-    $pythonModulePresent = Test-PythonModuleAvailable
-    $pythonAmExecutables = @(Get-PythonAmExecutables -InstallDir $Dest)
-    if ($pythonModulePresent -or $pythonAmExecutables.Count -gt 0) {
-        Write-Info "Detected existing Python mcp-agent-mail footprint"
-    }
-    if ($pythonAmExecutables.Count -gt 0) {
-        $displaced = @(Displace-PythonAmExecutables -Paths $pythonAmExecutables)
-        foreach ($entry in $displaced) {
-            Write-Ok "Displaced Python am.exe: $entry"
-        }
-    } elseif ($pythonModulePresent) {
-        Write-WarnText "python -m mcp_agent_mail is importable, but no Python am.exe script was found to displace."
-    }
-
     Ensure-SqliteDll -ExtractDir $extractDir -InstallDir $Dest -ResolvedVersion $resolvedVersion
 
-    if (Ensure-UserPathEntry -InstallDir $Dest) {
-        Write-Ok "Updated user PATH with $Dest at highest precedence"
-    } else {
-        Write-Info "User PATH already prioritizes $Dest"
+    if (-not $Portable) {
+        $pythonModulePresent = Test-PythonModuleAvailable
+        $pythonAmExecutables = @(Get-PythonAmExecutables -InstallDir $Dest)
+        if ($pythonModulePresent -or $pythonAmExecutables.Count -gt 0) {
+            Write-Info "Detected existing Python mcp-agent-mail footprint"
+        }
+        if ($pythonAmExecutables.Count -gt 0) {
+            $displaced = @(Displace-PythonAmExecutables -Paths $pythonAmExecutables)
+            foreach ($entry in $displaced) {
+                Write-Ok "Displaced Python am.exe: $entry"
+            }
+        } elseif ($pythonModulePresent) {
+            Write-WarnText "python -m mcp_agent_mail is importable, but no Python am.exe script was found to displace."
+        }
+
+        if (Ensure-UserPathEntry -InstallDir $Dest) {
+            Write-Ok "Updated user PATH with $Dest at highest precedence"
+        } else {
+            Write-Info "User PATH already prioritizes $Dest"
+        }
     }
 
 } finally {
@@ -1826,6 +1839,11 @@ try {
 
 Write-Host ""
 Write-Ok "mcp-agent-mail is installed."
+if ($Portable) {
+    Write-Host "CLI executable: $(Join-Path $Dest 'am.exe')"
+    Write-Host "Server executable: $(Join-Path $Dest 'mcp-agent-mail.exe')"
+    return
+}
 Write-Host "Quick start:"
 Write-Host "  am"
 Write-Host "  am serve-http"

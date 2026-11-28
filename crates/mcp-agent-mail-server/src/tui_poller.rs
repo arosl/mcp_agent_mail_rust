@@ -7,7 +7,7 @@
 //! on data changes plus periodic heartbeat intervals.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -18,7 +18,11 @@ use mcp_agent_mail_core::{AgentHealthInputs, compute_agent_health};
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::guard_db_conn;
 use mcp_agent_mail_db::is_sqlite_recovery_error_message;
-use mcp_agent_mail_db::pool::DbPoolConfig;
+use mcp_agent_mail_db::mail_explorer::ExplorerQuery;
+use mcp_agent_mail_db::pool::{
+    DbPoolConfig, SyncQuery, open_atc_sidecar_conn, read_agent_decision_counts,
+    read_agent_decisions_for_subjects, try_open_atc_sidecar_conn,
+};
 use mcp_agent_mail_db::sqlmodel_core::{Error as SqlError, Row, Value};
 use mcp_agent_mail_db::timestamps::now_micros;
 
@@ -38,15 +42,17 @@ const RESERVATION_SNAPSHOT_GAP_REFRESH_INTERVAL: Duration = Duration::from_mins(
 /// After readiness warmup fails, let the poller retry opening `SQLite` only
 /// occasionally so degraded startup does not turn into repeated DB hammering.
 const DB_WARMUP_FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-/// When `data_version` is unavailable, throttle full snapshots to avoid
-/// expensive no-op scans on every poll cycle.
-const NO_VERSION_FULL_SNAPSHOT_INTERVAL_MICROS: i64 = 30_000_000;
+/// Pause between full retries or independent ATC reads on a quiet mailbox.
+const PROJECTION_RETRY_INTERVAL_MICROS: i64 = 30_000_000;
 
 /// Maximum agents to fetch per poll cycle.  Raised from 50 to 500 to avoid
 /// silently truncating the agent list in large deployments (B4 truthfulness).
 const MAX_AGENTS: usize = 500;
 const AGENT_HEALTH_WINDOW_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 const ACK_ON_TIME_THRESHOLD_MICROS: i64 = 30 * 60 * 1_000_000;
+/// Bound shared delivery joins independently of mailbox history and fleet size.
+const SHARED_ACK_MESSAGE_PAGE: usize = 128;
+const SHARED_ACK_VIEWER_PAGE: usize = 32;
 
 /// Maximum projects to fetch per poll cycle.  Raised from 100 to 500 to avoid
 /// silently truncating the project list in large deployments (B5 truthfulness).
@@ -102,7 +108,7 @@ struct AgentReservationStats {
     active: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AgentContactStats {
     respected_count: u64,
     violation_count: u64,
@@ -168,6 +174,7 @@ impl Ord for SnapshotHeapEntry {
 struct DbStatQueryBatcher<'a> {
     conn: &'a DbConn,
     sqlite_path: Option<&'a str>,
+    primary_sqlite_path: Option<&'a str>,
 }
 
 impl<'a> DbStatQueryBatcher<'a> {
@@ -176,13 +183,19 @@ impl<'a> DbStatQueryBatcher<'a> {
         Self {
             conn,
             sqlite_path: None,
+            primary_sqlite_path: None,
         }
     }
 
-    const fn new_with_path(conn: &'a DbConn, sqlite_path: &'a str) -> Self {
+    const fn new_with_paths(
+        conn: &'a DbConn,
+        sqlite_path: &'a str,
+        primary_sqlite_path: &'a str,
+    ) -> Self {
         Self {
             conn,
             sqlite_path: Some(sqlite_path),
+            primary_sqlite_path: Some(primary_sqlite_path),
         }
     }
 
@@ -213,7 +226,7 @@ impl<'a> DbStatQueryBatcher<'a> {
             file_reservations: counts.file_reservations,
             contact_links: counts.contact_links,
             ack_pending: counts.ack_pending,
-            agents_list: fetch_agents_list(self.conn),
+            agents_list: fetch_agents_list(self.conn, self.primary_sqlite_path),
             projects_list: fetch_projects_list_with_reservation_counts(
                 self.conn,
                 Some(&reservation_bundle.active_counts_by_project),
@@ -226,6 +239,7 @@ impl<'a> DbStatQueryBatcher<'a> {
         refill_missing_detail_lists_from_sqlite(
             &mut snapshot,
             self.sqlite_path,
+            self.primary_sqlite_path,
             &reservation_bundle.active_counts_by_project,
         );
         restore_missing_project_rollup_counts_from_previous(
@@ -317,18 +331,39 @@ impl<'a> DbStatQueryBatcher<'a> {
     }
 
     fn fetch_ack_pending_count(&self) -> Option<u64> {
-        self.run_count_query(
-            "SELECT COALESCE(SUM(ack_pending_count), 0) AS c FROM inbox_stats",
-            &[],
-        )
-        .or_else(|| {
-            self.run_count_query(
-                "SELECT COUNT(*) AS c FROM message_recipients \
-                 WHERE ack_ts IS NULL \
-                   AND message_id IN (SELECT id FROM messages WHERE ack_required = 1)",
-                &[],
-            )
+        // This counter has always counted recipient obligations, not distinct
+        // messages. A shared delivery contributes one obligation per eligible
+        // unacknowledged viewer; its direct recipients retain precedence.
+        with_poller_read_snapshot(self.conn, || {
+            let shared = ExplorerQuery::shared_mailbox_schema_available(self.conn)
+                .map_err(|error| error.to_string())?;
+            let direct = self
+                .run_count_query(
+                    "SELECT COALESCE(SUM(ack_pending_count), 0) AS c FROM inbox_stats",
+                    &[],
+                )
+                .or_else(|| {
+                    self.run_count_query(
+                        "SELECT COUNT(*) AS c FROM message_recipients \
+                         WHERE ack_ts IS NULL \
+                           AND message_id IN (SELECT id FROM messages WHERE ack_required = 1)",
+                        &[],
+                    )
+                })
+                .ok_or_else(|| "direct acknowledgement count is unavailable".to_string())?;
+            let shared = if shared {
+                shared_ack_pending_count(self.conn)?
+            } else {
+                0
+            };
+            direct
+                .checked_add(shared)
+                .ok_or_else(|| "acknowledgement count overflow".to_string())
         })
+        .map_err(|error| {
+            tracing::warn!(%error, "tui poller acknowledgement count unavailable");
+        })
+        .ok()
     }
 
     fn run_count_query(&self, sql: &str, params: &[Value]) -> Option<u64> {
@@ -399,13 +434,14 @@ pub struct DbPoller {
 struct PollerConnectionState {
     conn: DbConn,
     sqlite_path: String,
+    primary_sqlite_path: String,
     _snapshot_dir: Option<crate::SnapshotDirGuard>,
     last_data_version: Option<i64>,
     last_reservation_snapshot_gap_refresh_micros: i64,
-    /// Tracks last full snapshot time for the fallback path when
-    /// `PRAGMA data_version` is unavailable.  Prevents running expensive
-    /// aggregate queries on every 2-second poll cycle.
+    /// Completion time of the last full projection, including detail fallback.
+    /// Bounds unknown-version polling and repeated unchanged detail gaps.
     last_full_snapshot_micros: i64,
+    last_decision_refresh_micros: i64,
 }
 
 /// Handle returned by [`DbPoller::start`].
@@ -768,22 +804,40 @@ where
 #[cfg(test)]
 fn fetch_db_stats(database_url: &str) -> Option<DbStatSnapshot> {
     let (conn, sqlite_path) = open_sync_connection_with_path(database_url)?;
-    Some(DbStatQueryBatcher::new_with_path(&conn, &sqlite_path).fetch_snapshot(None))
+    Some(DbStatQueryBatcher::new_with_paths(&conn, &sqlite_path, &sqlite_path).fetch_snapshot(None))
 }
 
 fn open_poller_connection_state(
     database_url: &str,
     storage_root: &std::path::Path,
 ) -> Option<PollerConnectionState> {
-    let (conn, sqlite_path, snapshot_dir) =
-        open_sync_connection_with_path_and_storage_root(database_url, storage_root)?;
+    let observed = match crate::open_observability_sync_db_connection(
+        database_url,
+        storage_root,
+        "tui db poller",
+    ) {
+        Ok(db) => db?,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                database_url,
+                storage_root = %storage_root.display(),
+                "tui db poller observability snapshot unavailable"
+            );
+            return None;
+        }
+    };
+    let primary_sqlite_path = observed.primary_sqlite_path().to_owned();
+    let (conn, sqlite_path, snapshot_dir) = observed.into_parts();
     Some(PollerConnectionState {
         conn,
         sqlite_path,
+        primary_sqlite_path,
         _snapshot_dir: snapshot_dir,
         last_data_version: None,
         last_reservation_snapshot_gap_refresh_micros: 0,
         last_full_snapshot_micros: 0,
+        last_decision_refresh_micros: 0,
     })
 }
 
@@ -796,7 +850,26 @@ fn fetch_db_stats_with_connection(
     state: &mut PollerConnectionState,
     previous: &DbStatSnapshot,
 ) -> Option<DbPollSnapshotUpdate> {
-    let now = now_micros();
+    fetch_db_stats_with_clock(state, previous, now_micros)
+}
+
+/// An unresolved detail gap is not evidence of a new database revision. For
+/// example, the aggregate agent count includes retired identities whereas the
+/// visible agent list deliberately excludes them. Retry the full projection at
+/// the fallback cadence, not on every poll forever (GH#354). A backward clock
+/// jump permits one refresh; its completion establishes the new clock anchor.
+const fn projection_refresh_due(now: i64, last_completed: i64) -> bool {
+    last_completed <= 0
+        || now < last_completed
+        || now.saturating_sub(last_completed) >= PROJECTION_RETRY_INTERVAL_MICROS
+}
+
+fn fetch_db_stats_with_clock(
+    state: &mut PollerConnectionState,
+    previous: &DbStatSnapshot,
+    mut clock: impl FnMut() -> i64,
+) -> Option<DbPollSnapshotUpdate> {
+    let now = clock();
     let data_version = query_data_version(&state.conn, Some(&state.sqlite_path));
     let must_refresh_for_expiry = reservation_expiry_requires_time_refresh(previous, now);
     let must_refresh_for_snapshot_gap = reservation_snapshot_gap_requires_refresh(
@@ -804,53 +877,65 @@ fn fetch_db_stats_with_connection(
         now,
         state.last_reservation_snapshot_gap_refresh_micros,
     );
-    let must_refresh_for_detail_gap = snapshot_has_missing_detail_lists(previous);
-    // When `PRAGMA data_version` is available, use it to skip full snapshots
-    // when nothing has changed.
+    let full_retry_due = projection_refresh_due(now, state.last_full_snapshot_micros);
+    let must_refresh_for_detail_gap = snapshot_has_missing_detail_lists(previous) && full_retry_due;
+    // A changed or newly available version still refreshes immediately. Only
+    // repeated attempts against unchanged/unknown revisions use the retry gate.
     let version_unchanged = match (data_version, state.last_data_version) {
         (Some(current), Some(prev)) => current == prev,
         _ => false,
     };
+    let batcher = DbStatQueryBatcher::new_with_paths(
+        &state.conn,
+        &state.sqlite_path,
+        &state.primary_sqlite_path,
+    );
     if version_unchanged && previous.timestamp_micros > 0 {
         let update = if must_refresh_for_detail_gap {
-            DbStatQueryBatcher::new_with_path(&state.conn, &state.sqlite_path)
-                .fetch_snapshot(Some(previous))
-        } else if must_refresh_for_expiry || must_refresh_for_snapshot_gap {
-            refresh_reservation_time_sensitive_snapshot(state, previous, now)
+            let snapshot = batcher.fetch_snapshot(Some(previous));
+            state.last_full_snapshot_micros = clock();
+            state.last_decision_refresh_micros = state.last_full_snapshot_micros;
+            Some(snapshot)
         } else {
-            state.last_data_version = data_version;
-            update_reservation_snapshot_gap_refresh_state(
-                state,
-                must_refresh_for_snapshot_gap,
-                previous,
-                now,
-            );
-            return Some(DbPollSnapshotUpdate::TimestampOnly(now));
+            let mut update = (must_refresh_for_expiry || must_refresh_for_snapshot_gap)
+                .then(|| refresh_reservation_time_sensitive_snapshot(state, previous, now));
+            if !previous.agents_list.is_empty()
+                && projection_refresh_due(now, state.last_decision_refresh_micros)
+            {
+                refresh_quiet_agent_decisions(state, previous, now, &mut update);
+                state.last_decision_refresh_micros = clock();
+            }
+            update
         };
         state.last_data_version = data_version;
         update_reservation_snapshot_gap_refresh_state(
             state,
             must_refresh_for_snapshot_gap,
-            &update,
+            update.as_ref().unwrap_or(previous),
             now,
         );
-        return Some(DbPollSnapshotUpdate::Snapshot(update));
+        return Some(update.map_or(
+            DbPollSnapshotUpdate::TimestampOnly(now),
+            DbPollSnapshotUpdate::Snapshot,
+        ));
     }
-    // When data_version is unavailable (e.g. FrankenSQLite), throttle
-    // expensive full snapshots to once every 30 seconds to avoid burning
-    // CPU on repeated no-op poll cycles.
+    // Unknown versions use the same completion-based budget. A detail gap
+    // cannot override it, but reservation expiry and gap recovery retain their
+    // independent time-sensitive refresh behavior.
     if data_version.is_none()
         && previous.timestamp_micros > 0
         && !must_refresh_for_detail_gap
         && !must_refresh_for_expiry
         && !must_refresh_for_snapshot_gap
-        && (now - state.last_full_snapshot_micros) < NO_VERSION_FULL_SNAPSHOT_INTERVAL_MICROS
+        && !full_retry_due
     {
         return Some(DbPollSnapshotUpdate::TimestampOnly(now));
     }
-    let snapshot = DbStatQueryBatcher::new_with_path(&state.conn, &state.sqlite_path)
-        .fetch_snapshot(Some(previous));
-    state.last_full_snapshot_micros = now;
+    let snapshot = batcher.fetch_snapshot(Some(previous));
+    // Include query and fallback-connection work in the attempt. Slow work
+    // must not consume its own pause and immediately schedule another scan.
+    state.last_full_snapshot_micros = clock();
+    state.last_decision_refresh_micros = state.last_full_snapshot_micros;
     if snapshot_is_empty(&snapshot)
         && required_mail_schema_state(&state.conn) != RequiredMailSchemaState::Present
     {
@@ -984,6 +1069,58 @@ fn refresh_reservation_time_sensitive_snapshot(
     apply_reservation_bundle_to_snapshot(previous, bundle, now_micros)
 }
 
+/// The primary DB version does not advance when ATC writes to its sidecar or
+/// when a decision ages out. Read just the visible subjects and update a
+/// snapshot only if an operator-visible count changed.
+fn refresh_quiet_agent_decisions(
+    state: &PollerConnectionState,
+    previous: &DbStatSnapshot,
+    now: i64,
+    update: &mut Option<DbStatSnapshot>,
+) {
+    let Ok(sidecar) = try_open_atc_sidecar_conn(&state.primary_sqlite_path) else {
+        return;
+    };
+    let rows = if let Some(sidecar) = sidecar {
+        let subjects = previous
+            .agents_list
+            .iter()
+            .filter(|agent| agent.health.is_some())
+            .map(|agent| agent.name.as_str());
+        let Some(rows) = read_agent_decisions_for_subjects(
+            &state.conn,
+            &sidecar,
+            subjects,
+            now.saturating_sub(AGENT_HEALTH_WINDOW_MICROS),
+        ) else {
+            return;
+        };
+        rows
+    } else {
+        Vec::new()
+    };
+    let counts: HashMap<_, _> = rows
+        .iter()
+        .map(|row| ((row.project_slug.as_str(), row.subject.as_str()), row.count))
+        .collect();
+    for (index, agent) in previous.agents_list.iter().enumerate() {
+        let Some(health) = &agent.health else {
+            continue;
+        };
+        let count = counts
+            .get(&(agent.project.as_str(), agent.name.as_str()))
+            .copied()
+            .unwrap_or(0);
+        if count != health.decision_count {
+            let snapshot = update.get_or_insert_with(|| previous.clone());
+            if let Some(health) = &mut snapshot.agents_list[index].health {
+                health.decision_count = count;
+            }
+            snapshot.timestamp_micros = now;
+        }
+    }
+}
+
 fn apply_reservation_bundle_to_snapshot(
     previous: &DbStatSnapshot,
     bundle: ReservationSnapshotBundle,
@@ -1103,25 +1240,6 @@ pub fn open_sync_write_connection_pub(database_url: &str) -> Option<DbConn> {
 #[cfg(test)]
 fn open_sync_connection(database_url: &str) -> Option<DbConn> {
     open_sync_connection_with_path(database_url).map(|(conn, _)| conn)
-}
-
-fn open_sync_connection_with_path_and_storage_root(
-    database_url: &str,
-    storage_root: &std::path::Path,
-) -> Option<(DbConn, String, Option<crate::SnapshotDirGuard>)> {
-    match crate::open_observability_sync_db_connection(database_url, storage_root, "tui db poller")
-    {
-        Ok(db) => db.map(crate::ObservabilitySyncDb::into_parts),
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                database_url,
-                storage_root = %storage_root.display(),
-                "tui db poller observability snapshot unavailable"
-            );
-            None
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1492,6 +1610,7 @@ fn unique_previous_contact_summary<'a>(
 fn refill_missing_detail_lists_from_sqlite(
     snapshot: &mut DbStatSnapshot,
     sqlite_path: Option<&str>,
+    primary_sqlite_path: Option<&str>,
     reservation_counts: &HashMap<i64, u64>,
 ) {
     if !snapshot_has_missing_detail_lists(snapshot) {
@@ -1508,7 +1627,7 @@ fn refill_missing_detail_lists_from_sqlite(
     let conn = guard_db_conn(conn, "tui_poller::refill_missing_detail_lists");
 
     if snapshot.agents > 0 && snapshot.agents_list.is_empty() {
-        snapshot.agents_list = fetch_agents_list(&conn);
+        snapshot.agents_list = fetch_agents_list(&conn, primary_sqlite_path);
     }
     if snapshot.projects > 0 && snapshot.projects_list.is_empty() {
         snapshot.projects_list =
@@ -1590,12 +1709,12 @@ pub(crate) fn timestamp_sort_expr(column: &str) -> String {
 }
 
 /// Fetch the agent list ordered by most recently active.
-fn fetch_agents_list(conn: &DbConn) -> Vec<AgentSummary> {
+fn fetch_agents_list(conn: &DbConn, primary_sqlite_path: Option<&str>) -> Vec<AgentSummary> {
     let base_rows = fetch_agent_list_rows(conn);
     if base_rows.is_empty() {
         return Vec::new();
     }
-    let health_inputs = fetch_agent_health_inputs(conn, &base_rows);
+    let health_inputs = fetch_agent_health_inputs(conn, &base_rows, primary_sqlite_path);
     base_rows
         .into_iter()
         .map(|row| {
@@ -1750,6 +1869,7 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
 fn fetch_agent_health_inputs(
     conn: &DbConn,
     agents: &[AgentListRow],
+    primary_sqlite_path: Option<&str>,
 ) -> HashMap<i64, AgentHealthInputs> {
     if agents.is_empty() {
         return HashMap::new();
@@ -1779,7 +1899,15 @@ fn fetch_agent_health_inputs(
     } else {
         HashMap::new()
     };
-    let decision_counts = fetch_agent_decision_counts(agents, window_start);
+    let decision_counts = primary_sqlite_path
+        .and_then(open_atc_sidecar_conn)
+        .map_or_else(HashMap::new, |sidecar| {
+            let identities: Vec<_> = agents
+                .iter()
+                .map(|agent| (agent.id, agent.name.as_str()))
+                .collect();
+            read_agent_decision_counts(conn, &sidecar, &identities, window_start)
+        });
 
     agents
         .iter()
@@ -1810,7 +1938,7 @@ fn fetch_agent_health_inputs(
                     contact_policy_violation_count: contact_observed
                         .then_some(contact.violation_count),
                     last_active_age_micros: age,
-                    decision_count: decision_counts.get(&agent.name).copied().unwrap_or(0),
+                    decision_count: decision_counts.get(&agent.id).copied().unwrap_or(0),
                 },
             )
         })
@@ -1853,6 +1981,292 @@ fn agent_health_source_availability(conn: &DbConn) -> AgentHealthSourceAvailabil
     }
 }
 
+struct PollerReadSnapshot<'a, C: SyncQuery> {
+    conn: &'a C,
+    active: bool,
+}
+
+impl<C: SyncQuery> Drop for PollerReadSnapshot<'_, C> {
+    fn drop(&mut self) {
+        if self.active
+            && let Err(error) = self
+                .conn
+                .execute_raw("RELEASE SAVEPOINT am_tui_health_stats")
+        {
+            tracing::warn!(%error, "tui poller read snapshot cleanup failed");
+        }
+    }
+}
+
+fn with_poller_read_snapshot<C: SyncQuery, T>(
+    conn: &C,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    conn.execute_raw("SAVEPOINT am_tui_health_stats")
+        .map_err(|error| error.to_string())?;
+    let mut snapshot = PollerReadSnapshot { conn, active: true };
+    let result = read();
+    conn.execute_raw("RELEASE SAVEPOINT am_tui_health_stats")
+        .map_err(|error| error.to_string())?;
+    snapshot.active = false;
+    result
+}
+
+/// Page stored deliveries before expanding their eligible audience. Selection
+/// comes from typed caller values; neither global counters nor health scores
+/// impose a result limit on the mailbox. The caller owns one read snapshot.
+fn visit_shared_ack_message_pages(
+    conn: &impl SyncQuery,
+    selection: &str,
+    selection_params: &[Value],
+    mut visit: impl FnMut(&[i64]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut after = None;
+    loop {
+        let mut params = selection_params.to_vec();
+        let continuation = after.map_or("", |id| {
+            params.push(Value::BigInt(id));
+            " AND d.message_id > ?"
+        });
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT d.message_id FROM project_mailbox_deliveries d \
+                     JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
+                     WHERE {selection}{continuation} \
+                     ORDER BY d.message_id LIMIT {SHARED_ACK_MESSAGE_PAGE}"
+                ),
+                &params,
+            )
+            .map_err(|error| error.to_string())?;
+        if rows.len() > SHARED_ACK_MESSAGE_PAGE {
+            return Err("shared acknowledgement page exceeded its bound".to_string());
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row
+                .get_named::<i64>("message_id")
+                .map_err(|error| error.to_string())?;
+            if after.is_some_and(|previous| id <= previous) {
+                return Err("shared acknowledgement cursor did not advance".to_string());
+            }
+            after = Some(id);
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        visit(&ids)?;
+        if ids.len() < SHARED_ACK_MESSAGE_PAGE {
+            return Ok(());
+        }
+    }
+}
+
+fn shared_ack_pending_count(conn: &impl SyncQuery) -> Result<u64, String> {
+    let visible = ExplorerQuery::shared_delivery_visibility_sql();
+    let mut total = 0_u64;
+    visit_shared_ack_message_pages(conn, "m.ack_required = 1", &[], |ids| {
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT COUNT(*) AS c FROM project_mailbox_deliveries d \
+                     JOIN messages m ON m.id = d.message_id \
+                     JOIN agents viewer ON viewer.project_id = d.project_id \
+                     LEFT JOIN project_mailbox_receipts pr \
+                            ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+                     WHERE d.message_id IN ({placeholders}) AND m.ack_required = 1 \
+                       AND pr.ack_ts IS NULL AND {visible}"
+                ),
+                &params,
+            )
+            .map_err(|error| error.to_string())?;
+        let [row] = rows.as_slice() else {
+            return Err("shared acknowledgement count returned no aggregate".to_string());
+        };
+        let count = row
+            .get_named::<i64>("c")
+            .map_err(|error| error.to_string())?;
+        let count = u64::try_from(count)
+            .map_err(|_| "shared acknowledgement count is negative".to_string())?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
+        Ok(())
+    })?;
+    Ok(total)
+}
+
+/// Count missing shared receipts in SQL instead of allocating one Rust row
+/// for every virtual recipient. A non-null latency bucket represents real
+/// acknowledgements and carries its exact sample multiplicity for the p50.
+fn append_shared_ack_stats(
+    conn: &impl SyncQuery,
+    agent_ids_sql: &str,
+    window_start: i64,
+    stats: &mut HashMap<i64, AgentAckStats>,
+    latencies: &mut HashMap<i64, Vec<u64>>,
+) -> Result<(), String> {
+    let mut viewers = agent_ids_sql
+        .split(',')
+        .map(|value| {
+            value
+                .trim()
+                .parse::<i64>()
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    viewers.sort_unstable();
+    viewers.dedup();
+    let project_rows = conn
+        .query_sync(
+            &format!(
+                "SELECT DISTINCT project_id FROM agents \
+                 WHERE id IN ({agent_ids_sql}) LIMIT {}",
+                viewers.len() + 1
+            ),
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+    if project_rows.len() > viewers.len() {
+        return Err("shared acknowledgement project scope exceeded its bound".to_string());
+    }
+    let projects = project_rows
+        .iter()
+        .map(|row| {
+            row.get_named::<i64>("project_id")
+                .map(|id| id.to_string())
+                .map_err(|error| error.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let created_expr = timestamp_sort_expr("m.created_ts");
+    let ack_expr = timestamp_sort_expr("pr.ack_ts");
+    let delta = format!(
+        "CASE WHEN {ack_expr} > {created_expr} THEN ({ack_expr} - {created_expr}) ELSE 0 END"
+    );
+    let latency = format!("CASE WHEN {ack_expr} > 0 THEN {delta} ELSE NULL END");
+    let visible = ExplorerQuery::shared_delivery_visibility_sql();
+    let selection = format!(
+        "m.ack_required != 0 AND {created_expr} >= ? \
+         AND d.project_id IN ({})",
+        projects.join(",")
+    );
+    visit_shared_ack_message_pages(conn, &selection, &[Value::BigInt(window_start)], |ids| {
+        let messages = vec!["?"; ids.len()].join(",");
+        for viewers in viewers.chunks(SHARED_ACK_VIEWER_PAGE) {
+            let agents = vec!["?"; viewers.len()].join(",");
+            let mut params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
+            params.extend(viewers.iter().copied().map(Value::BigInt));
+            let max_rows = ids.len() * viewers.len();
+            let rows = conn
+                    .query_sync(
+                        &format!(
+                            "SELECT viewer.id AS agent_id, {latency} AS ack_latency_micros, \
+                             SUM(CASE WHEN {ack_expr} > 0 AND {delta} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
+                                      THEN 1 ELSE 0 END) AS ack_on_time, \
+                             SUM(CASE WHEN {ack_expr} > 0 AND {delta} > {ACK_ON_TIME_THRESHOLD_MICROS} \
+                                      THEN 1 ELSE 0 END) AS ack_late, \
+                             SUM(CASE WHEN {ack_expr} <= 0 THEN 1 ELSE 0 END) AS ack_pending \
+                             FROM project_mailbox_deliveries d \
+                             JOIN messages m ON m.id = d.message_id \
+                             JOIN agents viewer ON viewer.project_id = d.project_id \
+                             LEFT JOIN project_mailbox_receipts pr \
+                                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+                             WHERE d.message_id IN ({messages}) AND viewer.id IN ({agents}) \
+                               AND {visible} \
+                             GROUP BY viewer.id, {latency} LIMIT {}",
+                            max_rows + 1
+                        ),
+                        &params,
+                    )
+                    .map_err(|error| error.to_string())?;
+            if rows.len() > max_rows {
+                return Err("shared acknowledgement groups exceeded their bound".to_string());
+            }
+            let mut observed = HashMap::<i64, u64>::new();
+            for row in &rows {
+                let id = row
+                    .get_named::<i64>("agent_id")
+                    .map_err(|error| error.to_string())?;
+                if viewers.binary_search(&id).is_err() {
+                    return Err("shared acknowledgement returned an unexpected viewer".to_string());
+                }
+                let count = ack_observation_counts(row)?
+                    .into_iter()
+                    .try_fold(0_u64, u64::checked_add)
+                    .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
+                let total = observed.entry(id).or_default();
+                *total = total
+                    .checked_add(count)
+                    .ok_or_else(|| "shared acknowledgement count overflow".to_string())?;
+                if *total > ids.len() as u64 {
+                    return Err("shared acknowledgement duplicated an obligation".to_string());
+                }
+            }
+            append_ack_observations(rows, stats, latencies)?;
+        }
+        Ok(())
+    })
+}
+
+fn ack_observation_counts(row: &Row) -> Result<[u64; 3], String> {
+    let count = |column| {
+        let raw = row
+            .get_named::<i64>(column)
+            .map_err(|error| error.to_string())?;
+        u64::try_from(raw).map_err(|_| "acknowledgement observation is negative".to_string())
+    };
+    Ok([
+        count("ack_on_time")?,
+        count("ack_late")?,
+        count("ack_pending")?,
+    ])
+}
+
+fn append_ack_observations(
+    rows: Vec<Row>,
+    stats: &mut HashMap<i64, AgentAckStats>,
+    latencies: &mut HashMap<i64, Vec<u64>>,
+) -> Result<(), String> {
+    for row in rows {
+        let agent_id = row
+            .get_named::<i64>("agent_id")
+            .map_err(|error| error.to_string())?;
+        let [on_time, late, pending] = ack_observation_counts(&row)?;
+        let entry = stats.entry(agent_id).or_default();
+        for (total, count) in [
+            (&mut entry.on_time_count, on_time),
+            (&mut entry.late_count, late),
+            (&mut entry.pending_count, pending),
+        ] {
+            *total = total
+                .checked_add(count)
+                .ok_or_else(|| "acknowledgement observation overflow".to_string())?;
+        }
+        if let Some(latency) = row
+            .get_named::<Option<i64>>("ack_latency_micros")
+            .map_err(|error| error.to_string())?
+        {
+            let samples = on_time
+                .checked_add(late)
+                .and_then(|samples| usize::try_from(samples).ok())
+                .ok_or_else(|| "acknowledgement sample count overflow".to_string())?;
+            let latency = u64::try_from(latency)
+                .map_err(|_| "acknowledgement latency is negative".to_string())?;
+            latencies
+                .entry(agent_id)
+                .or_default()
+                .extend(std::iter::repeat_n(latency, samples));
+        }
+    }
+    Ok(())
+}
+
 fn fetch_agent_ack_stats(
     conn: &DbConn,
     agent_ids_sql: &str,
@@ -1890,36 +2304,35 @@ fn fetch_agent_ack_stats(
            AND m.ack_required != 0 \
            AND {created_expr} >= {window_start}"
     );
-    conn.query_sync(&sql, &[])
-        .ok()
-        .map(|rows| {
-            let mut stats: HashMap<i64, AgentAckStats> = HashMap::new();
-            let mut latencies: HashMap<i64, Vec<u64>> = HashMap::new();
-            for row in rows {
-                let Some(agent_id) = parse_raw_i64(&row, "agent_id") else {
-                    continue;
-                };
-                let entry = stats.entry(agent_id).or_default();
-                entry.on_time_count +=
-                    nonnegative_i64_to_u64(parse_raw_i64(&row, "ack_on_time").unwrap_or(0));
-                entry.late_count +=
-                    nonnegative_i64_to_u64(parse_raw_i64(&row, "ack_late").unwrap_or(0));
-                entry.pending_count +=
-                    nonnegative_i64_to_u64(parse_raw_i64(&row, "ack_pending").unwrap_or(0));
-                if let Some(latency) = parse_raw_i64(&row, "ack_latency_micros")
-                    .and_then(|value| u64::try_from(value.max(0)).ok())
-                {
-                    latencies.entry(agent_id).or_default().push(latency);
-                }
+    with_poller_read_snapshot(conn, || {
+        let shared = ExplorerQuery::shared_mailbox_schema_available(conn)
+            .map_err(|error| error.to_string())?;
+        let rows = conn
+            .query_sync(&sql, &[])
+            .map_err(|error| error.to_string())?;
+        let mut stats = HashMap::new();
+        let mut latencies = HashMap::new();
+        append_ack_observations(rows, &mut stats, &mut latencies)?;
+        if shared {
+            append_shared_ack_stats(
+                conn,
+                agent_ids_sql,
+                window_start,
+                &mut stats,
+                &mut latencies,
+            )?;
+        }
+        for (agent_id, mut values) in latencies {
+            if let Some(entry) = stats.get_mut(&agent_id) {
+                entry.p50_latency_micros = Some(median_micros(&mut values));
             }
-            for (agent_id, mut values) in latencies {
-                if let Some(entry) = stats.get_mut(&agent_id) {
-                    entry.p50_latency_micros = Some(median_micros(&mut values));
-                }
-            }
-            stats
-        })
-        .unwrap_or_default()
+        }
+        Ok(stats)
+    })
+    .map_err(|error| {
+        tracing::warn!(%error, "tui poller agent acknowledgement statistics unavailable");
+    })
+    .unwrap_or_default()
 }
 
 fn median_micros(values: &mut [u64]) -> u64 {
@@ -2006,8 +2419,19 @@ fn fetch_agent_reservation_stats(
         .unwrap_or_default()
 }
 
+/// Per-recipient contact-policy outcomes over the health window.
+///
+/// The approved links are read once and the recipient rows are grouped by
+/// (recipient, sender, policy) with no subqueries; the respected/violation
+/// classification runs in Rust. Expressing the link check as a correlated
+/// `EXISTS` over a CTE made the engine re-run the CTE for every recipient row
+/// in the 30-day window, which pegged the poller thread at a full core once
+/// the window held enough mail (br-bdo5g).
+///
+/// Links and grouped deliveries share one read snapshot. Otherwise a commit
+/// between the queries can classify a new delivery using a revoked old link.
 fn fetch_agent_contact_stats(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     agent_ids_sql: &str,
     window_start: i64,
     now: i64,
@@ -2015,136 +2439,108 @@ fn fetch_agent_contact_stats(
     if agent_ids_sql.is_empty() {
         return HashMap::new();
     }
-    let message_created_expr = timestamp_sort_expr("m.created_ts");
+    with_poller_read_snapshot(conn, || {
+        let Some(approved_links) = fetch_approved_contact_links(conn, now) else {
+            return Ok(HashMap::new());
+        };
+        conn.query_sync(&contact_policy_rows_sql(agent_ids_sql, window_start), &[])
+            .map(|rows| {
+                let mut stats: HashMap<i64, AgentContactStats> = HashMap::new();
+                for row in rows {
+                    let Some(recipient_id) = parse_raw_i64(&row, "agent_id") else {
+                        continue;
+                    };
+                    let sender_id = parse_raw_i64(&row, "sender_id");
+                    let policy = row.get_named::<String>("contact_policy").ok();
+                    let row_count =
+                        nonnegative_i64_to_u64(parse_raw_i64(&row, "row_count").unwrap_or(0));
+                    let (respected, violation) = classify_contact_policy_rows(
+                        policy.as_deref(),
+                        sender_id,
+                        recipient_id,
+                        &approved_links,
+                    );
+                    let entry = stats.entry(recipient_id).or_default();
+                    if respected {
+                        entry.respected_count += row_count;
+                    }
+                    if violation {
+                        entry.violation_count += row_count;
+                    }
+                }
+                stats
+            })
+            .map_err(|error| error.to_string())
+    })
+    .unwrap_or_default()
+}
+
+/// Directed (sender, recipient) pairs allowed by an approved, unexpired link.
+/// A link permits messages in both directions. `None` when the query fails.
+fn fetch_approved_contact_links(conn: &impl SyncQuery, now: i64) -> Option<HashSet<(i64, i64)>> {
     let link_expires_expr = timestamp_sort_expr("al.expires_ts");
-    let sql = format!(
-        "WITH approved_links AS ( \
-            SELECT a_agent_id AS sender_id, b_agent_id AS recipient_id \
-            FROM agent_links al \
-            WHERE status IN ('approved', 'accepted') \
-              AND ({link_expires_expr} <= 0 OR {link_expires_expr} > {now}) \
-            UNION \
-            SELECT b_agent_id AS sender_id, a_agent_id AS recipient_id \
-            FROM agent_links al \
-            WHERE status IN ('approved', 'accepted') \
-              AND ({link_expires_expr} <= 0 OR {link_expires_expr} > {now}) \
-         ) \
-         SELECT \
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT a_agent_id AS a_agent_id, b_agent_id AS b_agent_id \
+                 FROM agent_links al \
+                 WHERE status IN ('approved', 'accepted') \
+                   AND ({link_expires_expr} <= 0 OR {link_expires_expr} > {now})"
+            ),
+            &[],
+        )
+        .ok()?;
+    let mut pairs = HashSet::with_capacity(rows.len() * 2);
+    for row in rows {
+        if let (Some(a), Some(b)) = (
+            parse_raw_i64(&row, "a_agent_id"),
+            parse_raw_i64(&row, "b_agent_id"),
+        ) {
+            pairs.insert((a, b));
+            pairs.insert((b, a));
+        }
+    }
+    Some(pairs)
+}
+
+fn contact_policy_rows_sql(agent_ids_sql: &str, window_start: i64) -> String {
+    let message_created_expr = timestamp_sort_expr("m.created_ts");
+    format!(
+        "SELECT \
             mr.agent_id AS agent_id, \
-            SUM(CASE \
-                    WHEN recipient.contact_policy IN ('open', 'auto') THEN 1 \
-                    WHEN m.sender_id = mr.agent_id THEN 1 \
-                    WHEN recipient.contact_policy = 'contacts_only' AND EXISTS ( \
-                        SELECT 1 FROM approved_links link \
-                        WHERE link.sender_id = m.sender_id \
-                          AND link.recipient_id = mr.agent_id \
-                    ) THEN 1 \
-                    ELSE 0 END) AS respected_count, \
-            SUM(CASE \
-                    WHEN recipient.contact_policy = 'contacts_only' \
-                     AND m.sender_id != mr.agent_id \
-                     AND NOT EXISTS ( \
-                        SELECT 1 FROM approved_links link \
-                        WHERE link.sender_id = m.sender_id \
-                          AND link.recipient_id = mr.agent_id \
-                    ) THEN 1 \
-                    WHEN recipient.contact_policy = 'block_all' \
-                     AND m.sender_id != mr.agent_id \
-                    THEN 1 \
-                    ELSE 0 END) AS violation_count \
+            m.sender_id AS sender_id, \
+            recipient.contact_policy AS contact_policy, \
+            COUNT(*) AS row_count \
          FROM message_recipients mr \
          JOIN messages m ON m.id = mr.message_id \
          JOIN agents recipient ON recipient.id = mr.agent_id \
          WHERE mr.agent_id IN ({agent_ids_sql}) \
            AND {message_created_expr} >= {window_start} \
-         GROUP BY mr.agent_id"
-    );
-    conn.query_sync(&sql, &[])
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| {
-                    let agent_id = parse_raw_i64(&row, "agent_id")?;
-                    Some((
-                        agent_id,
-                        AgentContactStats {
-                            respected_count: nonnegative_i64_to_u64(
-                                parse_raw_i64(&row, "respected_count").unwrap_or(0),
-                            ),
-                            violation_count: nonnegative_i64_to_u64(
-                                parse_raw_i64(&row, "violation_count").unwrap_or(0),
-                            ),
-                        },
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+         GROUP BY mr.agent_id, m.sender_id, recipient.contact_policy"
+    )
 }
 
-fn fetch_agent_decision_counts(agents: &[AgentListRow], window_start: i64) -> HashMap<String, u64> {
-    if agents.is_empty() {
-        return HashMap::new();
-    }
-    // ATC experiences live in the dedicated sidecar DB (br-bvq1x.11.7); read
-    // per-agent decision counts from there. No sidecar (ATC never wrote, or the
-    // DB is in-memory) => no telemetry => empty counts.
-    let config = mcp_agent_mail_core::Config::from_env();
-    let Some(resolved) =
-        mcp_agent_mail_db::pool::resolve_mailbox_sqlite_path(&config.database_url).ok()
-    else {
-        return HashMap::new();
+/// `(respected, violation)` for messages from `sender_id` to `recipient_id`
+/// under the recipient's contact policy. Mirrors SQL comparison semantics: a
+/// NULL sender matches neither the self-send nor the link rules.
+fn classify_contact_policy_rows(
+    policy: Option<&str>,
+    sender_id: Option<i64>,
+    recipient_id: i64,
+    approved_links: &HashSet<(i64, i64)>,
+) -> (bool, bool) {
+    let self_send = sender_id == Some(recipient_id);
+    let linked = sender_id.is_some_and(|sender| approved_links.contains(&(sender, recipient_id)));
+    let foreign_sender = sender_id.is_some_and(|sender| sender != recipient_id);
+    let respected = matches!(policy, Some("open" | "auto"))
+        || self_send
+        || (policy == Some("contacts_only") && linked);
+    let violation = match policy {
+        Some("contacts_only") => foreign_sender && !linked,
+        Some("block_all") => foreign_sender,
+        _ => false,
     };
-    let Some(atc_conn) = mcp_agent_mail_db::pool::open_atc_sidecar_conn(&resolved.canonical_path)
-    else {
-        return HashMap::new();
-    };
-    let mut name_counts: HashMap<&str, usize> = HashMap::new();
-    for agent in agents {
-        *name_counts.entry(agent.name.as_str()).or_insert(0) += 1;
-    }
-    let unique_names: Vec<&str> = agents
-        .iter()
-        .map(|agent| agent.name.as_str())
-        .filter(|name| name_counts.get(name).copied().unwrap_or(0) == 1)
-        .collect();
-    if unique_names.is_empty() {
-        return HashMap::new();
-    }
-
-    let placeholders = std::iter::repeat_n("?", unique_names.len())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut params = vec![Value::BigInt(window_start)];
-    params.extend(
-        unique_names
-            .iter()
-            .map(|name| Value::Text((*name).to_string())),
-    );
-    let sql = format!(
-        "SELECT subject AS agent_name, COUNT(*) AS decision_count \
-         FROM atc_experiences \
-         WHERE created_ts >= ? \
-           AND subject IN ({placeholders}) \
-         GROUP BY subject"
-    );
-    atc_conn
-        .query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| {
-                    let name = row
-                        .get_named::<String>("agent_name")
-                        .ok()
-                        .or_else(|| row.get_as::<String>(0).ok())?;
-                    let count =
-                        nonnegative_i64_to_u64(parse_raw_i64(&row, "decision_count").unwrap_or(0));
-                    Some((name, count))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    (respected, violation)
 }
 
 /// Fetch the project list with per-project agent/message/reservation counts.
@@ -3883,6 +4279,236 @@ mod tests {
         .expect("create message_recipients");
     }
 
+    fn seed_atc_decisions(primary: &std::path::Path, subject: &str, count: u64) {
+        let primary = primary.to_str().expect("test path");
+        let atc_path = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(primary);
+        let atc = mcp_agent_mail_db::CanonicalDbConn::open_file(&atc_path).expect("create sidecar");
+        atc.execute_raw(
+            "CREATE TABLE IF NOT EXISTS atc_experiences (decision_id INTEGER PRIMARY KEY,
+                 trace_id TEXT NOT NULL DEFAULT 'poller-test', subject TEXT, project_key TEXT, created_ts INTEGER)",
+        )
+        .expect("ensure ATC experiences table");
+        for _ in 0..count {
+            atc.execute_sync(
+                "INSERT INTO atc_experiences (subject, created_ts) VALUES (?, ?)",
+                &[
+                    Value::Text(subject.to_string()),
+                    Value::BigInt(now_micros()),
+                ],
+            )
+            .expect("insert ATC decision");
+        }
+    }
+
+    #[test]
+    fn quiet_mailbox_refreshes_sidecar_decisions_and_their_rolling_window() {
+        let (_dir, mut state) = retired_poller_fixture();
+        state.conn.execute_sync(
+            "INSERT INTO agents (id, project_id, name, program, last_active_ts) VALUES (3, 1, 'GoldFox', 'test', 1)",
+            &[],
+        ).expect("insert active agent");
+        let start = now_micros();
+        let boundary = start + 30_000_000;
+        let reservation_expiry = start + 3_600_000_000;
+        state.conn.execute_sync(
+            "INSERT INTO file_reservations (id, project_id, agent_id, path_pattern, \"exclusive\", created_ts, expires_ts)
+             VALUES (1, 1, 3, 'src/**', 1, ?, ?)",
+            &[Value::BigInt(start), Value::BigInt(reservation_expiry)],
+        ).expect("insert active reservation");
+        let previous = require_snapshot_update(fetch_db_stats_with_clock(
+            &mut state,
+            &DbStatSnapshot::default(),
+            || start,
+        ));
+        let count = |snapshot: &DbStatSnapshot| {
+            assert_eq!(snapshot.agents_list.len(), 1);
+            let agent = &snapshot.agents_list[0];
+            assert_eq!(agent.name, "GoldFox");
+            agent.health.as_ref().expect("health").decision_count
+        };
+        assert_eq!(count(&previous), 0);
+        assert_eq!(previous.file_reservations, 1);
+        let version = state.last_data_version.expect("file-backed data_version");
+        seed_atc_decisions(
+            std::path::Path::new(&state.primary_sqlite_path),
+            "GoldFox",
+            2,
+        );
+        let sidecar = open_atc_sidecar_conn(&state.primary_sqlite_path).expect("open sidecar");
+        sidecar
+            .execute_sync(
+                "UPDATE atc_experiences SET created_ts = ? WHERE decision_id = 1",
+                &[Value::BigInt(boundary - AGENT_HEALTH_WINDOW_MICROS)],
+            )
+            .expect("place one decision exactly on the window boundary");
+        assert_eq!(
+            query_data_version(&state.conn, Some(&state.sqlite_path)),
+            Some(version)
+        );
+        assert!(matches!(
+            fetch_db_stats_with_clock(&mut state, &previous, || boundary - 1),
+            Some(DbPollSnapshotUpdate::TimestampOnly(_))
+        ));
+        let appended =
+            require_snapshot_update(fetch_db_stats_with_clock(&mut state, &previous, || {
+                boundary
+            }));
+        assert_eq!(count(&appended), 2);
+        assert_eq!(appended.file_reservations, 1);
+        let aged =
+            require_snapshot_update(fetch_db_stats_with_clock(&mut state, &appended, || {
+                reservation_expiry
+            }));
+        assert_eq!(count(&aged), 1);
+        assert_eq!(aged.file_reservations, 0);
+        assert_eq!(aged.projects_list[0].reservation_count, 0);
+        assert!(matches!(
+            fetch_db_stats_with_clock(&mut state, &aged, || reservation_expiry + 30_000_000),
+            Some(DbPollSnapshotUpdate::TimestampOnly(_))
+        ));
+        sidecar
+            .execute_raw("ALTER TABLE atc_experiences RENAME TO held_experiences")
+            .expect("make the independent read fail");
+        assert!(
+            matches!(
+                fetch_db_stats_with_clock(&mut state, &aged, || reservation_expiry + 60_000_000),
+                Some(DbPollSnapshotUpdate::TimestampOnly(_))
+            ),
+            "a failed query must preserve the last observed count"
+        );
+        drop(sidecar);
+        let path = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(&state.primary_sqlite_path);
+        std::fs::rename(&path, format!("{path}.parked")).expect("park sidecar");
+        let absent = require_snapshot_update(fetch_db_stats_with_clock(&mut state, &aged, || {
+            reservation_expiry + 90_000_000
+        }));
+        assert_eq!(count(&absent), 0);
+        assert_eq!(
+            state.last_full_snapshot_micros, start,
+            "decision updates must not rerun the full mailbox projection"
+        );
+    }
+
+    #[test]
+    fn agent_health_decisions_follow_the_observed_mailbox() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut fixtures = Vec::new();
+        for (name, count) in [("selected", 2), ("ambient", 5), ("no-telemetry", 0)] {
+            let mailbox = root.path().join(name);
+            std::fs::create_dir(&mailbox).expect("create mailbox directory");
+            let primary = mailbox.join("storage.sqlite3");
+            let conn = DbConn::open_file(primary.to_str().expect("test path")).expect("open");
+            create_empty_mail_schema(&conn);
+            conn.execute_sync(
+                "INSERT INTO projects VALUES (1, 'agents', '/agents', 1)",
+                &[],
+            )
+            .expect("insert project");
+            conn.execute_sync(
+                "INSERT INTO agents VALUES (1, 1, 'BlueLake', 'fixture', 1)",
+                &[],
+            )
+            .expect("insert agent");
+            drop(conn);
+            if count > 0 {
+                seed_atc_decisions(&primary, "BlueLake", count);
+            }
+            fixtures.push((mailbox, format!("sqlite://{}", primary.display()), count));
+        }
+
+        let ambient_url = &fixtures[1].1;
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("DATABASE_URL", ambient_url)],
+            || {
+                for (mailbox, url, expected) in &fixtures {
+                    let mut state =
+                        open_poller_connection_state(url, mailbox).expect("open selected mailbox");
+                    let snapshot = require_snapshot_update(fetch_db_stats_with_connection(
+                        &mut state,
+                        &DbStatSnapshot::default(),
+                    ));
+                    assert_eq!(snapshot.agents_list.len(), 1);
+                    let agent = &snapshot.agents_list[0];
+                    assert_eq!(agent.name, "BlueLake");
+                    assert_eq!(
+                        agent.health.as_ref().expect("health").decision_count,
+                        *expected,
+                        "wrong decision count for {}",
+                        mailbox.display()
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn agent_health_decisions_require_mailbox_wide_name_uniqueness() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let primary = root.path().join("storage.sqlite3");
+        let conn = DbConn::open_file(primary.to_str().expect("test path")).expect("open mailbox");
+        create_empty_mail_schema(&conn);
+        conn.execute_sync("BEGIN IMMEDIATE", &[])
+            .expect("seed transaction");
+        conn.execute_sync(
+            "INSERT INTO projects VALUES (1, 'visible', '/visible', 1), (2, 'older', '/older', 1)",
+            &[],
+        )
+        .expect("insert projects");
+        conn.execute_sync(
+            "INSERT INTO agents (project_id, name, program, last_active_ts) VALUES
+                (1, 'BlueLake', 'fixture', 10),
+                (1, 'GreenStone', 'fixture', 10),
+                (1, 'GoldFox', 'fixture', 10),
+                (2, 'BlueLake', 'fixture', 1),
+                (2, 'greenstone', 'fixture', 1)",
+            &[],
+        )
+        .expect("insert witnesses");
+        for index in 0..MAX_AGENTS - 3 {
+            conn.execute_sync(
+                "INSERT INTO agents (project_id, name, program, last_active_ts)
+                 VALUES (1, ?, 'fixture', 9)",
+                &[Value::Text(format!("Filler{index}"))],
+            )
+            .expect("fill visible list");
+        }
+        conn.execute_sync("COMMIT", &[]).expect("commit fixtures");
+        drop(conn);
+
+        seed_atc_decisions(&primary, "BlueLake", 2);
+        seed_atc_decisions(&primary, "GreenStone", 3);
+        seed_atc_decisions(&primary, "GoldFox", 4);
+
+        let db_url = format!("sqlite://{}", primary.display());
+        let mut state = open_poller_connection_state(&db_url, root.path()).expect("open poller");
+        let snapshot = require_snapshot_update(fetch_db_stats_with_connection(
+            &mut state,
+            &DbStatSnapshot::default(),
+        ));
+        assert_eq!(snapshot.agents, u64::try_from(MAX_AGENTS + 2).unwrap());
+        assert_eq!(snapshot.agents_list.len(), MAX_AGENTS);
+        assert!(
+            snapshot
+                .agents_list
+                .iter()
+                .all(|row| row.project == "visible")
+        );
+        let decision_count = |name| {
+            snapshot
+                .agents_list
+                .iter()
+                .find(|agent| agent.name == name)
+                .expect("visible agent")
+                .health
+                .as_ref()
+                .expect("agent health")
+                .decision_count
+        };
+        assert_eq!(decision_count("GoldFox"), 4);
+        assert_eq!(decision_count("BlueLake"), 0);
+        assert_eq!(decision_count("GreenStone"), 0);
+    }
+
     #[test]
     fn fetch_db_stats_with_connection_allows_empty_healthy_startup_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3896,11 +4522,13 @@ mod tests {
         let (conn, sqlite_path) = open_sync_connection_with_path(&db_url).expect("open conn");
         let mut state = PollerConnectionState {
             conn,
+            primary_sqlite_path: sqlite_path.clone(),
             sqlite_path,
             _snapshot_dir: None,
             last_data_version: None,
             last_reservation_snapshot_gap_refresh_micros: 0,
             last_full_snapshot_micros: 0,
+            last_decision_refresh_micros: 0,
         };
 
         let update = fetch_db_stats_with_connection(&mut state, &DbStatSnapshot::default());
@@ -3912,8 +4540,54 @@ mod tests {
 
     #[test]
     fn open_sync_connection_with_path_uses_shared_server_resolver() {
+        const CHILD_CWD: &str = "AM_TUI_POLLER_RESOLVER_TEST_CWD";
+        if let Some(expected_cwd) = std::env::var_os(CHILD_CWD) {
+            assert_eq!(
+                std::env::current_dir()
+                    .expect("child cwd")
+                    .canonicalize()
+                    .unwrap(),
+                std::path::PathBuf::from(expected_cwd)
+                    .canonicalize()
+                    .unwrap(),
+                "the resolver child must run in its private working directory"
+            );
+        } else {
+            // The malformed relative candidate needs a cwd-relative shadow.
+            // Keep its entire ancestor tree out of the checkout, and avoid
+            // changing the cwd shared by other tests in this process.
+            let working = tempfile::tempdir().expect("private resolver cwd");
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tui_poller::tests::open_sync_connection_with_path_uses_shared_server_resolver",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_CWD, working.path())
+                .current_dir(working.path())
+                .output()
+                .expect("run isolated resolver test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "isolated resolver test failed\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "the isolated resolver case must actually execute: {stdout}"
+            );
+            return;
+        }
         let dir = tempfile::tempdir().expect("tempdir");
-        let absolute_db = dir.path().join("poller_fallback.sqlite3");
+        // The resolver reports canonical paths; macOS temp dirs sit behind the
+        // /var -> /private/var symlink.
+        let absolute_db = dir
+            .path()
+            .canonicalize()
+            .expect("canonical tempdir")
+            .join("poller_fallback.sqlite3");
         let conn = DbConn::open_file(absolute_db.to_string_lossy().as_ref()).expect("open");
         create_empty_mail_schema(&conn);
         drop(conn);
@@ -3922,23 +4596,20 @@ mod tests {
             .to_string_lossy()
             .trim_start_matches('/')
             .to_string();
-        let relative_parent = std::path::Path::new(&relative_path)
-            .parent()
-            .expect("relative db parent");
-        let shadow_root = std::env::current_dir().expect("cwd").join(relative_parent);
-        struct ShadowRootCleanup(std::path::PathBuf);
-        impl Drop for ShadowRootCleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+        // A drive-prefixed spelling is already absolute; its "shadow" would
+        // overwrite the healthy candidate instead of creating a second file.
+        if std::path::Path::new(&relative_path).is_relative() {
+            let relative_parent = std::path::Path::new(&relative_path)
+                .parent()
+                .expect("relative db parent");
+            let shadow_root = std::env::current_dir().expect("cwd").join(relative_parent);
+            std::fs::create_dir_all(&shadow_root).expect("create relative shadow root");
+            std::fs::write(
+                shadow_root.join("poller_fallback.sqlite3"),
+                b"not a sqlite database",
+            )
+            .expect("write corrupt shadow");
         }
-        let _cleanup = ShadowRootCleanup(shadow_root.clone());
-        std::fs::create_dir_all(&shadow_root).expect("create relative shadow root");
-        std::fs::write(
-            shadow_root.join("poller_fallback.sqlite3"),
-            b"not a sqlite database",
-        )
-        .expect("write corrupt shadow");
 
         let db_url = format!("sqlite:///{relative_path}");
         let (_conn, sqlite_path) =
@@ -3952,8 +4623,7 @@ mod tests {
     }
 
     #[test]
-    fn open_sync_connection_with_path_and_storage_root_uses_archive_snapshot_when_live_db_is_stale()
-    {
+    fn poller_archive_snapshot_uses_the_original_mailbox_for_atc_decisions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage_root = dir.path().join("storage");
         let db_path = dir.path().join("poller-stale.sqlite3");
@@ -3989,24 +4659,40 @@ first body
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
         create_empty_mail_schema(&conn);
         drop(conn);
+        seed_atc_decisions(&db_path, "Alice", 3);
 
         let db_url = format!("sqlite:///{}", db_path.display());
-        let (conn, sqlite_path, snapshot_dir) =
-            open_sync_connection_with_path_and_storage_root(&db_url, &storage_root)
-                .expect("open poller snapshot db");
+        let mut state =
+            open_poller_connection_state(&db_url, &storage_root).expect("open poller snapshot db");
         assert!(
-            snapshot_dir.is_some(),
+            state._snapshot_dir.is_some(),
             "poller should hold an archive-backed snapshot when the live db lags"
         );
         assert_ne!(
-            sqlite_path,
+            state.sqlite_path,
             db_path.to_string_lossy(),
             "poller should switch away from the stale live sqlite file"
         );
-        let rows = conn
+        let rows = state
+            .conn
             .query_sync("SELECT COUNT(*) AS c FROM messages", &[])
             .expect("query snapshot messages");
         assert_eq!(rows[0].get_named::<i64>("c").unwrap_or(0), 1);
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("DATABASE_URL", "sqlite:///:memory:")],
+            || {
+                let snapshot = require_snapshot_update(fetch_db_stats_with_connection(
+                    &mut state,
+                    &DbStatSnapshot::default(),
+                ));
+                let alice = snapshot
+                    .agents_list
+                    .iter()
+                    .find(|agent| agent.name == "Alice")
+                    .expect("archived agent");
+                assert_eq!(alice.health.as_ref().expect("health").decision_count, 3);
+            },
+        );
     }
 
     #[test]
@@ -4023,11 +4709,13 @@ first body
         let (conn, sqlite_path) = open_sync_connection_with_path(&db_url).expect("open conn");
         let mut state = PollerConnectionState {
             conn,
+            primary_sqlite_path: sqlite_path.clone(),
             sqlite_path,
             _snapshot_dir: None,
             last_data_version: None,
             last_reservation_snapshot_gap_refresh_micros: 0,
             last_full_snapshot_micros: 0,
+            last_decision_refresh_micros: 0,
         };
 
         let update = fetch_db_stats_with_connection(&mut state, &DbStatSnapshot::default());
@@ -4067,11 +4755,13 @@ first body
         let (conn, sqlite_path) = open_sync_connection_with_path(&db_url).expect("open conn");
         let mut state = PollerConnectionState {
             conn,
+            primary_sqlite_path: sqlite_path.clone(),
             sqlite_path,
             _snapshot_dir: None,
             last_data_version: None,
             last_reservation_snapshot_gap_refresh_micros: 0,
             last_full_snapshot_micros: 0,
+            last_decision_refresh_micros: 0,
         };
 
         let update = fetch_db_stats_with_connection(&mut state, &DbStatSnapshot::default());
@@ -4159,11 +4849,13 @@ first body
         let (conn, sqlite_path) = open_sync_connection_with_path(&db_url).expect("open conn");
         let mut state = PollerConnectionState {
             conn,
+            primary_sqlite_path: sqlite_path.clone(),
             sqlite_path,
             _snapshot_dir: None,
             last_data_version: None,
             last_reservation_snapshot_gap_refresh_micros: 0,
             last_full_snapshot_micros: 0,
+            last_decision_refresh_micros: 0,
         };
 
         let update = fetch_db_stats_with_connection(&mut state, &DbStatSnapshot::default());
@@ -4367,10 +5059,12 @@ first body
         let state = PollerConnectionState {
             conn,
             sqlite_path: ":memory:".to_string(),
+            primary_sqlite_path: ":memory:".to_string(),
             _snapshot_dir: None,
             last_data_version: None,
             last_reservation_snapshot_gap_refresh_micros: 0,
             last_full_snapshot_micros: 0,
+            last_decision_refresh_micros: 0,
         };
         let previous = DbStatSnapshot {
             file_reservations: 2,
@@ -4616,7 +5310,8 @@ first body
         )
         .expect("insert recipient");
 
-        let previous = DbStatQueryBatcher::new_with_path(&conn, &db_path_str).fetch_snapshot(None);
+        let previous = DbStatQueryBatcher::new_with_paths(&conn, &db_path_str, &db_path_str)
+            .fetch_snapshot(None);
 
         let lock_conn = DbConn::open_file(&db_path_str).expect("open lock conn");
         lock_conn
@@ -4628,7 +5323,7 @@ first body
             .execute_sync("PRAGMA busy_timeout = 1", &[])
             .expect("set busy timeout");
 
-        let snapshot = DbStatQueryBatcher::new_with_path(&read_conn, &db_path_str)
+        let snapshot = DbStatQueryBatcher::new_with_paths(&read_conn, &db_path_str, &db_path_str)
             .fetch_snapshot(Some(&previous));
 
         lock_conn
@@ -5623,7 +6318,7 @@ first body
         let db_path = dir.path().join("test_agents_no_table.db");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
         // No tables created
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents, [] as [AgentSummary; 0]);
     }
 
@@ -5693,7 +6388,12 @@ first body
             messages: 1,
             ..DbStatSnapshot::default()
         };
-        refill_missing_detail_lists_from_sqlite(&mut snapshot, Some(&db_path_str), &HashMap::new());
+        refill_missing_detail_lists_from_sqlite(
+            &mut snapshot,
+            Some(&db_path_str),
+            Some(&db_path_str),
+            &HashMap::new(),
+        );
 
         assert_eq!(snapshot.agents_list.len(), 1);
         assert_eq!(snapshot.agents_list[0].name, "BlueLake");
@@ -6002,7 +6702,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].name, "NewAgent");
         assert_eq!(agents[1].name, "MidAgent");
@@ -6048,7 +6748,7 @@ first body
         )
         .expect("insert deregistration");
 
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "ActiveAgent");
     }
@@ -6072,7 +6772,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "Beta");
         assert_eq!(agents[1].name, "Alpha");
@@ -6097,7 +6797,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "FreshAgent");
         assert_eq!(agents[1].name, "LegacyAgent");
@@ -6123,7 +6823,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn);
+        let agents = fetch_agents_list(&conn, None);
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "[unknown-agent-7]");
         assert_eq!(agents[0].program, "");
@@ -6600,6 +7300,284 @@ first body
         assert_eq!(agent.p50_latency_micros, Some(1_800_000_000));
     }
 
+    fn shared_ack_stats_db() -> DbConn {
+        let conn = DbConn::open_memory().expect("shared acknowledgement fixture");
+        conn.execute_raw(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT); \
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, inception_ts INTEGER, \
+                 retired_at INTEGER, contact_policy TEXT); \
+             CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY); \
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, \
+                 created_ts INTEGER, ack_required INTEGER); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, \
+                 PRIMARY KEY(message_id, agent_id)); \
+             CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER); \
+             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, \
+                 PRIMARY KEY(message_id, agent_id));",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn seed_shared_ack_obligations(conn: &DbConn) {
+        conn.execute_raw(
+            "INSERT INTO projects VALUES (1,'alpha'),(2,'beta'); \
+             INSERT INTO agents VALUES \
+                 (1,1,0,NULL,'auto'),(2,1,1000000,NULL,'auto'),(3,1,0,NULL,'open'), \
+                 (4,1,10000000,NULL,'open'),(5,1,0,NULL,'BLOCK_ALL'), \
+                 (6,1,0,500,'open'),(7,1,0,NULL,'open'), \
+                 (8,2,0,NULL,'auto'),(9,2,0,NULL,'auto'); \
+             INSERT INTO agent_deregistrations VALUES (7); \
+             INSERT INTO messages VALUES \
+                 (10,1,1,1000000,1),(11,1,1,2000000,1),(12,1,1,3000000,1), \
+                 (13,1,1,999999,1),(14,2,8,1000000,1),(15,2,8,1000000,1), \
+                 (16,1,1,1000000,0); \
+             INSERT INTO message_recipients VALUES (11,2,NULL),(12,2,63000000); \
+             INSERT INTO project_mailbox_deliveries VALUES \
+                 (10,1),(11,1),(12,1),(13,1),(14,2),(15,1),(16,1); \
+             INSERT INTO project_mailbox_receipts VALUES \
+                 (11,2,3000000),(11,3,1802001000),(12,2,NULL),(12,3,123000000),(14,2,9);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_ack_counts_and_health_follow_effective_recipient_obligations() {
+        let conn = shared_ack_stats_db();
+        seed_shared_ack_obligations(&conn);
+        let batcher = DbStatQueryBatcher::new(&conn);
+        // Two current shared viewers, one direct pending recipient, one older
+        // obligation (the boundary-registered viewer was not eligible), and
+        // one obligation in a project outside the selected health viewers.
+        assert_eq!(batcher.fetch_ack_pending_count(), Some(5));
+        let stats = fetch_agent_ack_stats(&conn, "2,3", 1_000_000);
+        let blue = &stats[&2];
+        assert_eq!(
+            (blue.on_time_count, blue.late_count, blue.pending_count),
+            (1, 0, 2)
+        );
+        assert_eq!(blue.p50_latency_micros, Some(60_000_000));
+        let red = &stats[&3];
+        assert_eq!(
+            (red.on_time_count, red.late_count, red.pending_count),
+            (1, 1, 1)
+        );
+        assert_eq!(red.p50_latency_micros, Some(960_000_500));
+        assert_eq!(stats.len(), 2);
+        let all = fetch_agent_ack_stats(&conn, "1,2,3,4,5,6,7,8,9", 1_000_000);
+        assert_eq!(
+            all.len(),
+            3,
+            "sender and ineligible viewers have no shared obligations"
+        );
+        assert_eq!(all[&9].pending_count, 1);
+
+        // The existing materialized direct fast path stays usable. Shared
+        // receipts do not update this direct-only table or create its rows.
+        conn.execute_raw(
+            "CREATE TABLE inbox_stats (agent_id INTEGER PRIMARY KEY, ack_pending_count INTEGER); \
+             INSERT INTO inbox_stats VALUES (2,1);",
+        )
+        .unwrap();
+        assert_eq!(batcher.fetch_ack_pending_count(), Some(5));
+        for (table, expected) in [
+            ("message_recipients", 2),
+            ("project_mailbox_receipts", 5),
+            ("inbox_stats", 1),
+        ] {
+            assert_eq!(
+                conn.query_sync(&format!("SELECT COUNT(*) AS c FROM {table}"), &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("c")
+                    .unwrap(),
+                expected,
+                "read-only counters must preserve {table}"
+            );
+        }
+        conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (10,2,1000001)")
+            .unwrap();
+        assert_eq!(batcher.fetch_ack_pending_count(), Some(4));
+        assert_eq!(
+            fetch_agent_ack_stats(&conn, "2", 1_000_000)[&2].pending_count,
+            1
+        );
+    }
+
+    #[test]
+    fn shared_ack_stats_preserve_receipt_sentinels_and_outer_read_transactions() {
+        let conn = shared_ack_stats_db();
+        conn.execute_raw(
+            "INSERT INTO agents VALUES (1,1,0,NULL,'auto'),(2,1,0,NULL,'auto'),(3,1,0,NULL,'auto'); \
+             INSERT INTO messages VALUES (1,1,1,1000000,1); \
+             INSERT INTO message_recipients VALUES (1,2,0); \
+             INSERT INTO project_mailbox_deliveries VALUES (1,1); \
+             INSERT INTO project_mailbox_receipts VALUES (1,3,0); \
+             BEGIN;",
+        )
+        .unwrap();
+        assert_eq!(
+            DbStatQueryBatcher::new(&conn).fetch_ack_pending_count(),
+            Some(0)
+        );
+        let stats = fetch_agent_ack_stats(&conn, "2,3", 0);
+        for id in [2, 3] {
+            assert_eq!(stats[&id].pending_count, 1);
+            assert_eq!(stats[&id].on_time_count, 0);
+            assert_eq!(stats[&id].p50_latency_micros, None);
+        }
+        // Savepoint release must not commit an outer caller's transaction.
+        conn.execute_raw("ROLLBACK")
+            .expect("outer transaction remains active");
+    }
+
+    #[test]
+    fn shared_ack_schema_errors_preserve_previous_backlog_and_discard_partial_health() {
+        let conn = shared_ack_stats_db();
+        seed_shared_ack_obligations(&conn);
+        conn.execute_raw("ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts")
+            .unwrap();
+        let batcher = DbStatQueryBatcher::new(&conn);
+        assert_eq!(batcher.fetch_ack_pending_count(), None);
+        assert!(fetch_agent_ack_stats(&conn, "2,3", 0).is_empty());
+        let previous = DbStatSnapshot {
+            ack_pending: 77,
+            ..DbStatSnapshot::default()
+        };
+        assert_eq!(
+            batcher
+                .fetch_counts_with_reservation_count(0, Some(&previous))
+                .ack_pending,
+            77
+        );
+        conn.execute_raw(
+            "ALTER TABLE project_mailbox_deliveries RENAME TO retained_deliveries; \
+             CREATE TABLE inbox_delivery_cursor_state (agent_id INTEGER);",
+        )
+        .unwrap();
+        assert_eq!(
+            batcher.fetch_ack_pending_count(),
+            None,
+            "durable shared authority forbids a false legacy fallback"
+        );
+        assert!(fetch_agent_ack_stats(&conn, "2,3", 0).is_empty());
+        // An unsuccessful observation cleans up its own read transaction.
+        conn.execute_raw("BEGIN; ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn shared_ack_legacy_schema_keeps_direct_counts_and_health() {
+        let conn = DbConn::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts INTEGER, ack_required INTEGER); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER); \
+             INSERT INTO messages VALUES (1,1000000,1),(2,2000000,1); \
+             INSERT INTO message_recipients VALUES (1,7,NULL),(2,7,3000000);",
+        )
+        .unwrap();
+        assert_eq!(
+            DbStatQueryBatcher::new(&conn).fetch_ack_pending_count(),
+            Some(1)
+        );
+        let stats = fetch_agent_ack_stats(&conn, "7", 0);
+        assert_eq!(stats[&7].pending_count, 1);
+        assert_eq!(stats[&7].on_time_count, 1);
+        assert_eq!(stats[&7].p50_latency_micros, Some(1_000_000));
+    }
+
+    #[test]
+    fn shared_ack_pages_cross_message_and_viewer_boundaries_without_truncation() {
+        let conn = shared_ack_stats_db();
+        conn.execute_raw("BEGIN; INSERT INTO agents VALUES (1,1,0,NULL,'auto');")
+            .unwrap();
+        let viewer_count = SHARED_ACK_VIEWER_PAGE + 1;
+        for offset in 0..viewer_count {
+            let id = i64::try_from(offset + 2).unwrap();
+            conn.execute_sync(
+                "INSERT INTO agents VALUES (?,1,0,NULL,'auto')",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+        }
+        let count = SHARED_ACK_MESSAGE_PAGE + 1;
+        for offset in 0..count {
+            let id = i64::try_from(offset + 1).unwrap();
+            conn.execute_sync(
+                "INSERT INTO messages VALUES (?,1,1,1000000,1)",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO project_mailbox_deliveries VALUES (?,1)",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+        }
+        // A settled first page must not hide the final pending page. Identical
+        // acknowledged latency buckets retain all samples in the exact p50.
+        conn.execute_raw(&format!(
+            "INSERT INTO project_mailbox_receipts \
+             SELECT d.message_id,a.id,2000000 FROM project_mailbox_deliveries d \
+             JOIN agents a ON a.id <> 1 WHERE d.message_id <= {SHARED_ACK_MESSAGE_PAGE}; \
+             INSERT INTO project_mailbox_receipts VALUES ({count},2,10000000); \
+             COMMIT;"
+        ))
+        .unwrap();
+        assert_eq!(
+            DbStatQueryBatcher::new(&conn).fetch_ack_pending_count(),
+            Some((viewer_count - 1) as u64)
+        );
+        let ids = (2..=viewer_count + 1)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let stats = fetch_agent_ack_stats(&conn, &ids, 0);
+        assert_eq!(stats.len(), viewer_count);
+        for (id, entry) in &stats {
+            let final_ack = u64::from(*id == 2);
+            assert_eq!(
+                entry.on_time_count,
+                SHARED_ACK_MESSAGE_PAGE as u64 + final_ack
+            );
+            assert_eq!(entry.pending_count, 1 - final_ack);
+            assert_eq!(entry.p50_latency_micros, Some(1_000_000));
+        }
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS c FROM message_recipients", &[])
+                .unwrap()[0]
+                .get_named::<i64>("c")
+                .unwrap(),
+            0,
+            "observing a large virtual audience never materializes direct delivery rows"
+        );
+    }
+
+    #[test]
+    fn shared_ack_global_backlog_is_not_limited_to_health_viewers_or_window() {
+        let conn = shared_ack_stats_db();
+        conn.execute_raw(
+            "BEGIN; INSERT INTO agents VALUES (1,1,0,NULL,'auto'); \
+             INSERT INTO messages VALUES (1,1,1,1,1); \
+             INSERT INTO project_mailbox_deliveries VALUES (1,1);",
+        )
+        .unwrap();
+        for id in 2..=MAX_AGENTS + 2 {
+            conn.execute_sync(
+                "INSERT INTO agents VALUES (?,1,0,NULL,'auto')",
+                &[Value::BigInt(i64::try_from(id).unwrap())],
+            )
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT").unwrap();
+        assert_eq!(
+            DbStatQueryBatcher::new(&conn).fetch_ack_pending_count(),
+            Some((MAX_AGENTS + 1) as u64)
+        );
+        assert!(fetch_agent_ack_stats(&conn, "2", 2).is_empty());
+        let selected = fetch_agent_ack_stats(&conn, "2", 0);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[&2].pending_count, 1);
+    }
+
     #[test]
     fn fetch_agent_ack_stats_keeps_agents_separate() {
         let conn = DbConn::open_memory().expect("open in-memory db");
@@ -6719,6 +7697,7 @@ first body
                 model: String::new(),
                 last_active_ts: now.saturating_sub(1_000_000),
             }],
+            None,
         );
 
         let input = inputs.get(&7).expect("health input retained");
@@ -6727,5 +7706,744 @@ first body
         assert_eq!(input.reservation_active_count, 0);
         assert_eq!(input.contact_policy_respected_count, None);
         assert!(input.last_active_age_micros.is_some());
+    }
+
+    /// The pre-br-bdo5g query (correlated `EXISTS` over a CTE), kept as the
+    /// oracle the subquery-free implementation must agree with.
+    fn legacy_contact_stats(
+        conn: &DbConn,
+        agent_ids_sql: &str,
+        window_start: i64,
+        now: i64,
+    ) -> HashMap<i64, AgentContactStats> {
+        let message_created_expr = timestamp_sort_expr("m.created_ts");
+        let link_expires_expr = timestamp_sort_expr("al.expires_ts");
+        let sql = format!(
+            "WITH approved_links AS ( \
+                SELECT a_agent_id AS sender_id, b_agent_id AS recipient_id \
+                FROM agent_links al \
+                WHERE status IN ('approved', 'accepted') \
+                  AND ({link_expires_expr} <= 0 OR {link_expires_expr} > {now}) \
+                UNION \
+                SELECT b_agent_id AS sender_id, a_agent_id AS recipient_id \
+                FROM agent_links al \
+                WHERE status IN ('approved', 'accepted') \
+                  AND ({link_expires_expr} <= 0 OR {link_expires_expr} > {now}) \
+             ) \
+             SELECT \
+                mr.agent_id AS agent_id, \
+                SUM(CASE \
+                        WHEN recipient.contact_policy IN ('open', 'auto') THEN 1 \
+                        WHEN m.sender_id = mr.agent_id THEN 1 \
+                        WHEN recipient.contact_policy = 'contacts_only' AND EXISTS ( \
+                            SELECT 1 FROM approved_links link \
+                            WHERE link.sender_id = m.sender_id \
+                              AND link.recipient_id = mr.agent_id \
+                        ) THEN 1 \
+                        ELSE 0 END) AS respected_count, \
+                SUM(CASE \
+                        WHEN recipient.contact_policy = 'contacts_only' \
+                         AND m.sender_id != mr.agent_id \
+                         AND NOT EXISTS ( \
+                            SELECT 1 FROM approved_links link \
+                            WHERE link.sender_id = m.sender_id \
+                              AND link.recipient_id = mr.agent_id \
+                        ) THEN 1 \
+                        WHEN recipient.contact_policy = 'block_all' \
+                         AND m.sender_id != mr.agent_id \
+                        THEN 1 \
+                        ELSE 0 END) AS violation_count \
+             FROM message_recipients mr \
+             JOIN messages m ON m.id = mr.message_id \
+             JOIN agents recipient ON recipient.id = mr.agent_id \
+             WHERE mr.agent_id IN ({agent_ids_sql}) \
+               AND {message_created_expr} >= {window_start} \
+             GROUP BY mr.agent_id"
+        );
+        conn.query_sync(&sql, &[])
+            .expect("legacy contact stats query")
+            .into_iter()
+            .map(|row| {
+                (
+                    parse_raw_i64(&row, "agent_id").expect("agent_id"),
+                    AgentContactStats {
+                        respected_count: nonnegative_i64_to_u64(
+                            parse_raw_i64(&row, "respected_count").unwrap_or(0),
+                        ),
+                        violation_count: nonnegative_i64_to_u64(
+                            parse_raw_i64(&row, "violation_count").unwrap_or(0),
+                        ),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn contact_stats(respected_count: u64, violation_count: u64) -> AgentContactStats {
+        AgentContactStats {
+            respected_count,
+            violation_count,
+        }
+    }
+
+    fn seed_contact_stats_fixture(conn: &DbConn) -> (i64, i64) {
+        conn.execute_sync(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, contact_policy TEXT)",
+            &[],
+        )
+        .expect("create agents");
+        conn.execute_sync(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender_id INTEGER, created_ts INTEGER NOT NULL)",
+            &[],
+        )
+        .expect("create messages");
+        conn.execute_sync(
+            "CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL)",
+            &[],
+        )
+        .expect("create recipients");
+        conn.execute_sync(
+            "CREATE TABLE agent_links (id INTEGER PRIMARY KEY, a_agent_id INTEGER, b_agent_id INTEGER, status TEXT, expires_ts INTEGER)",
+            &[],
+        )
+        .expect("create agent_links");
+
+        let now = now_micros();
+        let window_start = now.saturating_sub(86_400_000_000);
+        let inside = now.saturating_sub(3_600_000_000);
+        let outside = now.saturating_sub(2 * 86_400_000_000);
+
+        // Recipients 1-8 cover every policy branch; 10-12 are plain senders.
+        conn.execute_sync(
+            "INSERT INTO agents (id, contact_policy) VALUES \
+             (1, 'auto'), (2, 'open'), (3, 'contacts_only'), (4, 'block_all'), \
+             (5, 'contacts_only'), (6, 'contacts_only'), (7, 'contacts_only'), (8, NULL), \
+             (10, 'auto'), (11, 'auto'), (12, 'auto')",
+            &[],
+        )
+        .expect("insert agents");
+        conn.execute_sync(
+            "INSERT INTO agent_links (id, a_agent_id, b_agent_id, status, expires_ts) VALUES (?, ?, ?, ?, ?)",
+            &[
+                Value::BigInt(1),
+                Value::BigInt(10),
+                Value::BigInt(3),
+                Value::Text("approved".into()),
+                Value::BigInt(0),
+            ],
+        )
+        .expect("insert never-expiring link 10<->3");
+        conn.execute_sync(
+            "INSERT INTO agent_links (id, a_agent_id, b_agent_id, status, expires_ts) VALUES (?, ?, ?, ?, NULL)",
+            &[
+                Value::BigInt(2),
+                Value::BigInt(5),
+                Value::BigInt(11),
+                Value::Text("accepted".into()),
+            ],
+        )
+        .expect("insert reverse-direction link 5<->11");
+        for (id, a, b, status, expires) in [
+            (3, 10, 6, "pending", 0),
+            (4, 11, 6, "approved", now.saturating_sub(1_000)),
+            (5, 12, 6, "approved", now.saturating_add(1_000_000_000)),
+            (6, 10, 7, "rejected", 0),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO agent_links (id, a_agent_id, b_agent_id, status, expires_ts) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(a),
+                    Value::BigInt(b),
+                    Value::Text(status.into()),
+                    Value::BigInt(expires),
+                ],
+            )
+            .expect("insert link");
+        }
+        for (id, sender, created) in [
+            (1, 10, inside),
+            (2, 11, inside),
+            (3, 12, inside),
+            (4, 3, inside),
+            (5, 4, inside),
+            (6, 10, outside),
+            (7, 11, inside),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO messages (id, sender_id, created_ts) VALUES (?, ?, ?)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(sender),
+                    Value::BigInt(created),
+                ],
+            )
+            .expect("insert message");
+        }
+        conn.execute_sync(
+            "INSERT INTO message_recipients (message_id, agent_id) VALUES \
+             (1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (1, 7), (1, 8), \
+             (2, 3), (2, 5), (2, 6), \
+             (3, 6), (3, 4), \
+             (4, 3), (5, 4), (6, 3), (7, 1)",
+            &[],
+        )
+        .expect("insert recipients");
+
+        (window_start, now)
+    }
+
+    #[test]
+    fn fetch_agent_contact_stats_matches_legacy_correlated_query() {
+        let conn = DbConn::open_memory().expect("open in-memory db");
+        let (window_start, now) = seed_contact_stats_fixture(&conn);
+        let ids = "1,2,3,4,5,6,7,8";
+        let current = fetch_agent_contact_stats(&conn, ids, window_start, now);
+        let legacy = legacy_contact_stats(&conn, ids, window_start, now);
+        assert_eq!(
+            current, legacy,
+            "subquery-free stats diverged from the legacy query"
+        );
+
+        let expected: HashMap<i64, AgentContactStats> = [
+            (1, contact_stats(2, 0)), // auto: everything respected
+            (2, contact_stats(1, 0)), // open
+            (3, contact_stats(2, 1)), // linked 10, self-send; unlinked 11; out-of-window 10 ignored
+            (4, contact_stats(1, 2)), // block_all: self-send respected, others violate
+            (5, contact_stats(1, 1)), // link stored as (5, 11) admits 11 -> 5; 10 unlinked
+            (6, contact_stats(1, 2)), // pending and expired links do not count; future expiry does
+            (7, contact_stats(0, 1)), // rejected link does not count
+            (8, contact_stats(0, 0)), // NULL policy: neither respected nor violated
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(current, expected);
+    }
+
+    #[test]
+    #[ignore = "manual paired real-engine comparison for br-bdo5g; run explicitly"]
+    fn contact_stats_realistic_query_comparison() {
+        let directory = tempfile::tempdir().expect("private comparison directory");
+        let path = directory.path().join("contact-comparison.sqlite3");
+        let conn = DbConn::open_file(path.to_str().expect("UTF-8 comparison path"))
+            .expect("open real file-backed FrankenSQLite");
+        conn.execute_raw("PRAGMA journal_mode=WAL").unwrap();
+        let (window_start, now) = seed_contact_stats_fixture(&conn);
+        conn.execute_raw(
+            "CREATE INDEX idx_message_recipients_agent ON message_recipients(agent_id); \
+             CREATE INDEX idx_message_recipients_agent_message ON message_recipients(agent_id, message_id); \
+             CREATE INDEX idx_messages_created_ts ON messages(created_ts); \
+             BEGIN;",
+        )
+        .unwrap();
+        // Nine doublings retain the original policy mix: 3,584 messages and
+        // 8,704 stored deliveries, including 512 outside the health window.
+        for generation in 0..9 {
+            let offset = 7_i64 << generation;
+            let params = [Value::BigInt(offset), Value::BigInt(offset)];
+            conn.execute_sync(
+                "INSERT INTO messages (id, sender_id, created_ts) \
+                 SELECT id + ?, sender_id, created_ts FROM messages WHERE id <= ?",
+                &params,
+            )
+            .expect("duplicate bounded message generation");
+            conn.execute_sync(
+                "INSERT INTO message_recipients (message_id, agent_id) \
+                 SELECT message_id + ?, agent_id FROM message_recipients WHERE message_id <= ?",
+                &params,
+            )
+            .expect("duplicate bounded delivery generation");
+        }
+        conn.execute_raw("COMMIT").unwrap();
+        let count = |sql: &str| {
+            conn.query_sync(sql, &[])
+                .unwrap()
+                .first()
+                .unwrap()
+                .get_named::<i64>("c")
+                .unwrap()
+        };
+        assert_eq!(count("SELECT COUNT(*) AS c FROM messages"), 3_584);
+        assert_eq!(count("SELECT COUNT(*) AS c FROM message_recipients"), 8_704);
+        let in_window = conn
+            .query_sync(
+                "SELECT COUNT(*) AS c FROM message_recipients mr \
+                 JOIN messages m ON m.id=mr.message_id WHERE m.created_ts >= ?",
+                &[Value::BigInt(window_start)],
+            )
+            .unwrap();
+        assert_eq!(in_window[0].get_named::<i64>("c").unwrap(), 8_192);
+        let expected: HashMap<i64, AgentContactStats> = [
+            (1, contact_stats(1_024, 0)),
+            (2, contact_stats(512, 0)),
+            (3, contact_stats(1_024, 512)),
+            (4, contact_stats(512, 1_024)),
+            (5, contact_stats(512, 512)),
+            (6, contact_stats(512, 1_024)),
+            (7, contact_stats(0, 512)),
+            (8, contact_stats(0, 0)),
+        ]
+        .into_iter()
+        .collect();
+        let ids = "1,2,3,4,5,6,7,8";
+        let current = || {
+            let started = Instant::now();
+            let result =
+                std::hint::black_box(fetch_agent_contact_stats(&conn, ids, window_start, now));
+            let elapsed = started.elapsed().as_nanos();
+            assert_eq!(result, expected, "current real-engine counts");
+            elapsed
+        };
+        let legacy = || {
+            let started = Instant::now();
+            let result = std::hint::black_box(legacy_contact_stats(&conn, ids, window_start, now));
+            let elapsed = started.elapsed().as_nanos();
+            assert_eq!(result, expected, "incumbent real-engine counts");
+            elapsed
+        };
+        for _ in 0..3 {
+            let _ = legacy();
+            let _ = current();
+        }
+        let mut current_ns = [0_u128; 10];
+        let mut legacy_ns = [0_u128; 10];
+        for index in 0..10 {
+            if index % 2 == 0 {
+                legacy_ns[index] = legacy();
+                current_ns[index] = current();
+            } else {
+                current_ns[index] = current();
+                legacy_ns[index] = legacy();
+            }
+        }
+        let summary = |samples: [u128; 10]| {
+            let mut sorted = samples;
+            sorted.sort_unstable();
+            serde_json::json!({
+                "raw_ns": samples,
+                "p50_ns": u128::midpoint(sorted[4], sorted[5]),
+                "p95_ns": sorted[9],
+                "p99_ns": sorted[9],
+            })
+        };
+        eprintln!(
+            "CONTACT_STATS_COMPARISON {}",
+            serde_json::json!({
+                "engine": "FrankenSQLite",
+                "storage": "private file-backed WAL",
+                "in_window_deliveries": 8192,
+                "stored_deliveries": 8704,
+                "messages": 3584,
+                "warmup_pairs": 3,
+                "timed_pairs": 10,
+                "order": "alternating legacy/current and current/legacy",
+                "current": summary(current_ns),
+                "legacy": summary(legacy_ns),
+                "no_claim": "query comparison only; no whole-daemon, GH354, native macOS or release claim",
+            })
+        );
+    }
+
+    fn assert_contact_stats_keep_one_read_snapshot(
+        reader: &impl SyncQuery,
+        writer: &impl SyncQuery,
+    ) {
+        struct PublishBetweenQueries<'a> {
+            reader: &'a dyn SyncQuery,
+            writer: &'a dyn SyncQuery,
+            published: std::cell::Cell<bool>,
+        }
+
+        impl SyncQuery for PublishBetweenQueries<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, SqlError> {
+                let rows = self
+                    .reader
+                    .query_sync(sql, params)
+                    .expect("real contact reader query must succeed");
+                if sql.contains("FROM agent_links al") && !self.published.get() {
+                    // The real writer revokes the link and publishes a delivery
+                    // in one commit after the real reader selected its links.
+                    self.writer
+                        .execute_raw("BEGIN")
+                        .expect("begin real interleaved writer");
+                    self.writer
+                        .execute_raw("DELETE FROM agent_links")
+                        .expect("revoke the real contact link");
+                    self.writer
+                        .execute_raw(
+                            "INSERT INTO messages (id, sender_id, created_ts) VALUES (1, 2, 100)",
+                        )
+                        .expect("publish real interleaved message");
+                    self.writer
+                        .execute_raw(
+                            "INSERT INTO message_recipients (message_id, agent_id) VALUES (1, 1)",
+                        )
+                        .expect("publish real interleaved delivery");
+                    self.writer
+                        .execute_raw("COMMIT")
+                        .expect("commit real interleaved publication");
+                    self.published.set(true);
+                }
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+                self.reader.execute_raw(sql)
+            }
+        }
+
+        reader
+            .execute_raw(
+                "CREATE TABLE agents (id INTEGER PRIMARY KEY, contact_policy TEXT); \
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY, sender_id INTEGER, created_ts INTEGER NOT NULL); \
+                 CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL); \
+                 CREATE TABLE agent_links (id INTEGER PRIMARY KEY, a_agent_id INTEGER, b_agent_id INTEGER, status TEXT, expires_ts INTEGER); \
+                 INSERT INTO agents VALUES (1, 'contacts_only'), (2, 'auto'); \
+                 INSERT INTO agent_links VALUES (1, 2, 1, 'approved', 0);",
+            )
+            .expect("seed real contact snapshot fixture");
+        let interleaved = PublishBetweenQueries {
+            reader,
+            writer,
+            published: std::cell::Cell::new(false),
+        };
+        let before = fetch_agent_contact_stats(&interleaved, "1", 0, 1_000);
+        assert!(interleaved.published.get(), "the real writer must commit");
+        assert!(
+            before.is_empty(),
+            "the earlier snapshot has no delivery; mixing old links with the new delivery invents a respected message: {before:?}"
+        );
+        assert_eq!(
+            fetch_agent_contact_stats(&interleaved, "1", 0, 1_000),
+            std::iter::once((1, contact_stats(0, 1))).collect(),
+            "after releasing the read snapshot, the revoked-link delivery must be a violation"
+        );
+        reader.execute_raw("PRAGMA query_only=ON").unwrap();
+        assert_eq!(
+            fetch_agent_contact_stats(reader, "1", 0, 1_000),
+            std::iter::once((1, contact_stats(0, 1))).collect(),
+            "query-only callers must still receive the real contact counts"
+        );
+        reader.execute_raw("PRAGMA query_only=OFF").unwrap();
+        reader.execute_raw("BEGIN").unwrap();
+        reader
+            .execute_raw(
+                "INSERT INTO messages VALUES (2, 1, 100); \
+                 INSERT INTO message_recipients VALUES (2, 1);",
+            )
+            .unwrap();
+        assert_eq!(
+            fetch_agent_contact_stats(reader, "1", 0, 1_000),
+            std::iter::once((1, contact_stats(1, 1))).collect(),
+            "the caller's own uncommitted delivery stays visible"
+        );
+        let published_rows = writer
+            .query_sync("SELECT COUNT(*) AS c FROM messages", &[])
+            .unwrap();
+        assert_eq!(
+            published_rows[0].get_named::<i64>("c").unwrap(),
+            1,
+            "contact reads must not commit their caller's transaction"
+        );
+        reader.execute_raw("ROLLBACK").unwrap();
+        assert_eq!(
+            fetch_agent_contact_stats(reader, "1", 0, 1_000),
+            std::iter::once((1, contact_stats(0, 1))).collect()
+        );
+    }
+
+    #[test]
+    fn contact_stats_keep_one_read_snapshot_during_real_franken_commit() {
+        let directory = tempfile::tempdir().expect("private database directory");
+        let path = directory.path().join("contact-snapshot.sqlite3");
+        let path = path.to_str().expect("UTF-8 database path");
+        let reader = DbConn::open_file(path).expect("open real Franken reader");
+        reader.execute_raw("PRAGMA journal_mode=WAL").unwrap();
+        let writer = DbConn::open_file(path).expect("open real Franken writer");
+        assert_contact_stats_keep_one_read_snapshot(&reader, &writer);
+    }
+
+    #[test]
+    fn contact_stats_keep_one_read_snapshot_during_real_canonical_commit() {
+        let directory = tempfile::tempdir().expect("private database directory");
+        let path = directory.path().join("contact-snapshot.sqlite3");
+        let path = path.to_str().expect("UTF-8 database path");
+        let reader = mcp_agent_mail_db::CanonicalDbConn::open_file(path)
+            .expect("open real canonical reader");
+        reader.execute_raw("PRAGMA journal_mode=WAL").unwrap();
+        let writer = mcp_agent_mail_db::CanonicalDbConn::open_file(path)
+            .expect("open real canonical writer");
+        assert_contact_stats_keep_one_read_snapshot(&reader, &writer);
+    }
+
+    #[test]
+    fn classify_contact_policy_rows_treats_null_sender_like_sql() {
+        let links: HashSet<(i64, i64)> = [(10, 3), (3, 10)].into_iter().collect();
+        assert_eq!(
+            classify_contact_policy_rows(Some("auto"), None, 3, &links),
+            (true, false)
+        );
+        assert_eq!(
+            classify_contact_policy_rows(Some("contacts_only"), None, 3, &links),
+            (false, false)
+        );
+        assert_eq!(
+            classify_contact_policy_rows(Some("block_all"), None, 3, &links),
+            (false, false)
+        );
+        assert_eq!(
+            classify_contact_policy_rows(Some("contacts_only"), Some(10), 3, &links),
+            (true, false)
+        );
+        assert_eq!(
+            classify_contact_policy_rows(Some("Contacts_Only"), Some(11), 3, &links),
+            (false, false),
+            "policy comparison is exact, like SQLite's BINARY collation"
+        );
+    }
+
+    #[test]
+    fn contact_policy_rows_sql_has_no_subquery() {
+        let sql = contact_policy_rows_sql("1,2", 0);
+        assert!(!sql.contains("EXISTS"), "{sql}");
+        assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
+    }
+
+    // GH#354: the clock is injected, but database/version probes and the
+    // lifecycle-filtered projections use the actual file-backed engine.
+    fn retired_poller_fixture() -> (tempfile::TempDir, PollerConnectionState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("retired-poller.sqlite3");
+        let sqlite_path = path.to_string_lossy().into_owned();
+        let conn = DbConn::open_file(&sqlite_path).expect("open database");
+        create_empty_mail_schema(&conn);
+        conn.execute_sync("ALTER TABLE agents ADD COLUMN retired_at INTEGER", &[])
+            .expect("add retirement column");
+        conn.execute_sync(
+            "CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY, deregistered_at INTEGER NOT NULL)",
+            &[],
+        )
+        .expect("create lifecycle ledger");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'quiet', '/quiet', 1)",
+            &[],
+        )
+        .expect("insert project");
+        conn.execute_sync(
+            "INSERT INTO agents (id, project_id, name, program, last_active_ts, retired_at) VALUES (1, 1, 'BlueLake', 'test', 1, 2), (2, 1, 'GreenStone', 'test', 1, NULL)",
+            &[],
+        )
+        .expect("insert retired and deregistered agents");
+        conn.execute_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (2, 2)",
+            &[],
+        )
+        .expect("deregister second agent");
+        (
+            dir,
+            PollerConnectionState {
+                conn,
+                primary_sqlite_path: sqlite_path.clone(),
+                sqlite_path,
+                _snapshot_dir: None,
+                last_data_version: None,
+                last_reservation_snapshot_gap_refresh_micros: 0,
+                last_full_snapshot_micros: 0,
+                last_decision_refresh_micros: 0,
+            },
+        )
+    }
+
+    fn require_snapshot_update(update: Option<DbPollSnapshotUpdate>) -> DbStatSnapshot {
+        match update {
+            Some(DbPollSnapshotUpdate::Snapshot(snapshot)) => snapshot,
+            _ => panic!("expected updated snapshot data"),
+        }
+    }
+
+    #[test]
+    fn gh354_retired_only_mailbox_does_not_repeat_full_projection_each_poll() {
+        let (_dir, mut state) = retired_poller_fixture();
+        let start = now_micros();
+        let mut previous = DbStatSnapshot::default();
+        let mut full_refreshes = Vec::new();
+        for second in 0_i64..=120 {
+            let now = start + second * 1_000_000;
+            match fetch_db_stats_with_clock(&mut state, &previous, || now) {
+                Some(DbPollSnapshotUpdate::Snapshot(snapshot)) => {
+                    full_refreshes.push(second);
+                    assert_eq!(snapshot.agents, 2, "do not hide historical identities");
+                    assert!(
+                        snapshot.agents_list.is_empty(),
+                        "do not resurrect retired identities"
+                    );
+                    assert_eq!(snapshot.projects, 1);
+                    previous = snapshot;
+                }
+                Some(DbPollSnapshotUpdate::TimestampOnly(timestamp)) => {
+                    assert_eq!(timestamp, now);
+                    previous.timestamp_micros = timestamp;
+                }
+                None => panic!("healthy mailbox lost its observable state"),
+            }
+        }
+        assert_eq!(full_refreshes, [0, 30, 60, 90, 120]);
+        let rows = state
+            .conn
+            .query_sync("SELECT COUNT(*) AS n FROM agents", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 2);
+    }
+
+    #[test]
+    fn gh354_slow_detail_projection_keeps_a_completion_based_pause() {
+        let (_dir, mut state) = retired_poller_fixture();
+        let start = now_micros();
+        let completed = start + 120_000_000;
+        let mut ticks = [start, completed].into_iter();
+        let previous = require_snapshot_update(fetch_db_stats_with_clock(
+            &mut state,
+            &DbStatSnapshot::default(),
+            || ticks.next().expect("unexpected clock read"),
+        ));
+        assert!(ticks.next().is_none());
+        assert_eq!(state.last_full_snapshot_micros, completed);
+        for now in [completed, completed + 1, completed + 29_999_999] {
+            assert!(matches!(
+                fetch_db_stats_with_clock(&mut state, &previous, || now),
+                Some(DbPollSnapshotUpdate::TimestampOnly(_)),
+            ));
+        }
+        let next = completed + 30_000_000;
+        let refreshed =
+            require_snapshot_update(fetch_db_stats_with_clock(&mut state, &previous, || next));
+        assert_eq!(refreshed.agents, 2);
+        assert_eq!(refreshed.agents_list.len(), 0);
+    }
+
+    #[test]
+    fn gh354_first_snapshot_and_recovered_version_bypass_detail_retry_pause() {
+        let (_dir, mut state) = retired_poller_fixture();
+        let now = now_micros();
+        state.last_full_snapshot_micros = now;
+        let previous = require_snapshot_update(fetch_db_stats_with_clock(
+            &mut state,
+            &DbStatSnapshot::default(),
+            || now,
+        ));
+        assert_eq!(previous.agents, 2);
+        // Simulate loss of the prior version observation, not the next probe.
+        // The actual engine still owns its version-availability behavior.
+        let available_version = query_data_version(&state.conn, Some(&state.sqlite_path));
+        state.last_data_version = None;
+        let update = fetch_db_stats_with_clock(&mut state, &previous, || now + 1);
+        if available_version.is_some() {
+            assert!(matches!(update, Some(DbPollSnapshotUpdate::Snapshot(_))));
+        } else {
+            assert!(matches!(
+                update,
+                Some(DbPollSnapshotUpdate::TimestampOnly(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn gh354_new_agent_becomes_visible_without_waiting_for_an_unrelated_gap_retry() {
+        mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
+            let (_dir, mut state) = retired_poller_fixture();
+            let now = now_micros();
+            let previous = require_snapshot_update(fetch_db_stats_with_clock(
+                &mut state,
+                &DbStatSnapshot::default(),
+                || now,
+            ));
+            let before_version = state.last_data_version;
+            let writer = DbConn::open_file(&state.sqlite_path).expect("open independent writer");
+            writer.execute_sync(
+                "INSERT INTO agents (id, project_id, name, program, last_active_ts) VALUES (3, 1, 'RedFox', 'test', 3)",
+                &[],
+            )
+            .expect("register visible agent");
+            let after_version = query_data_version(&state.conn, Some(&state.sqlite_path));
+            let changed_version = matches!(
+                (before_version, after_version),
+                (Some(a), Some(b)) if a != b
+            );
+            // Without an engine change notification the existing 30s fallback
+            // remains the freshness contract; do not claim event-driven reads.
+            let observed_at = if changed_version {
+                now + 1
+            } else {
+                now + 30_000_000
+            };
+            let refreshed =
+                require_snapshot_update(fetch_db_stats_with_clock(&mut state, &previous, || {
+                    observed_at
+                }));
+            assert_eq!(refreshed.agents, 3);
+            assert_eq!(refreshed.agents_list.len(), 1);
+            assert_eq!(refreshed.agents_list[0].name, "RedFox");
+            assert!(matches!(
+                fetch_db_stats_with_clock(&mut state, &refreshed, || observed_at + 1),
+                Some(DbPollSnapshotUpdate::TimestampOnly(_)),
+            ));
+        });
+    }
+
+    #[test]
+    fn gh354_detail_gap_cooldown_does_not_block_reservation_expiry() {
+        let (_dir, mut state) = retired_poller_fixture();
+        let now = now_micros();
+        let mut previous = require_snapshot_update(fetch_db_stats_with_clock(
+            &mut state,
+            &DbStatSnapshot::default(),
+            || now,
+        ));
+        state.conn.execute_sync(
+            "INSERT INTO file_reservations (id, project_id, agent_id, path_pattern, \"exclusive\", created_ts, expires_ts) VALUES (1, 1, 1, 'src/**', 1, 1, 2)",
+            &[],
+        )
+        .unwrap();
+        state.last_data_version = query_data_version(&state.conn, Some(&state.sqlite_path));
+        previous.file_reservations = 1;
+        previous.projects_list[0].reservation_count = 1;
+        previous.reservation_snapshots = vec![ReservationSnapshot {
+            id: 1,
+            project_slug: "quiet".into(),
+            agent_name: "BlueLake".into(),
+            path_pattern: "src/**".into(),
+            exclusive: true,
+            granted_ts: 1,
+            expires_ts: 2,
+            released_ts: None,
+        }];
+        let refreshed =
+            require_snapshot_update(fetch_db_stats_with_clock(&mut state, &previous, || now + 1));
+        assert_eq!(refreshed.file_reservations, 0);
+        assert_eq!(refreshed.projects_list[0].reservation_count, 0);
+        assert_eq!(refreshed.reservation_snapshots.len(), 0);
+        assert_eq!(refreshed.agents, 2);
+        assert_eq!(refreshed.agents_list.len(), 0);
+        let rows = state
+            .conn
+            .query_sync("SELECT id FROM file_reservations", &[])
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "observability must not delete the expired lease"
+        );
+    }
+
+    #[test]
+    fn gh354_full_snapshot_retry_clock_boundaries_are_safe() {
+        let start = 1_000_000;
+        assert!(projection_refresh_due(start, 0));
+        assert!(!projection_refresh_due(start, start));
+        assert!(!projection_refresh_due(start + 29_999_999, start));
+        assert!(projection_refresh_due(start + 30_000_000, start));
+        assert!(projection_refresh_due(start - 1, start));
+        assert!(projection_refresh_due(i64::MAX, 1));
+        assert!(projection_refresh_due(i64::MIN, i64::MAX));
     }
 }

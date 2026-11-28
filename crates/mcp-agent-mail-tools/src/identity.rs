@@ -17,10 +17,12 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 use crate::messaging::try_dispatch_archive_write;
+#[cfg(test)]
+use crate::tool_util::get_db_pool;
 use crate::tool_util::{
     db_error_to_mcp_error, db_outcome_to_mcp_result, get_authoritative_live_db_pool,
-    get_coalescer_bypass_read_db_pool, get_db_pool, get_read_db_pool, legacy_tool_error,
-    resolve_existing_project, resolve_project,
+    get_coalescer_bypass_read_db_pool, get_db_pool_for_request, get_read_db_pool,
+    legacy_tool_error, resolve_existing_project, resolve_project,
 };
 
 /// Classify a [`mcp_agent_mail_db::DbError`] as retryable at the tool layer
@@ -561,6 +563,59 @@ fn coalescer_latency_health_level(
     }
 }
 
+/// Unfinished acquisitions are evidence that completed-wait histograms cannot
+/// provide. A partial observation cannot establish that all observed locks are
+/// healthy, but a known stalled waiter remains red even when other evidence is
+/// missing. This does not diagnose a deadlock or attribute any particular call.
+fn lock_wait_health_verdict(
+    snapshot: &mcp_agent_mail_core::lock_order::LockActivitySnapshot,
+) -> HealthVerdict {
+    use mcp_agent_mail_core::HealthLevel;
+    use mcp_agent_mail_core::lock_order::LOCK_WAIT_STALL_THRESHOLD;
+
+    let stalled = snapshot
+        .locks
+        .iter()
+        .filter(|lock| snapshot.available && lock.is_stalled(LOCK_WAIT_STALL_THRESHOLD))
+        .count();
+    let complete = snapshot.is_complete();
+    let level = if stalled > 0 {
+        HealthLevel::Red
+    } else if complete {
+        HealthLevel::Green
+    } else {
+        HealthLevel::Yellow
+    };
+    let detail = if stalled > 0 {
+        let names = snapshot
+            .locks
+            .iter()
+            .filter(|lock| lock.is_stalled(LOCK_WAIT_STALL_THRESHOLD))
+            .take(4)
+            .map(|lock| format!("{}#{}", lock.lock_name, lock.instance_id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{stalled} instrumented lock(s) have an observed waiter blocked for at least {} s: {names}; inspect lock_activity holders and waiters; coverage_complete={complete}; this is not a deadlock proof",
+            LOCK_WAIT_STALL_THRESHOLD.as_secs(),
+        )
+    } else if complete {
+        format!(
+            "no instrumented lock waiter observed at or above {} s; uninstrumented engine and filesystem waits are outside this observation",
+            LOCK_WAIT_STALL_THRESHOLD.as_secs(),
+        )
+    } else {
+        format!(
+            "lock observation incomplete: available={}, busy_instances={}, omitted_active_instances={}, registrations_dropped={}; no clean lock-wait verdict established; inspect lock_activity for retained evidence",
+            snapshot.available,
+            snapshot.busy_instances,
+            snapshot.omitted_active_instances,
+            snapshot.registrations_dropped,
+        )
+    };
+    HealthVerdict::new(level, true, detail)
+}
+
 /// Build the `health_check` retention block (GH#210).
 ///
 /// Read-only: enumerates the same recovery-debris / direct-backup / staging
@@ -597,6 +652,11 @@ fn health_check_retention_block(
         Some((policy, now_us)),
     )
     .map_err(|error| format!("inspecting retention footprint: {error}"))?;
+    let staging = mcp_agent_mail_db::recovery_retention::staging::assess_automatic_backup_staging(
+        database_path,
+        stats.proactive_backup_staging,
+    )
+    .map_err(|error| format!("automatic backup staging assessment unavailable: {error}"))?;
     let reclaimable_attention = stats.reclaimable_attention(config.doctor_retention_alert_bytes);
     let resident_attention = stats.resident_attention(config.doctor_retention_alert_bytes);
     Ok(Some(RetentionHealthResponse {
@@ -611,6 +671,7 @@ fn health_check_retention_block(
         live_database_bytes: stats.live_database_bytes,
         reclaimable_attention,
         resident_attention,
+        automatic_backup_staging: Some(BackupStagingHealthResponse::from_assessment(staging)),
     }))
 }
 
@@ -634,10 +695,24 @@ fn retention_health_verdict(
             "in-memory mailbox has no filesystem retention footprint",
         ),
         Ok(Some(retention)) => {
-            let attention = retention.resident_attention || retention.reclaimable_attention;
+            let staging = retention.automatic_backup_staging.as_ref();
+            let staging_refusal = staging.and_then(|assessment| assessment.refusal.as_deref());
+            let attention = retention.resident_attention
+                || retention.reclaimable_attention
+                || staging_refusal.is_some()
+                || staging.is_none();
             let live_database = retention
                 .live_database_bytes
                 .map_or_else(|| "unavailable".to_string(), |bytes| bytes.to_string());
+            let next_step = match staging_refusal {
+                Some(reason) => format!(
+                    "automatic backups refused: {reason}; {}",
+                    mcp_agent_mail_db::recovery_retention::staging::STAGING_REMEDIATION
+                ),
+                None if staging.is_none() => "automatic backup staging assessment unavailable; request a fresh health check before treating backups as available".to_string(),
+                None if attention => "inspect `am doctor health` and `am doctor reclaim --dry-run`; consolidation preserves evidence and does not free disk space; this is not database corruption".to_string(),
+                None => "staging budget permits an attempt; retention is below the configured alert thresholds, or byte alerts are disabled".to_string(),
+            };
             HealthVerdict::new(
                 if attention {
                     HealthLevel::Yellow
@@ -646,17 +721,17 @@ fn retention_health_verdict(
                 },
                 false,
                 format!(
-                    "resident_bytes={} live_database_bytes={} reclaimable_bytes={} resident_attention={} reclaimable_attention={}; {}",
+                    "resident_bytes={} live_database_bytes={} reclaimable_bytes={} resident_attention={} reclaimable_attention={} retained_staging_artifacts={}; {}",
                     retention.resident_bytes,
                     live_database,
                     retention.reclaimable_bytes,
                     retention.resident_attention,
                     retention.reclaimable_attention,
-                    if attention {
-                        "inspect `am doctor health` and `am doctor reclaim --dry-run`; consolidation preserves evidence and does not free disk space; this is not database corruption"
-                    } else {
-                        "retention is below the configured alert thresholds, or alerts are disabled"
-                    }
+                    staging.map_or_else(
+                        || "unavailable".to_string(),
+                        |assessment| assessment.retained_artifacts.to_string()
+                    ),
+                    next_step,
                 ),
             )
         }
@@ -680,6 +755,11 @@ const HEALTH_CHECK_REQUIRED_TABLES: &[&str] =
 pub struct SemanticReadinessResponse {
     pub status: String,
     pub detail: String,
+    /// Observed excess of SQLite messages over canonical archive messages.
+    /// This is an inventory count, not proof of which message IDs are missing.
+    /// Absent when parity was skipped or the inventory could not be inspected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_message_gap: Option<u64>,
 }
 
 /// One independent health verdict (br-bvq1x.3.1 / C1).
@@ -863,6 +943,304 @@ fn probe_doctor_readiness(config: &Config) -> Result<(), String> {
     }
 }
 
+const fn archive_writes_pending(lag: &mcp_agent_mail_storage::ArchiveLagSnapshot) -> bool {
+    lag.backlog_depth > 0
+        || lag.coalescer_pending > 0
+        || lag.wbq_depth > 0
+        || lag.wbq_inflight_oldest_age_us > 0
+        || lag.wbq_inflight_execution_us > 0
+        || lag.oldest_unmaterialized_us > 0
+}
+
+const MAX_ARCHIVE_GAP_OBSERVATIONS: usize = 64;
+const MAX_ARCHIVE_GAP_GENERATION_BYTES: usize = 256;
+const ARCHIVE_GAP_CRITICAL_AGE: std::time::Duration = std::time::Duration::from_mins(30);
+
+#[derive(Debug, PartialEq, Eq)]
+struct ArchiveGapMailbox {
+    database_url: String,
+    storage_root: PathBuf,
+}
+
+impl ArchiveGapMailbox {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            database_url: config.database_url.clone(),
+            storage_root: config.storage_root.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveGapGeneration {
+    token: String,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+#[derive(Debug)]
+struct ArchiveGapProbe {
+    generation: ArchiveGapGeneration,
+    observed_at: std::time::Instant,
+}
+
+#[derive(Debug)]
+struct ArchiveGapObservation {
+    mailbox: ArchiveGapMailbox,
+    generation: ArchiveGapGeneration,
+    gap: u64,
+    since: std::time::Instant,
+    last_observed: std::time::Instant,
+    queue_unknown: bool,
+}
+
+/// Bounded observational state only: eviction forgets an age, never mailbox
+/// data or a recovery authority. A generation token must come from the same
+/// read-only statement that supplied the inventory, and is never seeded here.
+#[derive(Debug, Default)]
+struct ArchiveGapTracker {
+    observations: std::collections::VecDeque<ArchiveGapObservation>,
+}
+
+impl ArchiveGapTracker {
+    fn observe(
+        &mut self,
+        mailbox: ArchiveGapMailbox,
+        generation: Option<&ArchiveGapGeneration>,
+        gap: Option<u64>,
+        archive_pending: bool,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let previous = self
+            .observations
+            .iter()
+            .position(|observation| observation.mailbox == mailbox)
+            .and_then(|index| self.observations.remove(index));
+        let generation = generation.filter(|generation| {
+            !generation.token.trim().is_empty()
+                && generation.token.len() <= MAX_ARCHIVE_GAP_GENERATION_BYTES
+        })?;
+        let gap = gap.filter(|gap| *gap > 0)?;
+        if archive_pending {
+            return None;
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|previous| now < previous.last_observed)
+        {
+            // A slower, older probe must not restart the clock in the past:
+            // that would manufacture a critical age on the next fresh probe.
+            return None;
+        }
+        let since = previous
+            .filter(|previous| previous.generation == *generation && gap >= previous.gap)
+            .map_or(now, |previous| {
+                if previous.queue_unknown {
+                    let confirmed_age = previous
+                        .last_observed
+                        .saturating_duration_since(previous.since);
+                    now.checked_sub(confirmed_age).unwrap_or(now)
+                } else {
+                    previous.since
+                }
+            });
+        let age = now.saturating_duration_since(since);
+        if self.observations.len() >= MAX_ARCHIVE_GAP_OBSERVATIONS {
+            let _ = self.observations.pop_front();
+        }
+        self.observations.push_back(ArchiveGapObservation {
+            mailbox,
+            generation: generation.clone(),
+            gap,
+            since,
+            last_observed: now,
+            queue_unknown: false,
+        });
+        Some(age)
+    }
+
+    fn observe_unknown_queue(
+        &mut self,
+        mailbox: &ArchiveGapMailbox,
+        generation: Option<&ArchiveGapGeneration>,
+        gap: Option<u64>,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let index = self
+            .observations
+            .iter()
+            .position(|previous| previous.mailbox == *mailbox)?;
+        let previous = self.observations.get_mut(index)?;
+        let age = previous
+            .last_observed
+            .saturating_duration_since(previous.since);
+        if now < previous.last_observed {
+            return Some(age);
+        }
+        // Freeze the last confirmed age, including when source evidence is
+        // missing. Neither repeated unknowns nor resumption may age this gap.
+        previous.since = now.checked_sub(age).unwrap_or(now);
+        previous.last_observed = now;
+        previous.queue_unknown = true;
+        let Some((generation, gap)) = generation.zip(gap) else {
+            return Some(age);
+        };
+        if generation != &previous.generation || gap == 0 || gap < previous.gap {
+            // Actual source replacement or inventory progress can clear the
+            // earlier failure; a busy queue alone cannot.
+            self.observations.remove(index);
+            return None;
+        }
+        previous.gap = gap;
+        Some(age)
+    }
+}
+
+fn observe_idle_archive_gap(
+    config: &Config,
+    probe: Option<&ArchiveGapProbe>,
+    semantic: &SemanticReadinessResponse,
+    archive_pending: Option<bool>,
+) -> Option<std::time::Duration> {
+    static TRACKER: std::sync::OnceLock<std::sync::Mutex<ArchiveGapTracker>> =
+        std::sync::OnceLock::new();
+    let tracker = TRACKER.get_or_init(|| std::sync::Mutex::new(ArchiveGapTracker::default()));
+    let mut observations = tracker.lock().unwrap_or_else(|poisoned| {
+        let mut observations = poisoned.into_inner();
+        // A partially updated observation must never supply a critical age.
+        observations.observations.clear();
+        tracker.clear_poison();
+        observations
+    });
+    let mailbox = ArchiveGapMailbox::from_config(config);
+    let generation = probe.map(|probe| &probe.generation);
+    let now = probe.map_or_else(std::time::Instant::now, |probe| probe.observed_at);
+    match archive_pending {
+        Some(pending) => observations.observe(
+            mailbox,
+            generation,
+            semantic.archive_message_gap,
+            pending,
+            now,
+        ),
+        None => observations.observe_unknown_queue(
+            &mailbox,
+            generation,
+            semantic.archive_message_gap,
+            now,
+        ),
+    }
+}
+
+fn apply_idle_archive_gap_health(
+    semantic: &mut SemanticReadinessResponse,
+    verdicts: &mut HealthVerdicts,
+    archive_pending: bool,
+    idle_gap_age: Option<std::time::Duration>,
+) {
+    use mcp_agent_mail_core::HealthLevel::{Red, Yellow};
+
+    if archive_pending || semantic.archive_message_gap.is_none_or(|gap| gap == 0) {
+        return;
+    }
+    let persistent = idle_gap_age.is_some_and(|age| age >= ARCHIVE_GAP_CRITICAL_AGE);
+    let level = if persistent || verdicts.archive_db_parity.level() == Red {
+        Red
+    } else {
+        Yellow
+    };
+    let observation = idle_gap_age.map_or_else(
+        || "idle gap age is unavailable without a verified database generation".to_string(),
+        |age| {
+            format!(
+                "idle inventory gap has not decreased across observations for {} ms{}",
+                age.as_millis(),
+                if persistent {
+                    "; persistent archive convergence failure (30-minute bound)"
+                } else {
+                    ""
+                }
+            )
+        },
+    );
+    let detail = format!("{}; {observation}", verdicts.archive_db_parity.detail);
+    verdicts.archive_db_parity = HealthVerdict::new(level, true, detail.clone());
+    // Apply after decomposition: an archive gap must not be misclassified as
+    // a database connectivity failure merely because readiness is degraded.
+    // Preserve an existing stronger failure and its diagnostic. If the gap
+    // escalates a prior warning, retain that warning's reason as well.
+    if verdicts.semantic_readiness.level() < level {
+        let detail = if semantic.status == "ok" {
+            detail
+        } else {
+            format!("{}; {detail}", semantic.detail)
+        };
+        verdicts.semantic_readiness = HealthVerdict::new(level, false, detail.clone());
+        semantic.status = if level == Red { "fail" } else { "warn" }.to_string();
+        semantic.detail = detail;
+    }
+}
+
+fn archive_parity_health_verdict(
+    semantic: &SemanticReadinessResponse,
+    kind: SemanticVerdictKind,
+    archive_drain_stall: Option<&str>,
+    archive_pending: bool,
+) -> HealthVerdict {
+    use mcp_agent_mail_core::HealthLevel::{Green, Red, Yellow};
+
+    if kind == SemanticVerdictKind::ArchiveParity {
+        HealthVerdict::new(Red, true, semantic.detail.clone())
+    } else if let Some(stall) = archive_drain_stall {
+        // br-kp1in.23: write-behind lag is tolerable only while it converges.
+        // A drain that completes nothing leaves every queued write without an
+        // archive copy indefinitely, so parity is broken, not lagging.
+        HealthVerdict::new(
+            Red,
+            true,
+            format!(
+                "archive write-behind drain stalled ({stall}); queued archive writes will not \
+                 land until the drain recovers ({})",
+                semantic.detail
+            ),
+        )
+    } else if let Some(gap) = semantic.archive_message_gap.filter(|gap| *gap > 0)
+        && !archive_pending
+    {
+        // Inventory and queue observations are not atomic: a writer can finish
+        // between the probes. Report unverified convergence, not corruption.
+        // A later aligned inventory clears the observation. The generation-
+        // scoped tracker separately escalates a persistent nonshrinking gap.
+        HealthVerdict::new(
+            Yellow,
+            true,
+            format!(
+                "sqlite inventory exceeds the canonical archive by {gap} message(s) with no \
+                 pending archive writes observed; convergence is unverified; inspect message \
+                 reconciliation before archive-only recovery ({})",
+                semantic.detail
+            ),
+        )
+    } else {
+        // Never assert bare alignment: the git archive legitimately trails the
+        // live SQLite index under write-behind flush, so a green parity verdict
+        // must DISCLOSE the actual inventory (carried in the semantic readiness
+        // detail) instead of claiming "aligned" over counts an operator can see
+        // disagree (bead hfdt-p311n). Green stays correct for within-tolerance
+        // write-behind drift; it just no longer hides it behind a false claim.
+        HealthVerdict::new(
+            Green,
+            true,
+            format!(
+                "git archive/sqlite index within write-behind tolerance ({})",
+                semantic.detail
+            ),
+        )
+    }
+}
+
 fn archive_drain_stall_detail(
     lag: &mcp_agent_mail_storage::ArchiveLagSnapshot,
     critical_us: u64,
@@ -890,6 +1268,35 @@ fn archive_drain_stall_detail(
         })
 }
 
+fn apply_archive_sample_unavailable(
+    verdicts: &mut HealthVerdicts,
+    lock: &str,
+    last_confirmed_idle_gap_age: Option<std::time::Duration>,
+) {
+    use mcp_agent_mail_core::HealthLevel::{Red, Yellow};
+
+    let floor = if last_confirmed_idle_gap_age.is_some_and(|age| age >= ARCHIVE_GAP_CRITICAL_AGE) {
+        Red
+    } else {
+        Yellow
+    };
+    let level = verdicts.archive_db_parity.level().max(floor);
+    let prior_gap = last_confirmed_idle_gap_age.map_or_else(String::new, |age| {
+        format!(
+            "; last confirmed idle inventory gap age {} ms (paused while queue evidence is unavailable)",
+            age.as_millis()
+        )
+    });
+    verdicts.archive_db_parity = HealthVerdict::new(
+        level,
+        true,
+        format!(
+            "{}; archive lag sample unavailable at {lock}; queue convergence is unverified{prior_gap}",
+            verdicts.archive_db_parity.detail
+        ),
+    );
+}
+
 /// Decompose the bundled health signals into independent verdicts
 /// (br-bvq1x.3.1 / C1). The strict roll-up over the critical verdicts is what
 /// prevents a green top-level result from coexisting with a broken write or
@@ -900,6 +1307,7 @@ fn compute_health_verdicts(
     semantic: &SemanticReadinessResponse,
     integrity: &mcp_agent_mail_db::IntegrityMetrics,
     archive_drain_stall: Option<&str>,
+    archive_pending: bool,
 ) -> HealthVerdicts {
     use mcp_agent_mail_core::HealthLevel::{Green, Red, Yellow};
     let kind = classify_semantic_failure(&semantic.status, &semantic.detail);
@@ -934,37 +1342,8 @@ fn compute_health_verdicts(
         HealthVerdict::new(Green, true, "write path schema present and writable")
     };
 
-    let archive_db_parity = if kind == SemanticVerdictKind::ArchiveParity {
-        HealthVerdict::new(Red, true, semantic.detail.clone())
-    } else if let Some(stall) = archive_drain_stall {
-        // br-kp1in.23: write-behind lag is tolerable only while it converges.
-        // A drain that completes nothing leaves every queued write without an
-        // archive copy indefinitely, so parity is broken, not lagging.
-        HealthVerdict::new(
-            Red,
-            true,
-            format!(
-                "archive write-behind drain stalled ({stall}); queued archive writes will not \
-                 land until the drain recovers ({})",
-                semantic.detail
-            ),
-        )
-    } else {
-        // Never assert bare alignment: the git archive legitimately trails the
-        // live SQLite index under write-behind flush, so a green parity verdict
-        // must DISCLOSE the actual inventory (carried in the semantic readiness
-        // detail) instead of claiming "aligned" over counts an operator can see
-        // disagree (bead hfdt-p311n). Green stays correct for within-tolerance
-        // write-behind drift; it just no longer hides it behind a false claim.
-        HealthVerdict::new(
-            Green,
-            true,
-            format!(
-                "git archive/sqlite index within write-behind tolerance ({})",
-                semantic.detail
-            ),
-        )
-    };
+    let archive_db_parity =
+        archive_parity_health_verdict(semantic, kind, archive_drain_stall, archive_pending);
 
     let transport_health = match probe_transport_decode() {
         Ok(()) => HealthVerdict::new(Green, true, "JSON-RPC decode path functional"),
@@ -1154,10 +1533,15 @@ fn semantic_readiness_response(
     SemanticReadinessResponse {
         status: status.to_string(),
         detail: detail.into(),
+        archive_message_gap: None,
     }
 }
 
-fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse {
+fn health_check_semantic_readiness(
+    config: &Config,
+    observed_generation: &mut Option<ArchiveGapProbe>,
+) -> SemanticReadinessResponse {
+    *observed_generation = None;
     let sqlite_path = match resolve_health_check_sqlite_path(&config.database_url) {
         Ok(path) => path,
         Err(error) => return semantic_readiness_response("fail", error),
@@ -1194,6 +1578,8 @@ fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse
         );
     }
 
+    #[cfg(unix)]
+    let source_identity_before = std::fs::metadata(&sqlite_path).ok();
     let conn = match open_health_check_sync_db_connection(&sqlite_path) {
         Ok(conn) => conn,
         Err(error) => {
@@ -1249,25 +1635,33 @@ fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse
         );
     }
 
-    let archive = mcp_agent_mail_db::scan_archive_message_inventory(&config.storage_root);
-    if archive.projects == 0 && archive.agents == 0 && archive.unique_message_ids == 0 {
-        return semantic_readiness_response(
-            "ok",
-            format!(
-                "No canonical archive content found under {}",
-                config.storage_root.join("projects").display()
-            ),
-        );
-    }
-
-    let rows = match conn.query_sync(
-        "SELECT \
+    let archive = crate::tool_util::read_archive_inventory(&config.storage_root);
+    let inventory_sql = "SELECT \
             (SELECT COUNT(*) FROM projects) AS project_count, \
             (SELECT COUNT(*) FROM agents) AS agent_count, \
             (SELECT COUNT(*) FROM messages) AS message_count, \
-            COALESCE((SELECT MAX(id) FROM messages), 0) AS max_id",
-        &[],
-    ) {
+            COALESCE((SELECT MAX(id) FROM messages), 0) AS max_id";
+    // Counts and generation must share one statement snapshot: a later
+    // autocommit identity read could attach an older gap to a recovered DB.
+    // Legacy/unreadable identity remains unknown and never seeds a token.
+    let observed_at = std::time::Instant::now();
+    let inventory = if cfg!(unix) && present.contains("db_identity") {
+        let with_generation = conn.query_sync(
+            &format!(
+                "{inventory_sql}, \
+                 (SELECT generation_id FROM db_identity WHERE singleton = 0) AS generation_id"
+            ),
+            &[],
+        );
+        if with_generation.is_ok() {
+            with_generation
+        } else {
+            conn.query_sync(inventory_sql, &[])
+        }
+    } else {
+        conn.query_sync(inventory_sql, &[])
+    };
+    let rows = match inventory {
         Ok(rows) => rows,
         Err(error) => {
             return semantic_readiness_response(
@@ -1366,7 +1760,7 @@ fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse
              writes that never landed; compare queues.archive_lag)"
         )
     };
-    semantic_readiness_response(
+    let mut readiness = semantic_readiness_response(
         "ok",
         format!(
             "{alignment}: archive projects={}, agents={}, messages={}, db projects={}, agents={}, messages={}",
@@ -1377,7 +1771,32 @@ fn health_check_semantic_readiness(config: &Config) -> SemanticReadinessResponse
             db_agent_count,
             db_message_count
         ),
-    )
+    );
+    readiness.archive_message_gap = Some(db_ahead_by);
+    // Metadata-only checks discard ages across a restored inode even when a
+    // backup retains the same logical token. No additional live DB is opened.
+    #[cfg(unix)]
+    if let Ok(token) = row.get_named::<String>("generation_id") {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Some(before), Ok(after)) = (source_identity_before, std::fs::metadata(&sqlite_path))
+            && before.dev() == after.dev()
+            && before.ino() == after.ino()
+        {
+            *observed_generation = Some(ArchiveGapProbe {
+                generation: ArchiveGapGeneration {
+                    token,
+                    device: after.dev(),
+                    inode: after.ino(),
+                },
+                observed_at,
+            });
+        }
+    }
+    // Other platforms keep the immediate warning without inventing a
+    // persistence age until a source-bound physical identity is available.
+    #[cfg(not(unix))]
+    let _ = observed_at;
+    readiness
 }
 
 /// Try to write an agent profile to the git archive. Failures are logged
@@ -1402,9 +1821,12 @@ pub(crate) fn try_write_agent_profile(
 }
 
 /// Serialize the durable, non-secret portion of an agent profile for the Git
-/// archive. Keeping lifecycle fields in the profile makes reconstruction
-/// preserve routing state without ever archiving the registration token.
-pub(crate) fn agent_archive_profile_json(
+/// archive.
+///
+/// Keeping lifecycle fields in the profile makes reconstruction preserve
+/// routing state without ever archiving the registration token.
+#[must_use]
+pub fn agent_archive_profile_json(
     agent: &mcp_agent_mail_db::AgentRow,
     deregistered_at: Option<i64>,
 ) -> serde_json::Value {
@@ -1486,6 +1908,10 @@ pub struct HealthCheckResponse {
     /// `not_observed` before the first pooled write connection opened.
     #[serde(default)]
     pub sqlite_autocommit_write_mode: String,
+    /// MVCC and write-contention conflict/retry telemetry, including per-minute
+    /// rolling rates (br-kp1in.16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mvcc_retries: Option<mcp_agent_mail_db::MvccRetryMetrics>,
     pub semantic_readiness: SemanticReadinessResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool_utilization: Option<PoolUtilizationResponse>,
@@ -1493,6 +1919,10 @@ pub struct HealthCheckResponse {
     /// gauges are idle so a blocking-dispatch stall is never hidden behind an
     /// all-zero pool utilization report.
     pub timeout_diagnostics: TimeoutDiagnosticsResponse,
+    /// Bounded live holders and unfinished waiters from the serving process.
+    /// Missing/partial observations never certify the absence of blocked work.
+    #[serde(default)]
+    pub lock_activity: mcp_agent_mail_core::lock_order::LockActivitySnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queues: Option<QueuesHealthResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1503,6 +1933,13 @@ pub struct HealthCheckResponse {
     pub retention: Option<RetentionHealthResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegrityHealthResponse>,
+    /// Read-only lexical index evidence from this daemon's admitted mailbox.
+    /// Diagnostic clients must not open another pool to reconstruct this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical_backfill: Option<mcp_agent_mail_db::search_service::LexicalBackfillHealth>,
+    /// Circuit state belongs to the serving process, not its diagnostic client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breakers: Option<mcp_agent_mail_db::DbHealthStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_indexing: Option<mcp_agent_mail_db::search_service::SemanticIndexingHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1515,7 +1952,7 @@ pub struct HealthCheckResponse {
     pub verdicts: HealthVerdicts,
     /// Names of the verdicts that are not green, worst-first, so consumers can
     /// point directly at the failing subsystem.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing_verdicts: Vec<String>,
     /// Every input that can raise `health_level` beyond the verdict roll-up
     /// (GH#300): the roll-up itself, live pressure, archive materialization
@@ -1564,12 +2001,22 @@ fn descriptor_health_detail(
         .utilization_pct
         .map_or_else(String::new, |p| format!(" ({p}%)"));
     let floor = growth.map_or_else(
-        || "floor not rising".to_string(),
+        || "no current descriptor floor growth estimate".to_string(),
         |growth| {
-            format!(
+            let mut detail = format!(
                 "floor rose in every window {:?} (+{}/h): possible descriptor leak",
                 growth.floors, growth.per_hour
-            )
+            );
+            if let Some(seconds) =
+                growth.projected_exhaustion_seconds(descriptors.open_fds, descriptors.soft_limit)
+            {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    detail,
+                    "; estimated soft-limit exhaustion in {seconds}s if observed growth continues"
+                );
+            }
+            detail
         },
     );
     format!("{open} open of soft limit {soft}{pct}; {floor}")
@@ -1611,6 +2058,10 @@ pub struct IntegrityHealthResponse {
     pub last_full_check_outcome: mcp_agent_mail_db::IntegrityCheckOutcome,
     pub checks_total: u64,
     pub failures_total: u64,
+    /// Current failures, separate from the lifetime tally.
+    pub failures_since_last_ok: u64,
+    /// Accepted never-written orphan pages, retained as a space advisory.
+    pub never_written_orphan_pages: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1630,7 +2081,7 @@ pub struct DiskHealthResponse {
     pub warning_threshold_mb: u64,
     pub critical_threshold_mb: u64,
     pub fatal_threshold_mb: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
 
@@ -1669,6 +2120,39 @@ pub struct RetentionHealthResponse {
     /// protected backups and stage copies; it is not reclamation authority.
     #[serde(default)]
     pub resident_attention: bool,
+    /// The same count and projected-byte policy the automatic exporter uses.
+    /// An observed refusal degrades health even when byte alerts are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_backup_staging: Option<BackupStagingHealthResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupStagingHealthResponse {
+    pub retained_artifacts: usize,
+    pub retained_bytes: u64,
+    pub projected_bytes: u64,
+    pub artifact_limit: usize,
+    pub byte_limit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+impl BackupStagingHealthResponse {
+    fn from_assessment(
+        assessment: mcp_agent_mail_db::recovery_retention::staging::AutomaticBackupStagingAssessment,
+    ) -> Self {
+        Self {
+            retained_artifacts: assessment.inventory.artifacts(),
+            retained_bytes: assessment.inventory.bytes,
+            projected_bytes: assessment.projected_bytes,
+            artifact_limit: mcp_agent_mail_db::recovery_retention::staging::MAX_RETAINED_STAGES,
+            byte_limit: assessment.byte_limit,
+            refusal: assessment
+                .check_budget()
+                .err()
+                .map(|error| error.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1733,20 +2217,22 @@ pub struct QueuesHealthResponse {
 /// the depth of the durable retry backlog and commit coalescer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveLagHealthResponse {
+    /// Queue mutex that could not be sampled; null means the sample is complete.
+    pub unavailable_lock: Option<String>,
     /// Ops in the durable retry backlog (WBQ-unavailable fallback path).
-    pub backlog_depth: u64,
+    pub backlog_depth: Option<u64>,
     /// Age of the oldest op in the retry backlog, milliseconds.
-    pub backlog_oldest_age_ms: u64,
+    pub backlog_oldest_age_ms: Option<u64>,
     /// Enqueued-but-not-committed requests in the commit coalescer.
     pub coalescer_pending: u64,
     /// Age of the oldest uncommitted coalescer request, milliseconds.
-    pub coalescer_oldest_age_ms: u64,
+    pub coalescer_oldest_age_ms: Option<u64>,
     /// Longest interval without a committed request among repositories with
     /// queued or in-flight coalescer work, milliseconds.
     #[serde(default)]
-    pub coalescer_since_progress_ms: u64,
+    pub coalescer_since_progress_ms: Option<u64>,
     /// Age of the oldest unmaterialized archive write overall, milliseconds.
-    pub oldest_unmaterialized_ms: u64,
+    pub oldest_unmaterialized_ms: Option<u64>,
     /// Lifetime totals for the retry backlog.
     pub backlog_enqueued_total: u64,
     pub backlog_drained_total: u64,
@@ -1778,6 +2264,41 @@ pub struct ArchiveLagHealthResponse {
     /// drain is stuck, not merely behind.
     #[serde(default)]
     pub drain_stalled: bool,
+}
+
+impl ArchiveLagHealthResponse {
+    fn from_sample(
+        lag: &mcp_agent_mail_storage::ArchiveLagSnapshot,
+        unavailable_lock: Option<&str>,
+        warn_us: u64,
+        critical_us: u64,
+    ) -> Self {
+        let complete = unavailable_lock.is_none();
+        Self {
+            unavailable_lock: unavailable_lock.map(str::to_string),
+            backlog_depth: complete.then_some(lag.backlog_depth),
+            backlog_oldest_age_ms: complete.then(|| us_to_ms_ceil(lag.backlog_oldest_age_us)),
+            coalescer_pending: lag.coalescer_pending,
+            coalescer_oldest_age_ms: complete.then(|| us_to_ms_ceil(lag.coalescer_oldest_age_us)),
+            coalescer_since_progress_ms: complete
+                .then(|| us_to_ms_ceil(lag.coalescer_since_progress_us)),
+            oldest_unmaterialized_ms: complete.then(|| us_to_ms_ceil(lag.oldest_unmaterialized_us)),
+            backlog_enqueued_total: lag.enqueued_total,
+            backlog_drained_total: lag.drained_total,
+            backlog_dropped_total: lag.dropped_total,
+            backlog_ephemeral_total: lag.ephemeral_total,
+            warn_threshold_ms: warn_us.div_ceil(1_000),
+            critical_threshold_ms: critical_us.div_ceil(1_000),
+            warning: !complete
+                || lag.oldest_unmaterialized_us >= warn_us
+                || lag.ephemeral_total > 0,
+            wbq_depth: lag.wbq_depth,
+            wbq_inflight_oldest_age_ms: us_to_ms_ceil(lag.wbq_inflight_oldest_age_us),
+            wbq_inflight_execution_ms: us_to_ms_ceil(lag.wbq_inflight_execution_us),
+            wbq_since_progress_ms: us_to_ms_ceil(lag.wbq_since_progress_us),
+            drain_stalled: archive_drain_stall_detail(lag, critical_us).is_some(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2083,6 +2604,10 @@ pub struct WhoisResponse {
     #[serde(flatten)]
     pub agent: AgentResponse,
     pub recent_commits: Vec<CommitInfo>,
+    /// Present when history enrichment exhausted its budget; older matching
+    /// commits may exist even if the returned list is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_commits_truncated: Option<bool>,
 }
 
 /// Git commit information
@@ -2103,7 +2628,8 @@ pub struct CommitInfo {
 #[allow(clippy::too_many_lines)]
 pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     let config = &Config::get();
-    let mut semantic_readiness = health_check_semantic_readiness(config);
+    let mut observed_generation = None;
+    let mut semantic_readiness = health_check_semantic_readiness(config, &mut observed_generation);
     let pool = if semantic_readiness.status == "fail" {
         None
     } else {
@@ -2121,10 +2647,15 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             }
         }
     };
-    // Ensure background workers are running so health_check reports stable
-    // queue capacity/soft-cap values even before the first write/commit.
-    mcp_agent_mail_storage::wbq_start();
-    let _ = mcp_agent_mail_storage::get_commit_coalescer();
+    // Storage startup and write callers own worker lifecycle. A health probe
+    // must not wait behind shutdown/restart admission or restart those workers.
+    let disk_sample = if config.disk_space_monitor_enabled {
+        Some(mcp_agent_mail_core::disk::sample_and_record(config))
+    } else {
+        None
+    };
+    // Include the disk sample in the same observation used for pressure
+    // classification, reported queue gauges, and the pressure explanation.
     let metrics = mcp_agent_mail_core::global_metrics().snapshot();
     let timeout_diagnostics = mcp_agent_mail_core::metrics::timeout_diagnostics_snapshot(
         mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS.saturating_mul(1_000),
@@ -2133,12 +2664,6 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         metrics.storage.commit_queue_latency_us.p99,
         config.health_commit_coalescer_p99_degraded_ms,
     );
-    let disk_sample = if config.disk_space_monitor_enabled {
-        Some(mcp_agent_mail_core::disk::sample_and_record(config))
-    } else {
-        None
-    };
-
     let now_us = u64::try_from(mcp_agent_mail_db::now_micros()).unwrap_or(0);
     let over_80_for_s = if metrics.db.pool_over_80_since_us == 0 {
         0
@@ -2152,7 +2677,11 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // tool replies are decoupled from git-archive materialization, so this is the
     // eventual-consistency window operators watch. Bounds degrade health_level so a
     // stuck archive can never read fully green (acceptance criterion (b)).
-    let archive_lag = mcp_agent_mail_storage::archive_lag_snapshot();
+    let (archive_lag, unavailable_archive_lock) =
+        match mcp_agent_mail_storage::try_archive_lag_snapshot() {
+            Ok(sample) => (sample, None),
+            Err(unavailable) => (unavailable.lower_bound, Some(unavailable.unavailable_lock)),
+        };
     let archive_lag_warn_us = mcp_agent_mail_storage::archive_lag_warn_threshold_us();
     let archive_lag_critical_us = mcp_agent_mail_storage::archive_lag_critical_threshold_us();
     let archive_lag_oldest_us = archive_lag.oldest_unmaterialized_us;
@@ -2162,25 +2691,54 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     let archive_drain_stall = archive_drain_stall_detail(&archive_lag, archive_lag_critical_us);
     let archive_drain_stalled = archive_drain_stall.is_some();
 
-    // Refresh the cached health level (pressure-derived) from live metrics.
-    let (pressure_level, _changed) = mcp_agent_mail_core::refresh_health_level();
+    // br-kp1in.44: an idle pool must not hide memory-driven red. Classify,
+    // cache and explain one observation rather than taking another snapshot.
+    let pressure_signals = mcp_agent_mail_core::HealthSignals::from_snapshot(&metrics, now_us);
+    let (pressure_level, _changed) =
+        mcp_agent_mail_core::backpressure::refresh_health_level_from_snapshot(&metrics, now_us);
 
     // C1 (br-bvq1x.3.1): decompose health into independent verdicts and roll up
     // strictly, so a green top-level can never coexist with a broken critical
     // subsystem (db/write/transport).
     let recovery = build_recovery_status(config);
     let integrity_metrics = mcp_agent_mail_db::integrity_metrics();
-    let verdicts = compute_health_verdicts(
+    // Unknown queues cannot prove an idle gap. Pause its age and retain the
+    // last confirmed failure rather than treating an unavailable sample as
+    // evidence of either new persistence or recovery.
+    let queue_unknown = unavailable_archive_lock.is_some();
+    let archive_pending = archive_writes_pending(&archive_lag);
+    let idle_gap_age = observe_idle_archive_gap(
+        config,
+        observed_generation.as_ref(),
+        &semantic_readiness,
+        (!queue_unknown).then_some(archive_pending),
+    );
+    let mut verdicts = compute_health_verdicts(
         config,
         pool.is_some(),
         &semantic_readiness,
         &integrity_metrics,
         archive_drain_stall.as_deref(),
+        archive_pending || queue_unknown,
     );
-    let critical_red = verdicts.rollup_level() == mcp_agent_mail_core::HealthLevel::Red;
+    apply_idle_archive_gap_health(
+        &mut semantic_readiness,
+        &mut verdicts,
+        archive_pending || queue_unknown,
+        idle_gap_age,
+    );
+    if let Some(lock) = unavailable_archive_lock {
+        apply_archive_sample_unavailable(&mut verdicts, lock, idle_gap_age);
+    }
+    let lock_activity = mcp_agent_mail_core::lock_order::lock_activity_snapshot();
+    let lock_wait_verdict = lock_wait_health_verdict(&lock_activity);
+    let critical_red = verdicts.rollup_level() == mcp_agent_mail_core::HealthLevel::Red
+        || lock_wait_verdict.level() == mcp_agent_mail_core::HealthLevel::Red;
     // The top-level level can never be greener than the weakest critical
     // verdict (or the live pressure level).
-    let mut effective_level = pressure_level.max(verdicts.rollup_level());
+    let mut effective_level = pressure_level
+        .max(verdicts.rollup_level())
+        .max(lock_wait_verdict.level());
     // GH#166: a deleted/replaced executable owning the mailbox locks blocks direct
     // reservation/recovery paths even while mail still flows through the stale
     // process. Never report fully green readiness in that state (status stays
@@ -2194,7 +2752,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // stalled drain is not converging and is already red in archive_db_parity.
     if archive_lag_oldest_us >= archive_lag_critical_us {
         effective_level = effective_level.max(mcp_agent_mail_core::HealthLevel::Red);
-    } else if archive_lag_oldest_us >= archive_lag_warn_us {
+    } else if unavailable_archive_lock.is_some() || archive_lag_oldest_us >= archive_lag_warn_us {
         effective_level = effective_level.max(mcp_agent_mail_core::HealthLevel::Yellow);
     }
     // A coalescer can have an empty queue now while its tail latency is already
@@ -2221,7 +2779,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // nondeterministic aggregation.
     let archive_lag_level = if archive_lag_oldest_us >= archive_lag_critical_us {
         mcp_agent_mail_core::HealthLevel::Red
-    } else if archive_lag_oldest_us >= archive_lag_warn_us {
+    } else if unavailable_archive_lock.is_some() || archive_lag_oldest_us >= archive_lag_warn_us {
         mcp_agent_mail_core::HealthLevel::Yellow
     } else {
         mcp_agent_mail_core::HealthLevel::Green
@@ -2239,13 +2797,18 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         HealthLevelContributor {
             name: "pressure".to_string(),
             level: pressure_level.to_string(),
-            detail: "live pool/queue pressure level".to_string(),
+            detail: pressure_signals.pressure_detail(&metrics.system, config),
         },
         HealthLevelContributor {
             name: "archive_lag".to_string(),
             level: archive_lag_level.to_string(),
             detail: format!(
-                "oldest unmaterialized archive op {} ms (warn {} ms, critical {} ms); wbq depth {}, in-flight batch executing {} ms, no completed op for {} ms; coalescer pending {}, no committed request for {} ms{}",
+                "{}confirmed lag lower bound: {} ms (warn {} ms, critical {} ms); \
+                 wbq depth {}, in-flight batch executing {} ms, no completed op for {} ms; \
+                 coalescer pending {}, confirmed progress-gap lower bound {} ms{}",
+                unavailable_archive_lock.map_or_else(String::new, |lock| {
+                    format!("archive sample unavailable at {lock}; ")
+                }),
                 archive_lag_oldest_us / 1_000,
                 archive_lag_warn_us / 1_000,
                 archive_lag_critical_us / 1_000,
@@ -2280,6 +2843,11 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             level: retention_verdict.status,
             detail: retention_verdict.detail,
         },
+        HealthLevelContributor {
+            name: "lock_waits".to_string(),
+            level: lock_wait_verdict.status,
+            detail: lock_wait_verdict.detail,
+        },
     ];
     if recovery.as_ref().is_some_and(|r| r.executable_deleted) {
         health_level_contributors.push(HealthLevelContributor {
@@ -2308,6 +2876,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                 None => "not_observed",
             }
             .to_string(),
+        mvcc_retries: Some(mcp_agent_mail_db::mvcc_retry_metrics()),
         semantic_readiness,
         pool_utilization: pool.as_ref().map(|_| PoolUtilizationResponse {
             active: metrics.db.pool_active_connections,
@@ -2326,7 +2895,19 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             &timeout_diagnostics,
             config.health_commit_coalescer_p99_degraded_ms,
         ),
+        lock_activity,
         queues: Some({
+            // Before lazy worker initialization these gauges are zero. Report
+            // the configured limits without starting workers or rewriting the
+            // observation; retain actual nonzero running-worker limits.
+            let wbq_capacity = match metrics.storage.wbq_capacity {
+                0 => u64::try_from(config.wbq_channel_capacity).unwrap_or(u64::MAX),
+                observed => observed,
+            };
+            let commit_soft_cap = match metrics.storage.commit_soft_cap {
+                0 => mcp_agent_mail_storage::COMMIT_COALESCER_SOFT_CAP,
+                observed => observed,
+            };
             let wbq_over_80_for_s = if metrics.storage.wbq_over_80_since_us == 0 {
                 0
             } else {
@@ -2334,8 +2915,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     .saturating_sub(metrics.storage.wbq_over_80_since_us)
                     .saturating_div(1_000_000)
             };
-            let wbq_utilization_pct =
-                percentage_clamped(metrics.storage.wbq_depth, metrics.storage.wbq_capacity);
+            let wbq_utilization_pct = percentage_clamped(metrics.storage.wbq_depth, wbq_capacity);
 
             let commit_over_80_for_s = if metrics.storage.commit_over_80_since_us == 0 {
                 0
@@ -2344,15 +2924,13 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     .saturating_sub(metrics.storage.commit_over_80_since_us)
                     .saturating_div(1_000_000)
             };
-            let commit_utilization_pct = percentage_clamped(
-                metrics.storage.commit_pending_requests,
-                metrics.storage.commit_soft_cap,
-            );
+            let commit_utilization_pct =
+                percentage_clamped(metrics.storage.commit_pending_requests, commit_soft_cap);
 
             QueuesHealthResponse {
                 wbq: WbqQueueHealthResponse {
                     depth: metrics.storage.wbq_depth,
-                    capacity: metrics.storage.wbq_capacity,
+                    capacity: wbq_capacity,
                     utilization_pct: wbq_utilization_pct,
                     peak_depth: metrics.storage.wbq_peak_depth,
                     enqueued_total: metrics.storage.wbq_enqueued_total,
@@ -2367,7 +2945,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                 },
                 commit_coalescer: CommitCoalescerHealthResponse {
                     pending_requests: metrics.storage.commit_pending_requests,
-                    soft_cap: metrics.storage.commit_soft_cap,
+                    soft_cap: commit_soft_cap,
                     utilization_pct: commit_utilization_pct,
                     peak_pending_requests: metrics.storage.commit_peak_pending_requests,
                     enqueued_total: metrics.storage.commit_enqueued_total,
@@ -2384,33 +2962,12 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     warning: commit_over_80_for_s >= 300
                         || coalescer_latency_level != mcp_agent_mail_core::HealthLevel::Green,
                 },
-                archive_lag: ArchiveLagHealthResponse {
-                    backlog_depth: archive_lag.backlog_depth,
-                    backlog_oldest_age_ms: us_to_ms_ceil(archive_lag.backlog_oldest_age_us),
-                    coalescer_pending: archive_lag.coalescer_pending,
-                    coalescer_oldest_age_ms: us_to_ms_ceil(archive_lag.coalescer_oldest_age_us),
-                    coalescer_since_progress_ms: us_to_ms_ceil(
-                        archive_lag.coalescer_since_progress_us,
-                    ),
-                    oldest_unmaterialized_ms: us_to_ms_ceil(archive_lag_oldest_us),
-                    backlog_enqueued_total: archive_lag.enqueued_total,
-                    backlog_drained_total: archive_lag.drained_total,
-                    backlog_dropped_total: archive_lag.dropped_total,
-                    backlog_ephemeral_total: archive_lag.ephemeral_total,
-                    warn_threshold_ms: archive_lag_warn_us.div_ceil(1_000),
-                    critical_threshold_ms: archive_lag_critical_us.div_ceil(1_000),
-                    // br-ack-fast: a lagging archive OR any op that could not be
-                    // durably journaled (ephemeral) warrants operator attention.
-                    warning: archive_lag_oldest_us >= archive_lag_warn_us
-                        || archive_lag.ephemeral_total > 0,
-                    wbq_depth: archive_lag.wbq_depth,
-                    wbq_inflight_oldest_age_ms: us_to_ms_ceil(
-                        archive_lag.wbq_inflight_oldest_age_us,
-                    ),
-                    wbq_inflight_execution_ms: us_to_ms_ceil(archive_lag.wbq_inflight_execution_us),
-                    wbq_since_progress_ms: us_to_ms_ceil(archive_lag.wbq_since_progress_us),
-                    drain_stalled: archive_drain_stalled,
-                },
+                archive_lag: ArchiveLagHealthResponse::from_sample(
+                    &archive_lag,
+                    unavailable_archive_lock,
+                    archive_lag_warn_us,
+                    archive_lag_critical_us,
+                ),
             }
         }),
         disk: disk_sample.as_ref().map(|s| DiskHealthResponse {
@@ -2441,7 +2998,13 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             last_full_check_outcome: integrity_metrics.last_full_check_outcome,
             checks_total: integrity_metrics.checks_total,
             failures_total: integrity_metrics.failures_total,
+            failures_since_last_ok: integrity_metrics.failures_since_last_ok,
+            never_written_orphan_pages: integrity_metrics.never_written_orphan_pages,
         }),
+        lexical_backfill: pool
+            .as_ref()
+            .map(mcp_agent_mail_db::search_service::lexical_backfill_health),
+        circuit_breakers: Some(mcp_agent_mail_db::db_health_status()),
         semantic_indexing: mcp_agent_mail_db::search_service::semantic_indexing_health(),
         two_tier_indexing: mcp_agent_mail_db::search_service::two_tier_indexing_health(),
         recovery,
@@ -2492,7 +3055,7 @@ Check that all parameters have valid values."
     let base_config = Config::get();
     let config = maybe_reroute_ephemeral_storage(&base_config, &human_key).unwrap_or(base_config);
     let config = &config;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     // Log identity_mode if provided (future: resolve project identity via git remotes, etc.)
     if let Some(mode) = identity_mode {
@@ -2565,7 +3128,7 @@ Check that all parameters have valid values."
     reason = "MCP tool signatures mirror the public JSON-RPC schema"
 )]
 #[tool(
-    description = "Create or update an agent identity within a project and persist its profile to Git.\n\nWhen to use\n-----------\n- At the start of a coding session by any automated agent.\n- To update an existing agent's program/model/task metadata and bump last_active.\n\nSemantics\n---------\n- If `name` is omitted, a random adjective+noun name is auto-generated.\n- Reusing the same `name` updates the profile (program/model/task) and\n  refreshes `last_active_ts`.\n- A `profile.json` file is written under `agents/<Name>/` in the project archive.\n\nCRITICAL: Agent Naming Rules\n-----------------------------\n- Agent names MUST be randomly generated adjective+noun combinations\n- Examples: \"GreenLake\", \"BlueDog\", \"RedStone\", \"PurpleBear\"\n- Names should be unique, easy to remember, and NOT descriptive\n- INVALID examples: \"BackendHarmonizer\", \"DatabaseMigrator\", \"UIRefactorer\"\n- The whole point: names should be memorable identifiers, not role descriptions\n- Best practice: Omit the `name` parameter to auto-generate a valid name\n\nParameters\n----------\nproject_key : str\n    The same human key you passed to `ensure_project` (or equivalent identifier).\nprogram : str\n    The agent program (e.g., \"codex-cli\", \"claude-code\").\nmodel : str\n    The underlying model (e.g., \"gpt5-codex\", \"opus-4.1\").\nname : Optional[str]\n    MUST be a valid adjective+noun combination if provided (e.g., \"BlueLake\").\n    If omitted, a random valid name is auto-generated (RECOMMENDED).\n    Names are unique per project; passing the same name updates the profile.\ntask_description : str\n    Short description of current focus (shows up in directory listings).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nRegister with auto-generated name (RECOMMENDED):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"task_description\":\"Auth refactor\"\n}}}\n```\n\nRegister with explicit valid name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"4\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\",\"name\":\"BlueLake\",\"task_description\":\"Navbar redesign\"\n}}}\n```\n\nPitfalls\n--------\n- Names MUST match the adjective+noun format or an error will be raised\n- Names are case-insensitive unique. If you see \"already in use\", pick another or omit `name`.\n- Use the same `project_key` consistently across cooperating agents.\n\nOptional cryptographic proof gate\n---------------------------------\nBy default registration is self-asserted (no proof needed). When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof` (a JSON\nstring binding identity, project_key, program, model, capability scope, issued_at,\nexpires_at, and a nonce, signed by a configured trust-anchor Ed25519 key). When the gate\nis enabled, registration fails closed (no agent is created) if the proof is missing,\nmalformed, untrusted, expired, replayed, or does not match the requested identity/scope."
+    description = "Create or update an agent identity within a project and persist its profile to Git.\n\nWhen to use\n-----------\n- At the start of a coding session by any automated agent.\n- To update an existing agent's program/model/task metadata and bump last_active.\n\nSemantics\n---------\n- If `name` is omitted, a random adjective+noun name is auto-generated.\n- Reusing the same `name` updates the profile (program/model/task) and\n  refreshes `last_active_ts`.\n- A `profile.json` file is written under `agents/<Name>/` in the project archive.\n\nAgent Naming Rules\n------------------\n- Omit `name` for a random adjective+noun name such as \"GreenLake\" or \"BlueDog\".\n- Explicit names may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; use the canonical name returned by registration.\n\nParameters\n----------\nproject_key : str\n    The same human key you passed to `ensure_project` (or equivalent identifier).\nprogram : str\n    The agent program (e.g., \"codex-cli\", \"claude-code\").\nmodel : str\n    The underlying model (e.g., \"gpt5-codex\", \"opus-4.1\").\nname : Optional[str]\n    An adjective+noun name (e.g., \"BlueLake\") or a safe task identifier (e.g., \"app-x-refactor\").\n    If omitted, a random adjective+noun name is auto-generated.\n    Names are unique per project; passing the same name updates the profile.\ntask_description : str\n    Short description of current focus (shows up in directory listings).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nRegister with auto-generated name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"task_description\":\"Auth refactor\"\n}}}\n```\n\nRegister with explicit task name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"4\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\",\"name\":\"app-x-refactor\",\"task_description\":\"Navbar redesign\"\n}}}\n```\n\nPitfalls\n--------\n- Unsafe or reserved names are rejected before an identity is created.\n- Names are case-insensitive unique. If you see \"already in use\", pick another or omit `name`.\n- Use the same `project_key` consistently across cooperating agents.\n\nOptional cryptographic proof gate\n---------------------------------\nBy default registration is self-asserted (no proof needed). When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof` (a JSON\nstring binding identity, project_key, program, model, capability scope, issued_at,\nexpires_at, and a nonce, signed by a configured trust-anchor Ed25519 key). When the gate\nis enabled, registration fails closed (no agent is created) if the proof is missing,\nmalformed, untrusted, expired, replayed, or does not match the requested identity/scope."
 )]
 pub async fn register_agent(
     ctx: &McpContext,
@@ -2659,7 +3222,7 @@ pub(crate) async fn register_agent_with_token_policy(
         ));
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
@@ -2686,7 +3249,7 @@ pub(crate) async fn register_agent_with_token_policy(
                     (
                         "INVALID_AGENT_NAME",
                         format!(
-                            "Invalid agent name format: '{n}'. Agent names MUST be randomly generated adjective+noun combinations (e.g., 'GreenLake', 'BlueDog'), NOT descriptive names. Omit the 'name' parameter to auto-generate a valid name."
+                            "Invalid agent name format: '{n}'. Use an adjective+noun name (e.g., 'GreenLake') or a safe task identifier (e.g., 'app-x-refactor', 'worker_42'). Task identifiers must start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters). Reserved identities, template placeholders, '..', trailing dots and device names are not allowed. Omit the 'name' parameter to auto-generate a valid name."
                         ),
                     )
                 });
@@ -2775,22 +3338,92 @@ Check that all parameters have valid values."
     }
 
     let mut row = if let Some(agent_name) = explicit_name {
-        // Explicit name: documented upsert/idempotent-re-registration
-        // semantics (refresh program/model/task, bump last_active_ts).
-        db_outcome_to_mcp_result(
-            register_agent_db_with_retry(
-                ctx,
+        // Under session-bound identity, "absent" from the preflight cannot
+        // authorize a later upsert: another session may create the same name
+        // between the SELECT and UPDATE. Claim a genuinely fresh row first.
+        // If the unique constraint says another writer won, resolve that row
+        // and authorize it before any profile/token mutation.
+        if crate::session_identity::enabled() && existing_before.is_none() {
+            match mcp_agent_mail_db::queries::create_agent(
+                ctx.cx(),
                 &pool,
                 project_id,
                 &agent_name,
                 &program,
                 &model,
                 task_description.as_deref(),
-                &policy,
-                reaper_exempt,
+                Some(&policy),
             )
-            .await,
-        )?
+            .await
+            {
+                Outcome::Ok(created) if reaper_exempt != Some(true) => created,
+                Outcome::Ok(_) => db_outcome_to_mcp_result(
+                    register_agent_db_with_retry(
+                        ctx,
+                        &pool,
+                        project_id,
+                        &agent_name,
+                        &program,
+                        &model,
+                        task_description.as_deref(),
+                        &policy,
+                        reaper_exempt,
+                    )
+                    .await,
+                )?,
+                Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
+                    let raced = db_outcome_to_mcp_result(
+                        mcp_agent_mail_db::queries::get_agent(
+                            ctx.cx(),
+                            &pool,
+                            project_id,
+                            &agent_name,
+                        )
+                        .await,
+                    )?;
+                    crate::session_identity::authorize_actor(ctx, &raced, false, "re-register")?;
+                    db_outcome_to_mcp_result(
+                        register_agent_db_with_retry(
+                            ctx,
+                            &pool,
+                            project_id,
+                            &agent_name,
+                            &program,
+                            &model,
+                            task_description.as_deref(),
+                            &policy,
+                            reaper_exempt,
+                        )
+                        .await,
+                    )?
+                }
+                Outcome::Err(error) => return Err(db_error_to_mcp_error(error)),
+                Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
+                Outcome::Panicked(panic) => {
+                    return Err(McpError::internal_error(format!(
+                        "Internal panic: {}",
+                        panic.message()
+                    )));
+                }
+            }
+        } else {
+            // Explicit name: documented upsert/idempotent-re-registration
+            // semantics (refresh program/model/task, bump last_active_ts).
+            db_outcome_to_mcp_result(
+                register_agent_db_with_retry(
+                    ctx,
+                    &pool,
+                    project_id,
+                    &agent_name,
+                    &program,
+                    &model,
+                    task_description.as_deref(),
+                    &policy,
+                    reaper_exempt,
+                )
+                .await,
+            )?
+        }
     } else {
         // No name given: draw a FRESH name. A random draw that collides with
         // an already-registered agent must redraw, never merge onto that
@@ -2967,7 +3600,7 @@ Check that all parameters have valid values."
 /// - `project_key`: Project human key or slug
 /// - `program`: Agent program
 /// - `model`: Model identifier
-/// - `name_hint`: Optional name hint (must be valid adjective+noun if provided)
+/// - `name_hint`: Optional adjective+noun name or safe explicit task identifier
 /// - `task_description`: Optional current task description
 /// - `attachments_policy`: Optional attachment handling policy
 /// - `pane_id`: Optional tmux pane identifier. HTTP clients should pass the
@@ -2991,7 +3624,7 @@ Check that all parameters have valid values."
     reason = "MCP tool signatures mirror the public JSON-RPC schema"
 )]
 #[tool(
-    description = "Create a new, unique agent identity and persist its profile to Git.\n\nHow this differs from `register_agent`\n--------------------------------------\n- Always creates a new identity with a fresh unique name (never updates an existing one).\n- `name_hint`, if provided, MUST be a valid adjective+noun combination and must be available,\n  otherwise an error is raised. Without a hint, a random adjective+noun name is generated.\n\nCRITICAL: Agent Naming Rules\n-----------------------------\n- Agent names MUST be randomly generated adjective+noun combinations\n- Examples: \"GreenCastle\", \"BlueLake\", \"RedStone\", \"PurpleBear\"\n- Names should be unique, easy to remember, and NOT descriptive\n- INVALID examples: \"BackendHarmonizer\", \"DatabaseMigrator\", \"UIRefactorer\"\n- Best practice: Omit `name_hint` to auto-generate a valid name (RECOMMENDED)\n\nWhen to use\n-----------\n- Spawning a brand new worker agent that should not overwrite an existing profile.\n- Temporary task-specific identities (e.g., short-lived refactor assistants).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nAuto-generate name (RECOMMENDED):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c2\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\"\n}}}\n```\n\nWith valid name hint:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"name_hint\":\"GreenCastle\",\n  \"task_description\":\"DB migration spike\"\n}}}\n```\n\nOptional cryptographic proof gate\n---------------------------------\nSame gate as `register_agent`: by default no proof is needed. When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof`; otherwise\nregistration fails closed.\n\nTranscript-safe creation\n------------------------\n`return_registration_token : bool, default true`. When true (default), the response\nincludes the freshly-minted `registration_token`. When false, the token is omitted from\nthe tool result so transcript-visible MCP sessions can satisfy a \"do not echo secrets\ninto scrollback\" contract, and the response carries `registration_token_returned: false`\ninstead. The token still exists server-side (it is generated and persisted either way).\nWhen the operator enables session-bound identity (`MESSAGING_SESSION_IDENTITY=true`),\nthe new identity is bound to this MCP session (stdio process, or Streamable HTTP\nsession via `Mcp-Session-Id`): the session sends and replies as it with\n`verified_sender: true` and no `sender_token`, also under the fail-closed send profile,\nand cannot act as other agents of the project by naming them. Without that setting a\ncaller that opts out of the token echo sends with `verified_sender: false` unless it\nobtains the token through an operator/admin path, and under the fail-closed send profile\na sender token is mandatory.\n\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c3\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5\",\n  \"return_registration_token\":false\n}}}\n```"
+    description = "Create a new, unique agent identity and persist its profile to Git.\n\nHow this differs from `register_agent`\n--------------------------------------\n- Always creates a new identity with a fresh unique name (never updates an existing one).\n- `name_hint`, if provided, must be a valid adjective+noun name or safe task identifier and must be available,\n  otherwise an error is raised. Without a hint, a random adjective+noun name is generated.\n\nAgent Naming Rules\n------------------\n- Omit `name_hint` for a random adjective+noun name such as \"GreenCastle\" or \"BlueLake\".\n- Explicit hints may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; a differently cased duplicate is still rejected.\n\nWhen to use\n-----------\n- Spawning a brand new worker agent that should not overwrite an existing profile.\n- Temporary task-specific identities (e.g., short-lived refactor assistants).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nAuto-generate name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c2\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\"\n}}}\n```\n\nWith explicit task name hint:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"name_hint\":\"worker_42\",\n  \"task_description\":\"DB migration spike\"\n}}}\n```\n\nOptional cryptographic proof gate\n---------------------------------\nSame gate as `register_agent`: by default no proof is needed. When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof`; otherwise\nregistration fails closed.\n\nTranscript-safe creation\n------------------------\n`return_registration_token : bool, default true`. When true (default), the response\nincludes the freshly-minted `registration_token`. When false, the token is omitted from\nthe tool result so transcript-visible MCP sessions can satisfy a \"do not echo secrets\ninto scrollback\" contract, and the response carries `registration_token_returned: false`\ninstead. The token still exists server-side (it is generated and persisted either way).\nWhen the operator enables session-bound identity (`MESSAGING_SESSION_IDENTITY=true`),\nthe new identity is bound to this MCP session (stdio process, or Streamable HTTP\nsession via `Mcp-Session-Id`): the session sends and replies as it with\n`verified_sender: true` and no `sender_token`, also under the fail-closed send profile,\nand cannot act as other agents of the project by naming them. Without that setting a\ncaller that opts out of the token echo sends with `verified_sender: false` unless it\nobtains the token through an operator/admin path, and under the fail-closed send profile\na sender token is mandatory.\n\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c3\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5\",\n  \"return_registration_token\":false\n}}}\n```"
 )]
 pub async fn create_agent_identity(
     ctx: &McpContext,
@@ -3038,13 +3671,13 @@ pub async fn create_agent_identity(
         ));
     }
 
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
 
     let project = resolve_project(ctx, &pool, &project_key).await?;
     let project_id = project.id.unwrap_or(0);
 
-    // Generate or validate agent name
-    let agent_name = match name_hint {
+    // Validate the hint; without one, a name is drawn at insert time below.
+    let explicit_name = match name_hint {
         Some(hint) => {
             let hint = hint.trim();
             if hint.is_empty() {
@@ -3057,13 +3690,13 @@ pub async fn create_agent_identity(
                 ));
             } else if let Some(normalized) = mcp_agent_mail_core::models::normalize_agent_name(hint)
             {
-                normalized
+                Some(normalized)
             } else {
                 let (err_type, msg) = detect_agent_name_mistake(hint).unwrap_or_else(|| {
                     (
                         "INVALID_AGENT_NAME",
                         format!(
-                            "Invalid agent name format: '{hint}'. Agent names MUST be randomly generated adjective+noun combinations (e.g., 'GreenLake', 'BlueDog'), NOT descriptive names. Omit the 'name' parameter to auto-generate a valid name."
+                            "Invalid agent name format: '{hint}'. Use an adjective+noun name (e.g., 'GreenLake') or a safe task identifier (e.g., 'app-x-refactor', 'worker_42'). Task identifiers must start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters). Reserved identities, template placeholders, '..', trailing dots and device names are not allowed. Omit the 'name_hint' parameter to auto-generate a valid name."
                         ),
                     )
                 });
@@ -3075,7 +3708,7 @@ pub async fn create_agent_identity(
                 ));
             }
         }
-        None => generate_agent_name(),
+        None => None,
     };
 
     // Validate and normalize attachments_policy (case-insensitive, trimmed)
@@ -3097,62 +3730,84 @@ Check that all parameters have valid values."
         ));
     }
 
-    // Optional cryptographic proof gate (off by default). Mirrors the gate on
-    // `register_agent` so this alternate registration entry point cannot be
-    // used to bypass it. No-op when disabled; fail-closed when enabled.
-    crate::proof_gate::enforce(
-        ctx.cx(),
-        &pool,
-        &crate::proof_gate::RegistrationRequest {
-            agent_name: &agent_name,
-            project_key: &project_key,
-            program: &program,
-            model: &model,
-            granted_capabilities: DEFAULT_AGENT_CAPABILITIES,
-            proof: registration_proof.as_deref(),
-        },
-    )
-    .await?;
+    let mut row = if let Some(agent_name) = explicit_name {
+        // Optional cryptographic proof gate (off by default). Mirrors the gate
+        // on `register_agent` so this alternate registration entry point
+        // cannot be used to bypass it. No-op when disabled; fail-closed when
+        // enabled.
+        crate::proof_gate::enforce(
+            ctx.cx(),
+            &pool,
+            &crate::proof_gate::RegistrationRequest {
+                agent_name: &agent_name,
+                project_key: &project_key,
+                program: &program,
+                model: &model,
+                granted_capabilities: DEFAULT_AGENT_CAPABILITIES,
+                proof: registration_proof.as_deref(),
+            },
+        )
+        .await?;
 
-    // Atomic insert-if-absent: eliminates TOCTOU race between a separate
-    // get_agent check and register_agent upsert. Returns Duplicate if the
-    // name was taken between validation and insert.
-    let agent_out = mcp_agent_mail_db::queries::create_agent(
-        ctx.cx(),
-        &pool,
-        project_id,
-        &agent_name,
-        &program,
-        &model,
-        task_description.as_deref(),
-        Some(&policy),
-    )
-    .await;
+        // Atomic insert-if-absent: eliminates TOCTOU race between a separate
+        // get_agent check and register_agent upsert. Returns Duplicate if the
+        // name was taken between validation and insert.
+        let agent_out = mcp_agent_mail_db::queries::create_agent(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &agent_name,
+            &program,
+            &model,
+            task_description.as_deref(),
+            Some(&policy),
+        )
+        .await;
 
-    let mut row = match agent_out {
-        Outcome::Ok(row) => row,
-        Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
-            return Err(legacy_tool_error(
-                "INVALID_ARGUMENT",
-                format!(
-                    "Invalid argument value: Agent name '{agent_name}' already exists in this project. \
+        match agent_out {
+            Outcome::Ok(row) => row,
+            Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
+                return Err(legacy_tool_error(
+                    "INVALID_ARGUMENT",
+                    format!(
+                        "Invalid argument value: Agent name '{agent_name}' already exists in this project. \
 Choose a different name (or omit the name to auto-generate one)."
-                ),
-                true,
-                json!({
-                    "field": "name_hint",
-                    "error_detail": agent_name,
-                }),
-            ));
+                    ),
+                    true,
+                    json!({
+                        "field": "name_hint",
+                        "error_detail": agent_name,
+                    }),
+                ));
+            }
+            Outcome::Err(other) => return Err(db_error_to_mcp_error(other)),
+            Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
+            Outcome::Panicked(p) => {
+                return Err(McpError::internal_error(format!(
+                    "Internal panic: {}",
+                    p.message()
+                )));
+            }
         }
-        Outcome::Err(other) => return Err(db_error_to_mcp_error(other)),
-        Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
-        Outcome::Panicked(p) => {
-            return Err(McpError::internal_error(format!(
-                "Internal panic: {}",
-                p.message()
-            )));
-        }
+    } else {
+        // No hint: draw a fresh name and redraw on collision, as
+        // `register_agent` does (GH#213); the proof gate runs per candidate
+        // inside. A random draw that hits an existing agent is not the
+        // caller's mistake and must not fail the call.
+        claim_fresh_auto_named_agent(
+            ctx,
+            &pool,
+            &project_key,
+            project_id,
+            &program,
+            &model,
+            task_description.as_deref(),
+            &policy,
+            registration_proof.as_deref(),
+            generate_agent_name(),
+            generate_agent_name,
+        )
+        .await?
     };
     enqueue_agent_semantic_index(&row);
 
@@ -3308,7 +3963,7 @@ pub async fn retire_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3382,7 +4037,7 @@ pub async fn unretire_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3443,7 +4098,7 @@ pub async fn deregister_agent(
 ) -> McpResult<String> {
     let tmux_socket_path = validated_tmux_socket_path(tmux_socket_path.as_deref())?;
     let transport = validated_call_transport(call_transport.as_deref())?;
-    let pool = get_db_pool()?;
+    let pool = get_db_pool_for_request(ctx)?;
     let project = resolve_existing_project(ctx, &pool, &project_key).await?;
     let agent = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::get_agent(
@@ -3509,7 +4164,7 @@ pub fn is_valid_attachments_policy(policy: &str) -> bool {
 /// # Parameters
 /// - `project_key`: Project human key or slug
 /// - `agent_name`: Agent name to look up
-/// - `include_recent_commits`: Include recent Git commits (default: true)
+/// - `include_recent_commits`: Include bounded recent Git history (default: true)
 /// - `commit_limit`: Max commits to include (default: 5)
 ///
 /// # Returns
@@ -3518,7 +4173,7 @@ pub fn is_valid_attachments_policy(policy: &str) -> bool {
 /// # Conformance
 /// Python-parity.
 #[tool(
-    description = "Return enriched profile details for an agent, optionally including recent archive commits.\n\nDiscovery\n---------\nTo discover available agent names, use: resource://agents/{project_key}\nAgent names are NOT the same as program names or user names.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key.\nagent_name : str\n    Agent name to look up (use resource://agents/{project_key} to discover names).\ninclude_recent_commits : bool\n    If true, include latest commits touching the project archive authored by the configured git author.\ncommit_limit : int\n    Maximum number of recent commits to include.\n\nReturns\n-------\ndict\n    Agent profile augmented with { recent_commits: [{hexsha, summary, authored_ts}] } when requested."
+    description = "Return enriched profile details for an agent, optionally including recent archive commits.\n\nDiscovery\n---------\nTo discover available agent names, use: resource://agents/{project_key}\nAgent names are NOT the same as program names or user names.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key.\nagent_name : str\n    Agent name to look up (use resource://agents/{project_key} to discover names).\ninclude_recent_commits : bool\n    If true (the default), include recent commits touching this agent's archive directory. History enrichment has a bounded scan so large archives cannot delay the profile indefinitely.\ncommit_limit : int\n    Maximum number of recent commits to include.\n\nReturns\n-------\ndict\n    Agent profile augmented with { recent_commits: [{hexsha, summary, authored_ts}] } when requested. If a scan budget is reached, recent_commits_truncated is true and older matching commits may exist. Commit traversal starts at HEAD; imported merges or skewed commit clocks do not guarantee global timestamp ordering."
 )]
 pub async fn whois(
     ctx: &McpContext,
@@ -3558,27 +4213,34 @@ pub async fn whois(
         other => db_outcome_to_mcp_result(other)?,
     };
 
-    // Fetch recent commits from the git archive if requested
+    // Fetch recent commits from the git archive if requested. Budget exhaustion
+    // is explicit so an empty partial scan cannot imply the agent has no history.
+    let mut recent_commits_truncated = None;
     let recent_commits = if include_commits && limit > 0 {
+        ctx.checkpoint()?;
         let config = &Config::get();
         match mcp_agent_mail_storage::open_archive(config, &project.slug) {
             Ok(Some(archive)) => {
                 // Project-relative: get_recent_commits applies the
                 // projects/<slug>/ repo prefix itself.
                 let path_filter = format!("agents/{}", agent_row.name);
-                match mcp_agent_mail_storage::get_recent_commits(
+                match mcp_agent_mail_storage::get_recent_commit_history(
                     &archive,
                     limit,
                     Some(&path_filter),
                 ) {
-                    Ok(commits) => commits
-                        .into_iter()
-                        .map(|c| CommitInfo {
-                            hexsha: c.sha,
-                            summary: c.summary,
-                            authored_ts: c.date,
-                        })
-                        .collect(),
+                    Ok(history) => {
+                        recent_commits_truncated = history.truncated.then_some(true);
+                        history
+                            .commits
+                            .into_iter()
+                            .map(|c| CommitInfo {
+                                hexsha: c.sha,
+                                summary: c.summary,
+                                authored_ts: c.date,
+                            })
+                            .collect()
+                    }
                     Err(e) => {
                         tracing::warn!("Failed to get recent commits: {e}");
                         Vec::new()
@@ -3625,6 +4287,7 @@ pub async fn whois(
             deregistered_at: deregistered_at.map(micros_to_iso),
         },
         recent_commits,
+        recent_commits_truncated,
     };
 
     serde_json::to_string(&response)
@@ -4069,6 +4732,7 @@ mod tests {
         SemanticReadinessResponse {
             status: status.into(),
             detail: detail.into(),
+            archive_message_gap: None,
         }
     }
 
@@ -4241,6 +4905,7 @@ mod tests {
             ),
             &healthy_integrity_metrics(),
             None,
+            false,
         );
         assert_eq!(verdicts.write_health.status, "red");
         assert!(verdicts.write_health.critical);
@@ -4267,6 +4932,7 @@ mod tests {
             ),
             &healthy_integrity_metrics(),
             None,
+            false,
         );
         assert_eq!(verdicts.db_health.status, "red");
         assert_eq!(
@@ -4287,6 +4953,7 @@ mod tests {
             ),
             &healthy_integrity_metrics(),
             None,
+            false,
         );
         assert_eq!(verdicts.archive_db_parity.status, "red");
         assert_eq!(
@@ -4304,6 +4971,7 @@ mod tests {
             &semantic("fail", "database pool bootstrap failed"),
             &healthy_integrity_metrics(),
             None,
+            false,
         );
         assert_eq!(verdicts.db_health.status, "red");
         assert_eq!(
@@ -4321,6 +4989,7 @@ mod tests {
             &semantic("ok", "aligned"),
             &healthy_integrity_metrics(),
             None,
+            false,
         );
         assert_eq!(verdicts.db_health.status, "green");
         assert_eq!(verdicts.write_health.status, "green");
@@ -4337,6 +5006,661 @@ mod tests {
     }
 
     #[test]
+    fn archive_parity_tracks_drain_and_inventory_convergence() {
+        let mut observation = semantic("ok", "archive messages=1, db messages=3");
+        observation.archive_message_gap = Some(2);
+        let pending = mcp_agent_mail_storage::ArchiveLagSnapshot {
+            wbq_inflight_execution_us: 1,
+            ..Default::default()
+        };
+        let live = archive_parity_health_verdict(
+            &observation,
+            SemanticVerdictKind::Ok,
+            None,
+            archive_writes_pending(&pending),
+        );
+        assert_eq!(live.status, "green");
+        assert!(live.detail.contains(&observation.detail));
+
+        let idle =
+            archive_parity_health_verdict(&observation, SemanticVerdictKind::Ok, None, false);
+        assert_eq!(idle.status, "yellow");
+        assert!(idle.critical);
+        assert!(idle.detail.contains("by 2 message(s)"));
+        assert!(idle.detail.contains("convergence is unverified"));
+
+        let stalled = archive_parity_health_verdict(
+            &observation,
+            SemanticVerdictKind::Ok,
+            Some("no completed op for 900000 ms"),
+            true,
+        );
+        assert_eq!(stalled.status, "red");
+        assert!(stalled.critical);
+        assert!(stalled.detail.contains("drain stalled"));
+
+        observation.archive_message_gap = Some(0);
+        observation.detail = "Archive and sqlite inventory are aligned".into();
+        let converged =
+            archive_parity_health_verdict(&observation, SemanticVerdictKind::Ok, None, false);
+        assert_eq!(converged.status, "green");
+
+        let ahead = semantic("fail", "archive inventory is ahead of the sqlite index");
+        let unsafe_index = archive_parity_health_verdict(
+            &ahead,
+            classify_semantic_failure(&ahead.status, &ahead.detail),
+            Some("drain stalled"),
+            true,
+        );
+        assert_eq!(unsafe_index.status, "red");
+        assert_eq!(unsafe_index.detail, ahead.detail);
+    }
+
+    fn gap_mailbox(database: &str, archive: &str) -> ArchiveGapMailbox {
+        ArchiveGapMailbox {
+            database_url: database.to_string(),
+            storage_root: PathBuf::from(archive),
+        }
+    }
+
+    fn gap_generation(token: &str) -> ArchiveGapGeneration {
+        ArchiveGapGeneration {
+            token: token.to_string(),
+            #[cfg(unix)]
+            device: 1,
+            #[cfg(unix)]
+            inode: 1,
+        }
+    }
+
+    #[test]
+    fn archive_gap_unknown_queue_pauses_age_without_forgetting_prior_failure() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let mailbox = || gap_mailbox("database", "archive");
+        let mut tracker = ArchiveGapTracker::default();
+        assert_eq!(
+            tracker.observe_unknown_queue(&mailbox(), Some(&generation), Some(3), start),
+            None,
+        );
+        assert_eq!(
+            tracker.observe(mailbox(), Some(&generation), Some(3), false, start),
+            Some(std::time::Duration::ZERO),
+        );
+        let critical_at = start + ARCHIVE_GAP_CRITICAL_AGE;
+        assert_eq!(
+            tracker.observe(mailbox(), Some(&generation), Some(3), false, critical_at),
+            Some(ARCHIVE_GAP_CRITICAL_AGE),
+        );
+        let day = std::time::Duration::from_hours(24);
+        for (elapsed, source, gap) in [
+            (day, Some(&generation), Some(3)),
+            (day * 2, None, None),
+            (day * 3, Some(&generation), Some(4)),
+        ] {
+            let age = tracker.observe_unknown_queue(&mailbox(), source, gap, start + elapsed);
+            assert_eq!(age, Some(ARCHIVE_GAP_CRITICAL_AGE));
+            let mut verdicts = compute_health_verdicts(
+                &Config::from_env(),
+                true,
+                &semantic("ok", "queue evidence unavailable"),
+                &healthy_integrity_metrics(),
+                None,
+                true,
+            );
+            apply_archive_sample_unavailable(&mut verdicts, "archive_backlog.queue", age);
+            assert_eq!(verdicts.archive_db_parity.status, "red");
+            assert!(verdicts.archive_db_parity.detail.contains("last confirmed"));
+            assert!(verdicts.archive_db_parity.detail.contains("paused"));
+        }
+        let resumed_at = start + day * 4;
+        assert_eq!(
+            tracker.observe(mailbox(), Some(&generation), Some(4), false, resumed_at),
+            Some(ARCHIVE_GAP_CRITICAL_AGE),
+        );
+        let second = std::time::Duration::from_secs(1);
+        assert_eq!(
+            tracker.observe(
+                mailbox(),
+                Some(&generation),
+                Some(4),
+                false,
+                resumed_at + second
+            ),
+            Some(ARCHIVE_GAP_CRITICAL_AGE + second),
+        );
+        // Authoritative progress, convergence and source replacement each
+        // clear a prior failure even when the queue cannot be sampled.
+        let replacement = gap_generation("generation-b");
+        for (source, gap) in [(&generation, 3), (&generation, 0), (&replacement, 4)] {
+            assert_eq!(
+                tracker.observe_unknown_queue(
+                    &mailbox(),
+                    Some(source),
+                    Some(gap),
+                    resumed_at + second,
+                ),
+                None,
+            );
+            assert!(tracker.observations.is_empty());
+            let _ = tracker.observe(mailbox(), Some(&generation), Some(4), false, resumed_at);
+        }
+        assert_eq!(
+            tracker
+                .observe_unknown_queue(&mailbox(), Some(&generation), Some(4), resumed_at + day,),
+            Some(std::time::Duration::ZERO),
+        );
+    }
+
+    #[test]
+    fn archive_gap_age_resets_on_progress_and_convergence() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let mut tracker = ArchiveGapTracker::default();
+        for (elapsed, gap, age) in [(0, 20, 0), (300, 21, 300), (600, 19, 0), (900, 19, 300)] {
+            assert_eq!(
+                tracker.observe(
+                    gap_mailbox("database", "archive"),
+                    Some(&generation),
+                    Some(gap),
+                    false,
+                    start + std::time::Duration::from_secs(elapsed),
+                ),
+                Some(std::time::Duration::from_secs(age)),
+            );
+        }
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&generation),
+                Some(0),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            None,
+        );
+        assert!(tracker.observations.is_empty());
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&generation),
+                Some(19),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(std::time::Duration::ZERO),
+        );
+    }
+
+    #[test]
+    fn archive_gap_age_is_scoped_to_database_archive_and_generation() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let mut tracker = ArchiveGapTracker::default();
+        for (database, archive, elapsed) in [
+            ("database-a", "archive-a", 0),
+            ("database-b", "archive-a", 600),
+            ("database-a", "archive-b", 1200),
+        ] {
+            let _ = tracker.observe(
+                gap_mailbox(database, archive),
+                Some(&generation),
+                Some(3),
+                false,
+                start + std::time::Duration::from_secs(elapsed),
+            );
+        }
+        for (database, archive, age) in [
+            ("database-a", "archive-a", 1800),
+            ("database-b", "archive-a", 1200),
+            ("database-a", "archive-b", 600),
+        ] {
+            assert_eq!(
+                tracker.observe(
+                    gap_mailbox(database, archive),
+                    Some(&generation),
+                    Some(3),
+                    false,
+                    start + ARCHIVE_GAP_CRITICAL_AGE,
+                ),
+                Some(std::time::Duration::from_secs(age)),
+            );
+        }
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database-a", "archive-a"),
+                Some(&gap_generation("generation-b")),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(std::time::Duration::ZERO),
+        );
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database-a", "archive-a"),
+                None,
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            None,
+        );
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database-b", "archive-a"),
+                Some(&generation),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(std::time::Duration::from_mins(20)),
+        );
+    }
+
+    #[test]
+    fn archive_gap_age_forgets_pending_unavailable_and_invalid_observations() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let blank = gap_generation(" \t");
+        let oversized = gap_generation(&"x".repeat(MAX_ARCHIVE_GAP_GENERATION_BYTES + 1));
+        for (identity, gap, pending) in [
+            (Some(&generation), Some(3), true),
+            (None, Some(3), false),
+            (Some(&generation), None, false),
+            (Some(&blank), Some(3), false),
+            (Some(&oversized), Some(3), false),
+        ] {
+            let mut tracker = ArchiveGapTracker::default();
+            let _ = tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start,
+            );
+            assert_eq!(
+                tracker.observe(
+                    gap_mailbox("database", "archive"),
+                    identity,
+                    gap,
+                    pending,
+                    start + ARCHIVE_GAP_CRITICAL_AGE,
+                ),
+                None,
+            );
+            assert!(tracker.observations.is_empty());
+            assert_eq!(
+                tracker.observe(
+                    gap_mailbox("database", "archive"),
+                    Some(&generation),
+                    Some(3),
+                    false,
+                    start + ARCHIVE_GAP_CRITICAL_AGE,
+                ),
+                Some(std::time::Duration::ZERO),
+            );
+        }
+    }
+
+    #[test]
+    fn archive_gap_tracking_is_bounded_and_retains_recent_observations() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let mut tracker = ArchiveGapTracker::default();
+        for index in 0..MAX_ARCHIVE_GAP_OBSERVATIONS {
+            let _ = tracker.observe(
+                gap_mailbox(&format!("database-{index}"), "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start,
+            );
+        }
+        let _ = tracker.observe(
+            gap_mailbox("database-0", "archive"),
+            Some(&generation),
+            Some(3),
+            false,
+            start + std::time::Duration::from_secs(1),
+        );
+        let _ = tracker.observe(
+            gap_mailbox("database-extra", "archive"),
+            Some(&generation),
+            Some(3),
+            false,
+            start + std::time::Duration::from_secs(2),
+        );
+        assert_eq!(tracker.observations.len(), MAX_ARCHIVE_GAP_OBSERVATIONS);
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database-1", "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(std::time::Duration::ZERO),
+            "eviction must forget an age instead of manufacturing persistence",
+        );
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database-0", "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(ARCHIVE_GAP_CRITICAL_AGE),
+        );
+        assert_eq!(tracker.observations.len(), MAX_ARCHIVE_GAP_OBSERVATIONS);
+    }
+
+    #[test]
+    fn archive_gap_age_forgets_out_of_order_observation() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("generation-a");
+        let mut tracker = ArchiveGapTracker::default();
+        let _ = tracker.observe(
+            gap_mailbox("database", "archive"),
+            Some(&generation),
+            Some(3),
+            false,
+            start + ARCHIVE_GAP_CRITICAL_AGE,
+        );
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start,
+            ),
+            None,
+        );
+        assert!(tracker.observations.is_empty());
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&generation),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE + std::time::Duration::from_secs(1),
+            ),
+            Some(std::time::Duration::ZERO),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_gap_age_restarts_when_restored_inode_keeps_generation_token() {
+        let start = std::time::Instant::now();
+        let generation = gap_generation("preserved-generation");
+        let mut tracker = ArchiveGapTracker::default();
+        let _ = tracker.observe(
+            gap_mailbox("database", "archive"),
+            Some(&generation),
+            Some(3),
+            false,
+            start,
+        );
+        let restored = ArchiveGapGeneration {
+            inode: 2,
+            ..generation
+        };
+        assert_eq!(
+            tracker.observe(
+                gap_mailbox("database", "archive"),
+                Some(&restored),
+                Some(3),
+                false,
+                start + ARCHIVE_GAP_CRITICAL_AGE,
+            ),
+            Some(std::time::Duration::ZERO),
+        );
+    }
+
+    #[test]
+    fn idle_archive_gap_health_escalates_at_the_exact_persistence_boundary() {
+        let config = Config::default();
+        for (age, readiness, color) in [
+            (None, "warn", "yellow"),
+            (Some(std::time::Duration::ZERO), "warn", "yellow"),
+            (
+                ARCHIVE_GAP_CRITICAL_AGE.checked_sub(std::time::Duration::from_millis(1)),
+                "warn",
+                "yellow",
+            ),
+            (Some(ARCHIVE_GAP_CRITICAL_AGE), "fail", "red"),
+            (
+                Some(ARCHIVE_GAP_CRITICAL_AGE + std::time::Duration::from_millis(1)),
+                "fail",
+                "red",
+            ),
+        ] {
+            let mut observation = semantic("ok", "sqlite is ahead of the archive by 2 message(s)");
+            observation.archive_message_gap = Some(2);
+            let mut verdicts = compute_health_verdicts(
+                &config,
+                true,
+                &observation,
+                &healthy_integrity_metrics(),
+                None,
+                false,
+            );
+            apply_idle_archive_gap_health(&mut observation, &mut verdicts, false, age);
+            assert_eq!(observation.status, readiness);
+            assert_eq!(verdicts.semantic_readiness.status, color);
+            assert_eq!(verdicts.archive_db_parity.status, color);
+            assert!(verdicts.archive_db_parity.critical);
+            assert_eq!(verdicts.db_health.status, "green");
+            assert_eq!(verdicts.write_health.status, "green");
+            assert_eq!(verdicts.rollup_level(), verdicts.archive_db_parity.level());
+            if age.is_none() {
+                assert!(observation.detail.contains("age is unavailable"));
+            } else if color == "red" {
+                assert!(observation.detail.contains("30-minute bound"));
+            }
+        }
+    }
+
+    #[test]
+    fn idle_archive_gap_health_ignores_active_converged_and_skipped_inventory() {
+        let config = Config::default();
+        for (gap, pending) in [(Some(2), true), (Some(0), false), (None, false)] {
+            let mut observation = semantic("ok", "inventory observation");
+            observation.archive_message_gap = gap;
+            let mut verdicts = compute_health_verdicts(
+                &config,
+                true,
+                &observation,
+                &healthy_integrity_metrics(),
+                None,
+                pending,
+            );
+            apply_idle_archive_gap_health(
+                &mut observation,
+                &mut verdicts,
+                pending,
+                Some(ARCHIVE_GAP_CRITICAL_AGE),
+            );
+            assert_eq!(observation.status, "ok");
+            assert_eq!(observation.detail, "inventory observation");
+            assert_eq!(verdicts.semantic_readiness.status, "green");
+            assert_eq!(verdicts.archive_db_parity.status, "green");
+        }
+    }
+
+    #[test]
+    fn idle_archive_gap_health_preserves_existing_failures() {
+        let config = Config::default();
+        for age in [None, Some(ARCHIVE_GAP_CRITICAL_AGE)] {
+            let mut observation = semantic(
+                "fail",
+                "sqlite schema missing required health_check tables: messages",
+            );
+            observation.archive_message_gap = Some(2);
+            let prior_detail = observation.detail.clone();
+            let mut verdicts = compute_health_verdicts(
+                &config,
+                true,
+                &observation,
+                &healthy_integrity_metrics(),
+                None,
+                false,
+            );
+            apply_idle_archive_gap_health(&mut observation, &mut verdicts, false, age);
+            assert_eq!(observation.status, "fail");
+            assert_eq!(observation.detail, prior_detail);
+            assert_eq!(verdicts.semantic_readiness.status, "red");
+            assert_eq!(verdicts.semantic_readiness.detail, prior_detail);
+            assert_eq!(verdicts.db_health.status, "green");
+            assert_eq!(verdicts.write_health.status, "red");
+        }
+
+        let mut observation = semantic("ok", "sqlite is ahead of the archive by 2 message(s)");
+        observation.archive_message_gap = Some(2);
+        let mut verdicts = compute_health_verdicts(
+            &config,
+            true,
+            &observation,
+            &healthy_integrity_metrics(),
+            Some("no completed op for 900000 ms"),
+            false,
+        );
+        apply_idle_archive_gap_health(&mut observation, &mut verdicts, false, None);
+        assert_eq!(verdicts.archive_db_parity.status, "red");
+        assert_eq!(verdicts.semantic_readiness.status, "red");
+        assert_eq!(observation.status, "fail");
+        assert!(observation.detail.contains("drain stalled"));
+        assert_eq!(verdicts.db_health.status, "green");
+        assert_eq!(verdicts.write_health.status, "green");
+    }
+
+    #[test]
+    fn semantic_archive_gap_wire_format_preserves_skipped_and_legacy_responses() {
+        let legacy = json!({"status": "ok", "detail": "parity skipped"});
+        let mut response: SemanticReadinessResponse =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(response.archive_message_gap, None);
+        assert_eq!(serde_json::to_value(&response).unwrap(), legacy);
+
+        response.archive_message_gap = Some(0);
+        assert_eq!(
+            serde_json::to_value(&response).unwrap()["archive_message_gap"],
+            0
+        );
+        response.archive_message_gap = Some(2);
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(encoded["archive_message_gap"], 2);
+        let decoded: SemanticReadinessResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.archive_message_gap, Some(2));
+    }
+
+    #[test]
+    fn idle_archive_gap_is_critical_yellow_until_inventory_converges() {
+        let config = Config::default();
+        let mut observation = semantic("ok", "sqlite is ahead of the archive by 2 message(s)");
+        observation.archive_message_gap = Some(2);
+        let verdicts = compute_health_verdicts(
+            &config,
+            true,
+            &observation,
+            &healthy_integrity_metrics(),
+            None,
+            false,
+        );
+        assert_eq!(verdicts.archive_db_parity.status, "yellow");
+        assert!(verdicts.archive_db_parity.critical);
+        assert!(
+            verdicts
+                .archive_db_parity
+                .detail
+                .contains("no pending archive writes")
+        );
+        assert!(
+            verdicts
+                .archive_db_parity
+                .detail
+                .contains("convergence is unverified")
+        );
+        assert_eq!(verdicts.db_health.status, "green");
+        assert_eq!(verdicts.write_health.status, "green");
+        assert_eq!(
+            verdicts.rollup_level(),
+            mcp_agent_mail_core::HealthLevel::Yellow
+        );
+        assert!(
+            verdicts
+                .failing_names()
+                .iter()
+                .any(|name| name == "archive_db_parity")
+        );
+
+        observation.archive_message_gap = Some(0);
+        observation.detail = "Archive and sqlite inventory are aligned".into();
+        let converged = compute_health_verdicts(
+            &config,
+            true,
+            &observation,
+            &healthy_integrity_metrics(),
+            None,
+            false,
+        );
+        assert_eq!(converged.archive_db_parity.status, "green");
+        assert_eq!(
+            converged.rollup_level(),
+            mcp_agent_mail_core::HealthLevel::Green
+        );
+    }
+
+    #[test]
+    fn pending_archive_work_includes_dequeued_and_coalescing_writes() {
+        use mcp_agent_mail_storage::ArchiveLagSnapshot;
+        for lag in [
+            ArchiveLagSnapshot {
+                backlog_depth: 1,
+                ..Default::default()
+            },
+            ArchiveLagSnapshot {
+                coalescer_pending: 1,
+                ..Default::default()
+            },
+            ArchiveLagSnapshot {
+                wbq_depth: 1,
+                ..Default::default()
+            },
+            ArchiveLagSnapshot {
+                wbq_inflight_oldest_age_us: 1,
+                ..Default::default()
+            },
+            ArchiveLagSnapshot {
+                wbq_inflight_execution_us: 1,
+                ..Default::default()
+            },
+            ArchiveLagSnapshot {
+                oldest_unmaterialized_us: 1,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                archive_writes_pending(&lag),
+                "live archive work must tolerate the inventory gap"
+            );
+        }
+        assert!(!archive_writes_pending(&ArchiveLagSnapshot::default()));
+        assert!(
+            !archive_writes_pending(&ArchiveLagSnapshot {
+                enqueued_total: 10,
+                drained_total: 8,
+                dropped_total: 2,
+                ..Default::default()
+            }),
+            "historical failures cannot excuse an idle archive gap indefinitely"
+        );
+    }
+
+    #[test]
     fn green_archive_parity_discloses_inventory_not_bare_aligned() {
         // bead hfdt-p311n: a green archive_db_parity verdict must never hide
         // visibly unequal archive/db counts behind a bare "aligned" claim. The
@@ -4345,12 +5669,15 @@ mod tests {
         let config = Config::from_env();
         let drift_detail = "archive projects=13, agents=332, messages=1496, \
              db projects=13, agents=338, messages=1498";
+        let mut observation = semantic("ok", drift_detail);
+        observation.archive_message_gap = Some(2);
         let verdicts = compute_health_verdicts(
             &config,
             true,
-            &semantic("ok", drift_detail),
+            &observation,
             &healthy_integrity_metrics(),
             None,
+            true,
         );
         assert_eq!(verdicts.archive_db_parity.status, "green");
         assert!(
@@ -4367,17 +5694,84 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_archive_sample_is_unknown_and_preserves_known_stalls() {
+        let mut lag = mcp_agent_mail_storage::ArchiveLagSnapshot::default();
+        let complete = ArchiveLagHealthResponse::from_sample(&lag, None, 1_000_000, 30_000_000);
+        assert_eq!(complete.backlog_depth, Some(0));
+        assert_eq!(complete.oldest_unmaterialized_ms, Some(0));
+        assert!(!complete.warning);
+
+        let lock = "commit_coalescer.progress";
+        let unknown =
+            ArchiveLagHealthResponse::from_sample(&lag, Some(lock), 1_000_000, 30_000_000);
+        let value = serde_json::to_value(unknown).unwrap();
+        assert_eq!(value["unavailable_lock"], lock);
+        assert_eq!(value["warning"], true);
+        for field in [
+            "backlog_depth",
+            "backlog_oldest_age_ms",
+            "coalescer_oldest_age_ms",
+            "coalescer_since_progress_ms",
+            "oldest_unmaterialized_ms",
+        ] {
+            assert!(
+                value[field].is_null(),
+                "missing {field} must not become zero"
+            );
+        }
+
+        let mut verdicts = compute_health_verdicts(
+            &Config::from_env(),
+            true,
+            &semantic("ok", "archive and sqlite aligned"),
+            &healthy_integrity_metrics(),
+            None,
+            true,
+        );
+        assert_eq!(verdicts.archive_db_parity.status, "green");
+        apply_archive_sample_unavailable(&mut verdicts, lock, None);
+        assert_eq!(verdicts.archive_db_parity.status, "yellow");
+        assert!(verdicts.archive_db_parity.detail.contains(lock));
+        apply_archive_sample_unavailable(&mut verdicts, lock, Some(std::time::Duration::ZERO));
+        assert_eq!(verdicts.archive_db_parity.status, "yellow");
+
+        lag.wbq_inflight_execution_us = 31_000_000;
+        lag.oldest_unmaterialized_us = 31_000_000;
+        let unknown =
+            ArchiveLagHealthResponse::from_sample(&lag, Some(lock), 1_000_000, 30_000_000);
+        assert!(unknown.drain_stalled);
+        assert_eq!(unknown.wbq_inflight_execution_ms, 31_000);
+        assert_eq!(unknown.oldest_unmaterialized_ms, None);
+        let stall = archive_drain_stall_detail(&lag, 30_000_000).unwrap();
+        let mut stalled = compute_health_verdicts(
+            &Config::from_env(),
+            true,
+            &semantic("ok", "archive is behind sqlite"),
+            &healthy_integrity_metrics(),
+            Some(&stall),
+            true,
+        );
+        apply_archive_sample_unavailable(&mut stalled, lock, None);
+        assert_eq!(stalled.archive_db_parity.status, "red");
+        assert!(stalled.archive_db_parity.detail.contains("drain stalled"));
+        assert!(stalled.archive_db_parity.detail.contains(lock));
+    }
+
+    #[test]
     fn stalled_archive_drain_makes_parity_red_and_critical() {
         // br-kp1in.23: 2026-09-23 instance A held 3,453 queued archive writes
         // with zero drain progress while every critical verdict stayed green.
         let config = Config::from_env();
         let drift_detail = "sqlite is ahead of the archive by 3235 message(s)";
+        let mut observation = semantic("ok", drift_detail);
+        observation.archive_message_gap = Some(3235);
         let stalled = compute_health_verdicts(
             &config,
             true,
-            &semantic("ok", drift_detail),
+            &observation,
             &healthy_integrity_metrics(),
             Some("wbq depth 3453, no completed op for 900000 ms"),
+            true,
         );
         assert_eq!(stalled.archive_db_parity.status, "red");
         assert!(stalled.archive_db_parity.critical);
@@ -4402,9 +5796,10 @@ mod tests {
         let draining = compute_health_verdicts(
             &config,
             true,
-            &semantic("ok", drift_detail),
+            &observation,
             &healthy_integrity_metrics(),
             None,
+            true,
         );
         assert_eq!(draining.archive_db_parity.status, "green");
         assert_eq!(
@@ -4429,6 +5824,7 @@ mod tests {
             &semantic("ok", "archive files and sqlite messages are aligned"),
             &healthy_integrity_metrics(),
             Some(&detail),
+            archive_writes_pending(&lag),
         );
         assert_eq!(verdicts.archive_db_parity.status, "red");
         assert!(verdicts.archive_db_parity.critical);
@@ -4526,6 +5922,131 @@ mod tests {
         assert_eq!(disabled.resident_bytes, 4_096);
         assert!(!disabled.resident_attention);
         assert!(!disabled.reclaimable_attention);
+        assert_eq!(std::fs::read(&primary).unwrap(), [0_u8; 128]);
+    }
+
+    #[test]
+    fn retained_stage_count_degrades_health_even_with_byte_alerts_disabled() {
+        use mcp_agent_mail_core::HealthLevel;
+        for legacy in [false, true] {
+            let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let primary = root.join("retention.db");
+            std::fs::write(&primary, [0_u8; 128]).unwrap();
+            let config = Config {
+                database_url: format!("sqlite:///{}", primary.display()),
+                storage_root: root.clone(),
+                doctor_retention_alert_bytes: 0,
+                ..Config::default()
+            };
+            for ordinal in 0..3 {
+                if legacy {
+                    std::fs::write(
+                        root.join(format!(".snapshot-inspect-{ordinal}.sqlite3")),
+                        b"evidence",
+                    )
+                    .unwrap();
+                } else {
+                    let stage = root.join(format!(".mcp-agent-mail-proactive-backup-{ordinal}"));
+                    std::fs::create_dir(&stage).unwrap();
+                    std::fs::write(stage.join("snapshot.sqlite3"), b"evidence").unwrap();
+                }
+                let result = health_check_retention_block(&config);
+                let response = result.as_ref().unwrap().as_ref().unwrap();
+                let staging = response.automatic_backup_staging.as_ref().unwrap();
+                assert_eq!(staging.retained_artifacts, ordinal + 1);
+                assert_eq!(
+                    staging.retained_bytes,
+                    8 * u64::try_from(ordinal + 1).unwrap()
+                );
+                assert!(!response.resident_attention);
+                assert!(!response.reclaimable_attention);
+                let verdict = retention_health_verdict(&result);
+                if ordinal < 2 {
+                    assert_eq!(verdict.level(), HealthLevel::Green, "{}", verdict.detail);
+                    assert!(staging.refusal.is_none());
+                } else {
+                    assert_eq!(verdict.level(), HealthLevel::Yellow, "{}", verdict.detail);
+                    assert!(!verdict.critical);
+                    assert!(
+                        verdict
+                            .detail
+                            .contains("automatic backups refused: 3 retained staging artifacts")
+                    );
+                    assert!(
+                        verdict
+                            .detail
+                            .contains("am doctor reclaim does not move these stages")
+                    );
+                    let value = serde_json::to_value(response).unwrap();
+                    assert_eq!(value["automatic_backup_staging"]["retained_artifacts"], 3);
+                    assert!(value["automatic_backup_staging"]["refusal"].is_string());
+                }
+            }
+            assert_eq!(std::fs::read(&primary).unwrap(), [0_u8; 128]);
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 4);
+        }
+    }
+
+    #[test]
+    fn retained_legacy_bytes_refuse_health_before_the_count_limit() {
+        use mcp_agent_mail_core::HealthLevel;
+        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let primary = root.join("retention.db");
+        std::fs::write(&primary, [0_u8; 128]).unwrap();
+        let legacy = root.join(".snapshot-inspect-large.sqlite3");
+        let limit = mcp_agent_mail_db::recovery_retention::staging::STAGING_BYTES_FLOOR;
+        std::fs::File::create(&legacy)
+            .unwrap()
+            .set_len(limit)
+            .unwrap();
+        let config = Config {
+            database_url: format!("sqlite:///{}", primary.display()),
+            storage_root: root,
+            doctor_retention_alert_bytes: 0,
+            ..Config::default()
+        };
+        let result = health_check_retention_block(&config);
+        let response = result.as_ref().unwrap().as_ref().unwrap();
+        let staging = response.automatic_backup_staging.as_ref().unwrap();
+        assert_eq!(staging.retained_artifacts, 1);
+        assert_eq!(staging.projected_bytes, 256);
+        assert!(staging.refusal.as_ref().unwrap().contains("exceed"));
+        assert_eq!(
+            response.resident_bytes_by_category["proactive_backup_staging"],
+            limit
+        );
+        assert_eq!(
+            retention_health_verdict(&result).level(),
+            HealthLevel::Yellow
+        );
+        assert_eq!(std::fs::metadata(&legacy).unwrap().len(), limit);
+        assert_eq!(std::fs::read(&primary).unwrap(), [0_u8; 128]);
+    }
+
+    #[test]
+    fn unknown_wal_size_is_unavailable_backup_evidence_not_an_empty_generation() {
+        use mcp_agent_mail_core::HealthLevel;
+        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let primary = root.join("retention.db");
+        std::fs::write(&primary, [0_u8; 128]).unwrap();
+        std::fs::create_dir(root.join("retention.db-wal")).unwrap();
+        let config = Config {
+            database_url: format!("sqlite:///{}", primary.display()),
+            storage_root: root,
+            doctor_retention_alert_bytes: 0,
+            ..Config::default()
+        };
+        let result = health_check_retention_block(&config);
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .contains("assessment unavailable")
+        );
+        let verdict = retention_health_verdict(&result);
+        assert_eq!(verdict.level(), HealthLevel::Yellow);
+        assert!(!verdict.critical);
+        assert!(!verdict.detail.contains("automatic backups refused"));
         assert_eq!(std::fs::read(&primary).unwrap(), [0_u8; 128]);
     }
 
@@ -4681,6 +6202,12 @@ mod tests {
         let response: RetentionHealthResponse = serde_json::from_value(legacy).unwrap();
         assert!(!response.resident_attention);
         assert_eq!(response.resident_bytes, 1_024);
+        assert!(response.automatic_backup_staging.is_none());
+        assert_eq!(
+            retention_health_verdict(&Ok(Some(response))).level(),
+            mcp_agent_mail_core::HealthLevel::Yellow,
+            "an older payload without staging evidence cannot prove admission"
+        );
     }
 
     #[test]
@@ -4881,16 +6408,21 @@ mod tests {
             database_url: "sqlite:///data/test.db".into(),
             storage_root: "/data".into(),
             sqlite_autocommit_write_mode: "mvcc_concurrent".into(),
+            mvcc_retries: None,
             semantic_readiness: SemanticReadinessResponse {
                 status: "ok".into(),
                 detail: "aligned".into(),
+                archive_message_gap: Some(0),
             },
             pool_utilization: None,
             timeout_diagnostics: test_timeout_diagnostics(),
+            lock_activity: mcp_agent_mail_core::lock_order::LockActivitySnapshot::default(),
             queues: None,
             disk: None,
             retention: None,
             integrity: None,
+            lexical_backfill: None,
+            circuit_breakers: None,
             semantic_indexing: None,
             two_tier_indexing: None,
             recovery: None,
@@ -5009,6 +6541,7 @@ mod tests {
                 summary: "test commit".into(),
                 authored_ts: "2026-02-06T00:00:00Z".into(),
             }],
+            recent_commits_truncated: None,
         };
         let json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
@@ -5017,6 +6550,7 @@ mod tests {
         assert_eq!(json["program"], "codex-cli");
         // Commits are nested
         assert_eq!(json["recent_commits"][0]["hexsha"], "abc123");
+        assert!(json.get("recent_commits_truncated").is_none());
     }
 
     #[test]
@@ -5042,6 +6576,7 @@ mod tests {
                 deregistered_at: None,
             },
             recent_commits: vec![],
+            recent_commits_truncated: Some(true),
         };
         let json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
@@ -5049,6 +6584,7 @@ mod tests {
             json["recent_commits"].as_array().unwrap().as_slice(),
             [] as [serde_json::Value; 0]
         );
+        assert_eq!(json["recent_commits_truncated"], true);
     }
 
     // ── Path validation (ensure_project logic) ──
@@ -5076,13 +6612,16 @@ mod tests {
         assert!(is_valid_agent_name("BlueLake"));
         assert!(is_valid_agent_name("RedFox"));
         assert!(is_valid_agent_name("GoldHawk"));
+        assert!(is_valid_agent_name("blue_lake"));
+        assert!(is_valid_agent_name("app-x-refactor"));
+        assert!(is_valid_agent_name("API.review_2"));
     }
 
     #[test]
     fn invalid_agent_names_rejected() {
         use mcp_agent_mail_core::models::is_valid_agent_name;
         assert!(!is_valid_agent_name(""));
-        assert!(!is_valid_agent_name("blue_lake")); // underscore not allowed
+        assert!(!is_valid_agent_name("blue..lake")); // notification path guard
         assert!(!is_valid_agent_name("123"));
         assert!(!is_valid_agent_name("Blue Lake")); // space not allowed
         assert!(!is_valid_agent_name("EaglePeak")); // eagle is a noun, not adjective
@@ -5294,12 +6833,24 @@ mod tests {
     }
 
     #[test]
-    fn agent_name_special_chars_rejected() {
+    fn agent_name_separators_follow_explicit_id_contract() {
         use mcp_agent_mail_core::models::is_valid_agent_name;
-        assert!(!is_valid_agent_name("Blue-Lake"));
-        assert!(!is_valid_agent_name("Blue_Lake"));
-        assert!(!is_valid_agent_name("Blue.Lake"));
-        assert!(!is_valid_agent_name("Blue@Lake"));
+        // Safe explicit task IDs are distinct from generated vocabulary names.
+        for name in ["Blue-Lake", "Blue_Lake", "Blue.Lake"] {
+            assert!(is_valid_agent_name(name), "safe explicit ID: {name}");
+        }
+        for name in [
+            "Blue@Lake",
+            "Blue/Lake",
+            "Blue\\Lake",
+            "Blue..Lake",
+            "Blue.",
+            "-BlueLake",
+            "CON.txt",
+            "agent_name",
+        ] {
+            assert!(!is_valid_agent_name(name), "unsafe explicit ID: {name}");
+        }
     }
 
     #[test]
@@ -5429,16 +6980,21 @@ mod tests {
             database_url: "sqlite:///:memory:".into(),
             storage_root: "/tmp/agent-mail-test".into(),
             sqlite_autocommit_write_mode: "not_observed".into(),
+            mvcc_retries: None,
             semantic_readiness: SemanticReadinessResponse {
                 status: "ok".into(),
                 detail: "memory".into(),
+                archive_message_gap: None,
             },
             pool_utilization: None,
             timeout_diagnostics: test_timeout_diagnostics(),
+            lock_activity: mcp_agent_mail_core::lock_order::LockActivitySnapshot::default(),
             queues: None,
             disk: None,
             retention: None,
             integrity: None,
+            lexical_backfill: None,
+            circuit_breakers: None,
             semantic_indexing: None,
             two_tier_indexing: None,
             recovery: None,
@@ -5458,6 +7014,8 @@ mod tests {
             "disk",
             "retention",
             "integrity",
+            "lexical_backfill",
+            "circuit_breakers",
             "semantic_indexing",
             "two_tier_indexing",
             "recovery",
@@ -5492,6 +7050,7 @@ mod tests {
         };
         let growth = mcp_agent_mail_core::DescriptorFloorGrowth {
             floors: vec![1500, 1600, 1700],
+            observed_span_us: 3_600_000_000,
             per_hour: 200,
         };
         let detail = descriptor_health_detail(&snapshot, Some(&growth));
@@ -5500,8 +7059,186 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("possible descriptor leak"), "{detail}");
-        let steady = descriptor_health_detail(&snapshot, None);
-        assert!(steady.ends_with("floor not rising"), "{steady}");
+        assert!(
+            detail.contains("exhaustion in 2664s if observed growth continues"),
+            "{detail}"
+        );
+        let unknown_limit = mcp_agent_mail_core::FdMetricsSnapshot {
+            soft_limit: None,
+            ..snapshot
+        };
+        assert!(!descriptor_health_detail(&unknown_limit, Some(&growth)).contains("exhaustion"));
+        let no_estimate = descriptor_health_detail(&snapshot, None);
+        assert!(
+            no_estimate.ends_with("no current descriptor floor growth estimate"),
+            "{no_estimate}"
+        );
+        assert!(!no_estimate.contains("exhaustion"), "{no_estimate}");
+    }
+
+    #[test]
+    fn lock_wait_health_uses_live_wait_age_and_never_clears_partial_evidence() {
+        use mcp_agent_mail_core::HealthLevel;
+        use mcp_agent_mail_core::lock_order::{
+            LOCK_WAIT_STALL_THRESHOLD, LockActivity, LockActivitySnapshot,
+        };
+
+        let threshold_ns = u64::try_from(LOCK_WAIT_STALL_THRESHOLD.as_nanos()).unwrap();
+        let mut snapshot = LockActivitySnapshot {
+            available: true,
+            locks: vec![LockActivity {
+                instance_id: 71,
+                lock_name: "StorageCommitQueue".into(),
+                rank: 60,
+                holder_count: 0,
+                waiter_count: 1,
+                oldest_observed_wait_ns: threshold_ns - 1,
+                holders: vec![],
+                waiters: vec![],
+                omitted_participants: 1,
+            }],
+            ..LockActivitySnapshot::default()
+        };
+        // Missing participant detail is not a green certificate, even when
+        // the observed wait has not yet crossed the critical threshold.
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Yellow
+        );
+        snapshot.locks[0].oldest_observed_wait_ns = threshold_ns;
+        let stalled = lock_wait_health_verdict(&snapshot);
+        assert_eq!(stalled.level(), HealthLevel::Red);
+        assert!(stalled.critical);
+        assert!(stalled.detail.contains("StorageCommitQueue#71"));
+        assert!(stalled.detail.contains("coverage_complete=false"));
+        snapshot.busy_instances = 1;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Red
+        );
+
+        snapshot.locks[0].waiter_count = 0;
+        snapshot.locks[0].oldest_observed_wait_ns = u64::MAX;
+        snapshot.locks[0].omitted_participants = 0;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Yellow
+        );
+        snapshot.busy_instances = 0;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Green
+        );
+        snapshot.available = false;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Yellow
+        );
+        snapshot.available = true;
+        snapshot.omitted_active_instances = 1;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Yellow
+        );
+        snapshot.omitted_active_instances = 0;
+        snapshot.registrations_dropped = 1;
+        assert_eq!(
+            lock_wait_health_verdict(&snapshot).level(),
+            HealthLevel::Yellow
+        );
+    }
+
+    #[test]
+    fn health_check_exposes_real_blocked_lock_without_acquiring_it() {
+        use mcp_agent_mail_core::lock_order::{LockLevel, OrderedMutex, lock_activity_snapshot};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let _guard = HEALTH_CHECK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let database_url = format!("sqlite:///{}", root.path().join("health.sqlite3").display());
+        let storage_root = root.path().join("archive");
+        std::fs::create_dir(&storage_root).unwrap();
+        let response = with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", &storage_root.display().to_string()),
+            ],
+            || {
+                Config::reset_cached();
+                // Acquire the test's environment authority before starting
+                // the bounded held-lock interval. Parallel fixture setup must
+                // not spend that interval waiting for the environment lock.
+                let lock = Arc::new(OrderedMutex::new(
+                    LockLevel::StorageCommitQueue,
+                    "protected data must not appear in health",
+                ));
+                let (ready_tx, ready_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                let owner_lock = Arc::clone(&lock);
+                let owner = std::thread::Builder::new()
+                    .name("health-lock-owner".into())
+                    .spawn(move || {
+                        let _held = owner_lock.lock();
+                        ready_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    })
+                    .unwrap();
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let waiter = std::thread::Builder::new()
+                    .name("health-lock-waiter".into())
+                    .spawn(move || drop(lock.lock()))
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let observed = loop {
+                    if lock_activity_snapshot().locks.iter().any(|activity| {
+                        activity.waiters.iter().any(|participant| {
+                            participant.thread_name.as_deref() == Some("health-lock-waiter")
+                        })
+                    }) {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let response = health_check(&McpContext::new(Cx::for_testing(), 1));
+                let _ = release_tx.send(());
+                owner.join().unwrap();
+                waiter.join().unwrap();
+                assert!(observed, "real waiter never entered live lock tracking");
+                response
+            },
+        );
+        let response = response.expect("health must return while the application lock is held");
+        assert!(!response.contains("protected data must not appear in health"));
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let activity = value["lock_activity"]["locks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lock| {
+                lock["waiters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|waiter| waiter["thread_name"] == "health-lock-waiter")
+            })
+            .expect("health must carry the real waiter");
+        assert_eq!(activity["holder_count"], 1);
+        assert_eq!(activity["waiter_count"], 1);
+        assert_eq!(activity["holders"][0]["thread_name"], "health-lock-owner");
+        assert!(
+            value["health_level_contributors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|contributor| contributor["name"] == "lock_waits")
+        );
     }
 
     #[test]
@@ -5524,6 +7261,14 @@ mod tests {
             live_database_bytes: None,
             reclaimable_attention: true,
             resident_attention: true,
+            automatic_backup_staging: Some(BackupStagingHealthResponse {
+                retained_artifacts: 0,
+                retained_bytes: 0,
+                projected_bytes: 128,
+                artifact_limit: 3,
+                byte_limit: 512 * 1024 * 1024,
+                refusal: None,
+            }),
         };
         let value = serde_json::to_value(&r).unwrap();
         let object = value.as_object().expect("retention object");
@@ -5542,6 +7287,89 @@ mod tests {
             !value.to_string().contains("null"),
             "retention block must be null-free: {value}"
         );
+    }
+
+    #[test]
+    fn health_check_detects_unarchived_messages_even_with_an_empty_archive() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_root = temp.path().join("mailbox");
+        std::fs::create_dir_all(&storage_root).expect("create storage root");
+        let db_path = storage_root.join("storage.sqlite3");
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: storage_root.clone(),
+            ..Config::default()
+        };
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("init schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'gap-project', '/gap-project', 1);\n\
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES (1, 1, 'BlueLake', 'test', 'test', 1, 1);\n\
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts, attachments, recipients_json) VALUES (1, 1, 1, 'Persisted', 'body', 1, '[]', '{\"to\":[],\"cc\":[],\"bcc\":[]}');"
+        ).expect("persist a message before its archive copy");
+        drop(conn);
+
+        let mut observed_generation = None;
+        let before = health_check_semantic_readiness(&config, &mut observed_generation);
+        assert_eq!(before.status, "ok", "{}", before.detail);
+        assert_eq!(before.archive_message_gap, Some(1));
+        assert!(
+            observed_generation.is_none(),
+            "health probes must not seed an empty database identity"
+        );
+        let verdicts = compute_health_verdicts(
+            &config,
+            true,
+            &before,
+            &healthy_integrity_metrics(),
+            None,
+            false,
+        );
+        assert_eq!(verdicts.archive_db_parity.status, "yellow");
+
+        let project = storage_root.join("projects/gap-project");
+        let messages = project.join("messages/2026/10");
+        std::fs::create_dir_all(&messages).expect("create canonical directory");
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"gap-project","human_key":"/gap-project"}"#,
+        )
+        .expect("write project metadata");
+        std::fs::write(
+            messages.join("2026-10-01T00-00-00Z__persisted__1.md"),
+            "---json\n{\"id\":1,\"from\":\"BlueLake\",\"to\":[],\"subject\":\"Persisted\",\"importance\":\"normal\",\"created_ts\":\"2026-10-01T00:00:00Z\"}\n---\n\nbody\n",
+        ).expect("materialize canonical message");
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
+        conn.execute_raw(
+            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, 'health-gap-generation')",
+        )
+        .expect("seed the existing database identity independently of health");
+        drop(conn);
+        let after = health_check_semantic_readiness(&config, &mut observed_generation);
+        assert_eq!(after.archive_message_gap, Some(0), "{}", after.detail);
+        #[cfg(unix)]
+        assert_eq!(
+            observed_generation
+                .as_ref()
+                .map(|probe| probe.generation.token.as_str()),
+            Some("health-gap-generation"),
+            "inventory counts and the existing generation must be read together"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            observed_generation.is_none(),
+            "unknown physical file identity must not supply a persistence age"
+        );
+        let repaired = compute_health_verdicts(
+            &config,
+            true,
+            &after,
+            &healthy_integrity_metrics(),
+            None,
+            false,
+        );
+        assert_eq!(repaired.archive_db_parity.status, "green");
     }
 
     #[test]
@@ -5722,7 +7550,25 @@ body
                 let response = health_check(&ctx).expect("health_check should serialize");
                 let value: serde_json::Value =
                     serde_json::from_str(&response).expect("parse health_check json");
-                assert_eq!(value["semantic_readiness"]["status"], "ok");
+                assert_eq!(value["semantic_readiness"]["status"], "warn");
+                let lexical: mcp_agent_mail_db::search_service::LexicalBackfillHealth =
+                    serde_json::from_value(value["lexical_backfill"].clone())
+                        .expect("health exposes the admitted daemon's lexical index evidence");
+                assert_eq!(
+                    lexical,
+                    mcp_agent_mail_db::search_service::lexical_backfill_health(
+                        &get_authoritative_live_db_pool().expect("existing health pool")
+                    )
+                );
+                let circuits: mcp_agent_mail_db::DbHealthStatus =
+                    serde_json::from_value(value["circuit_breakers"].clone())
+                        .expect("health exposes the serving process's circuit state");
+                assert!(
+                    circuits
+                        .circuits
+                        .iter()
+                        .any(|circuit| circuit.subsystem == "db")
+                );
                 assert!(
                     value["semantic_readiness"]["detail"]
                         .as_str()
@@ -5922,7 +7768,124 @@ body
                 assert_eq!(descriptors["level"], "green", "{descriptors}");
                 let detail = descriptors["detail"].as_str().expect("detail");
                 assert!(detail.contains(" open of soft limit "), "{detail}");
-                assert!(detail.ends_with("floor not rising"), "{detail}");
+                assert!(
+                    detail.ends_with("no current descriptor floor growth estimate"),
+                    "{detail}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn health_check_observes_storage_without_starting_workers() {
+        const CASE: &str =
+            "identity::tests::health_check_observes_storage_without_starting_workers";
+        const CHILD: &str = "AM_TEST_HEALTH_STORAGE_OBSERVER";
+        if std::env::var(CHILD).as_deref() != Ok(CASE) {
+            // A fresh process makes absence of worker initialization observable,
+            // independently of other tests that intentionally start workers.
+            let root = tempfile::tempdir().expect("isolated health root");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE, "--nocapture"])
+                .env(CHILD, CASE)
+                .env("STORAGE_ROOT", root.path())
+                .output()
+                .expect("run isolated health observer");
+            assert!(
+                output.status.success(),
+                "{CASE}:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        }
+
+        let root = tempfile::tempdir().expect("health mailbox root");
+        let storage_root = root.path().join("archive");
+        std::fs::create_dir(&storage_root).unwrap();
+        let database_url = format!("sqlite:///{}", root.path().join("health.sqlite3").display());
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", &storage_root.display().to_string()),
+                ("AM_WBQ_CHANNEL_CAPACITY", "257"),
+            ],
+            || {
+                Config::reset_cached();
+                let metrics = mcp_agent_mail_core::global_metrics();
+                let assert_not_started = || {
+                    assert_eq!(metrics.storage.wbq_capacity.load(), 0);
+                    assert_eq!(metrics.storage.commit_soft_cap.load(), 0);
+                    assert!(mcp_agent_mail_storage::commit_coalescer_worker_liveness().is_none());
+                };
+                assert_not_started();
+                let ctx = McpContext::new(Cx::for_testing(), 1);
+                let missing: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                assert_eq!(missing["status"], "error");
+                assert_not_started();
+                assert_eq!(missing["queues"]["wbq"]["capacity"], 257);
+                let configured_soft_cap = missing["queues"]["commit_coalescer"]["soft_cap"]
+                    .as_u64()
+                    .expect("configured coalescer cap");
+                assert!(configured_soft_cap > 0);
+
+                // Bootstrap a real mailbox explicitly; health itself must not
+                // create the database or initialize storage workers.
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                let pool = get_db_pool().unwrap();
+                let conn = match runtime.block_on(pool.acquire(ctx.cx())) {
+                    Outcome::Ok(conn) => conn,
+                    Outcome::Err(error) => panic!("bootstrap acquire failed: {error}"),
+                    Outcome::Cancelled(_) => panic!("bootstrap acquire cancelled"),
+                    Outcome::Panicked(_) => panic!("bootstrap acquire panicked"),
+                };
+                drop(conn);
+                // The real producer must serialize accepted reconciliation
+                // evidence; a fresh caller cannot replace these gauges by zero.
+                mcp_agent_mail_db::integrity::record_reconciled_acceptance(
+                    mcp_agent_mail_db::CheckKind::Full,
+                    425,
+                );
+                let counters = mcp_agent_mail_db::integrity_metrics();
+                assert_eq!(counters.never_written_orphan_pages, 425);
+                let healthy: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                assert_eq!(healthy["integrity"]["never_written_orphan_pages"], 425);
+                assert_eq!(
+                    healthy["integrity"]["failures_since_last_ok"],
+                    counters.failures_since_last_ok
+                );
+                assert_eq!(
+                    healthy["verdicts"]["db_health"]["status"], "green",
+                    "{healthy}"
+                );
+                assert_not_started();
+                assert_eq!(healthy["queues"]["wbq"]["capacity"], 257);
+                assert_eq!(
+                    healthy["queues"]["commit_coalescer"]["soft_cap"],
+                    configured_soft_cap
+                );
+
+                // Startup remains explicit and functional. Observational
+                // fallback limits must agree with the actual running workers.
+                mcp_agent_mail_storage::wbq_start();
+                let _ = mcp_agent_mail_storage::get_commit_coalescer();
+                assert_eq!(metrics.storage.wbq_capacity.load(), 257);
+                assert_eq!(metrics.storage.commit_soft_cap.load(), configured_soft_cap);
+                assert!(
+                    mcp_agent_mail_storage::commit_coalescer_worker_liveness()
+                        .is_some_and(|workers| workers.expected > 0)
+                );
+                let running: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                assert_eq!(running["queues"]["wbq"]["capacity"], 257);
+                assert_eq!(
+                    running["queues"]["commit_coalescer"]["soft_cap"],
+                    configured_soft_cap
+                );
+                mcp_agent_mail_storage::wbq_shutdown();
             },
         );
     }
@@ -6017,7 +7980,7 @@ body
                 let response = health_check(&ctx).expect("hot health check");
                 let value: serde_json::Value =
                     serde_json::from_str(&response).expect("health response json");
-                assert_ne!(value["db_health"]["status"], "fail", "{value}");
+                assert_eq!(value["verdicts"]["db_health"]["status"], "green", "{value}");
                 assert_eq!(
                     crate::archive_read::writer_epoch_for_test(),
                     before_epoch,
@@ -6108,6 +8071,139 @@ body
             type_name.contains("FrankenConnection"),
             "health_check must use the FrankenSQLite connection type on the normal path: {type_name}"
         );
+    }
+
+    #[test]
+    fn health_check_archive_inventory_is_amortized_o1_via_epoch_cache() {
+        let _guard = crate::tool_util::READ_POOL_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tool_util::reset_read_archive_inventory_cache();
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage_root = temp.path().join("storage");
+        let db_path = temp.path().join("health-cache.sqlite3");
+        let repo = git2::Repository::init(&storage_root).expect("init archive repo");
+
+        let project_dir = storage_root.join("projects").join("cache-project");
+        let agent_dir = project_dir.join("agents").join("Alice");
+        let message_dir = project_dir.join("messages").join("2026").join("07");
+        std::fs::create_dir_all(&agent_dir).expect("create agent dir");
+        std::fs::create_dir_all(&message_dir).expect("create message dir");
+        std::fs::write(
+            project_dir.join("project.json"),
+            r#"{"slug":"cache-project","human_key":"/cache-project"}"#,
+        )
+        .expect("write project metadata");
+        std::fs::write(
+            agent_dir.join("profile.json"),
+            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-07-01T12:00:00Z","last_active_ts":"2026-07-01T12:00:00Z"}"#,
+        )
+        .expect("write agent profile");
+        std::fs::write(
+            message_dir.join("2026-07-01T12-00-00Z__first__1.md"),
+            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[],\"subject\":\"First\"}\n---\nbody\n",
+        )
+        .expect("write first message");
+
+        {
+            let mut index = repo.index().expect("open git index");
+            index
+                .add_all(["projects"], git2::IndexAddOption::DEFAULT, None)
+                .expect("stage archive tree");
+            index.write().expect("write git index");
+            let tree_id = index.write_tree().expect("write git tree");
+            let tree = repo.find_tree(tree_id).expect("load git tree");
+            let sig = git2::Signature::now("test", "test@example.com").expect("git signature");
+            repo.commit(Some("HEAD"), &sig, &sig, "seed archive", &tree, &[])
+                .expect("commit archive tree");
+        }
+        std::fs::write(
+            storage_root
+                .join(".git")
+                .join(mcp_agent_mail_storage::ARCHIVE_EPOCH_FILE_NAME),
+            format!("1{}", "aa".repeat(16)),
+        )
+        .expect("write epoch token");
+
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("init schema");
+        conn.query_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'cache-project', '/cache-project', 0)",
+            &[],
+        )
+        .expect("insert project");
+        conn.query_sync(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (1, 1, 'Alice', 'coder', 'test', '', 0, 0, 'auto', 'auto')",
+            &[],
+        )
+        .expect("insert agent");
+        conn.query_sync(
+            "INSERT INTO messages (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments) \
+             VALUES (1, 1, 1, 'First', 'body', 'normal', 0, 0, '[]')",
+            &[],
+        )
+        .expect("insert message");
+        drop(conn);
+
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
+                ("STORAGE_ROOT", &storage_root.display().to_string()),
+            ],
+            || {
+                Config::reset_cached();
+                crate::tool_util::reset_read_archive_inventory_cache();
+                let cx = Cx::for_testing();
+                let ctx = McpContext::new(cx, 1);
+                for call_idx in 0..5 {
+                    let raw = health_check(&ctx).expect("health_check ok");
+                    let value: serde_json::Value =
+                        serde_json::from_str(&raw).expect("parse health_check json");
+                    assert_eq!(value["status"], "ok", "call {call_idx}: {value}");
+                    assert_eq!(
+                        value["semantic_readiness"]["status"], "ok",
+                        "call {call_idx}: {value}"
+                    );
+                }
+                assert_eq!(
+                    crate::tool_util::read_archive_inventory_scan_count(),
+                    1,
+                    "repeated health_check calls on an unchanged epoch-stamped archive must scan only once (O(1) amortized)"
+                );
+
+                // Simulate a new archive message landing with an epoch token advance while SQLite lags.
+                std::fs::write(
+                    message_dir.join("2026-07-01T12-01-00Z__second__2.md"),
+                    "---json\n{\"id\":2,\"from\":\"Alice\",\"to\":[],\"subject\":\"Second\"}\n---\nbody\n",
+                )
+                .expect("write second message");
+                std::fs::write(
+                    storage_root
+                        .join(".git")
+                        .join(mcp_agent_mail_storage::ARCHIVE_EPOCH_FILE_NAME),
+                    format!("1{}", "bb".repeat(16)),
+                )
+                .expect("advance epoch token");
+
+                let raw = health_check(&ctx).expect("health_check after drift");
+                let value: serde_json::Value =
+                    serde_json::from_str(&raw).expect("parse health_check json");
+                assert_eq!(
+                    crate::tool_util::read_archive_inventory_scan_count(),
+                    2,
+                    "epoch token advance must invalidate cached archive inventory on next health_check"
+                );
+                assert_eq!(
+                    value["status"], "error",
+                    "health_check must report error when archive advances ahead of SQLite: {value}"
+                );
+            },
+        );
+        crate::tool_util::reset_read_archive_inventory_cache();
     }
 
     #[test]

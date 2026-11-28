@@ -26,8 +26,31 @@ use std::time::UNIX_EPOCH;
 #[path = "recovery_retention_namespace.rs"]
 mod namespace;
 
+#[path = "recovery_retention_staging.rs"]
+pub mod staging;
+
+pub use staging::{ProactiveBackupStagingInventory, inspect_proactive_backup_staging};
+
+// Only a Linux test builds non-Unicode staging names from the prefix.
+#[cfg(all(test, target_os = "linux"))]
+use staging::PROACTIVE_STAGING_PREFIX;
+#[cfg(test)]
+use staging::inspect_proactive_backup_staging_with_limit;
+
 #[cfg(unix)]
-pub use namespace::{CompletedReclaimMove, ReclaimDirectory};
+pub use namespace::{
+    CompletedReclaimDelete, CompletedReclaimMove, ReclaimDirectory, ReclaimedFileBytes,
+    delete_empty_reclaim_directory,
+};
+
+#[cfg(unix)]
+pub(crate) use namespace::{
+    delete_inventoried_file, delete_superseded_snapshot_file, preflight_inventoried_file_readers,
+    preflight_superseded_snapshot_readers,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) use namespace::preflight_current_thread_file_locks;
 
 #[cfg(all(test, unix))]
 use namespace::{
@@ -313,13 +336,22 @@ pub fn enumerate_forensic_bundles(storage_root: &Path) -> Vec<DebrisArtifact> {
     out
 }
 
-/// Recognize the complete legacy `corrupt<N>` suffix (br-kp1in.36).
+/// Recognize the legacy `corrupt<N>` and `corrupt<N>-<ts>` suffixes (br-kp1in.36).
 /// Callers must first establish the exact database/companion namespace. Do
 /// not accept a bare `corrupt`, appended metadata, or Unicode digit lookalikes.
 fn is_numbered_corrupt_suffix(suffix: &[u8]) -> bool {
-    suffix
-        .strip_prefix(b"corrupt")
-        .is_some_and(|ordinal| !ordinal.is_empty() && ordinal.iter().all(u8::is_ascii_digit))
+    let Some(rest) = suffix.strip_prefix(b"corrupt") else {
+        return false;
+    };
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    match &rest[digits..] {
+        b"" => true,
+        [b'-', payload @ ..] => !payload.is_empty(),
+        _ => false,
+    }
 }
 
 /// Classify only an artifact suffix of this exact configured database family.
@@ -637,127 +669,6 @@ pub fn inspect_storage_backups(database_path: &Path) -> std::io::Result<BackupIn
     Ok(inventory)
 }
 
-const PROACTIVE_STAGING_PREFIX: &[u8] = b".mcp-agent-mail-proactive-backup-";
-const MAX_STAGING_INVENTORY_ENTRIES: usize = 16_384;
-
-/// Read-only footprint of proactive-backup stages beside the database.
-///
-/// Stage names do not identify a mailbox. This intentionally covers the whole
-/// database parent, just like automatic backup admission. It includes active
-/// and failed stages; neither a name nor this inventory authorizes reclamation.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ProactiveBackupStagingInventory {
-    pub directories: usize,
-    /// Logical regular-file lengths, not allocated blocks. Sparse files count
-    /// fully, matching the admission budget; no `SQLite` file is opened.
-    pub bytes: u64,
-}
-
-/// Inspect all staging-shaped directories beside the configured database.
-///
-/// Unlike admission's count-only early refusal, health needs the whole bounded
-/// footprint even when there are already more than three stages. Read failures,
-/// symlinks, special files, byte overflow, and an exhausted entry budget return
-/// unavailable evidence, never a successful empty or truncated inventory.
-/// Missing parents remain empty during first-run bootstrap. This is a live
-/// metadata observation, not a transactional snapshot or a hostile-user sandbox.
-pub fn inspect_proactive_backup_staging(
-    database_path: &Path,
-) -> std::io::Result<ProactiveBackupStagingInventory> {
-    inspect_proactive_backup_staging_with_limit(database_path, MAX_STAGING_INVENTORY_ENTRIES)
-}
-
-fn staging_inventory_error(message: impl Into<String>) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
-}
-
-fn inspect_proactive_backup_staging_with_limit(
-    database_path: &Path,
-    max_entries: usize,
-) -> std::io::Result<ProactiveBackupStagingInventory> {
-    if database_path.file_name().is_none() {
-        return Ok(ProactiveBackupStagingInventory::default());
-    }
-    // Freeze relative paths once; do not change the process working directory.
-    let primary = if database_path.is_absolute() {
-        database_path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(database_path)
-    };
-    let parent = primary
-        .parent()
-        .ok_or_else(|| staging_inventory_error("staging inventory database has no parent"))?;
-    match std::fs::symlink_metadata(parent) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(staging_inventory_error(
-                "staging inventory database parent is not a real directory",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ProactiveBackupStagingInventory::default());
-        }
-        Err(error) => return Err(error),
-    }
-    let mut remaining = max_entries;
-    let mut visit = || -> std::io::Result<()> {
-        remaining = remaining.checked_sub(1).ok_or_else(|| {
-            staging_inventory_error("proactive backup staging inventory entry limit exceeded")
-        })?;
-        Ok(())
-    };
-    let mut inventory = ProactiveBackupStagingInventory::default();
-    let mut pending = Vec::new();
-    for entry in std::fs::read_dir(parent)? {
-        let entry = entry?;
-        visit()?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(PROACTIVE_STAGING_PREFIX)
-        {
-            continue;
-        }
-        let path = entry.path();
-        if !std::fs::symlink_metadata(&path)?.file_type().is_dir() {
-            return Err(staging_inventory_error(format!(
-                "staging-shaped entry {} is not a real directory",
-                path.display()
-            )));
-        }
-        inventory.directories += 1; // Bounded by the entry budget.
-        pending.push(path);
-    }
-    while let Some(directory) = pending.pop() {
-        // Recheck before descent, as the admission inventory does. Never
-        // intentionally follow a substituted symlink into an unrelated tree.
-        if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
-            return Err(staging_inventory_error(
-                "proactive backup staging directory changed type during inventory",
-            ));
-        }
-        for entry in std::fs::read_dir(&directory)? {
-            let entry = entry?;
-            visit()?;
-            let path = entry.path();
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if metadata.file_type().is_dir() {
-                pending.push(path);
-            } else if metadata.file_type().is_file() {
-                inventory.bytes = inventory.bytes.checked_add(metadata.len()).ok_or_else(|| {
-                    staging_inventory_error("proactive backup staging byte count overflow")
-                })?;
-            } else {
-                return Err(staging_inventory_error(format!(
-                    "proactive backup staging entry {} is a symlink or special file; footprint unavailable",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(inventory)
-}
-
 // ────────────────────────────────────────────────────────────────────────────
 // Combined retention resident footprint (GH#210, br-kp1in.36).
 // ────────────────────────────────────────────────────────────────────────────
@@ -775,6 +686,9 @@ pub struct RetentionResidentStats {
     pub recovery_debris_artifacts: usize,
     pub direct_backup_only_artifacts: usize,
     pub reclaimable_staging_bytes: u64,
+    /// Complete parent-wide staging inventory, including legacy inspection
+    /// files. Its artifact count can block backups even below byte alarms.
+    pub proactive_backup_staging: ProactiveBackupStagingInventory,
     /// Total resident logical bytes, including parent-wide proactive stages.
     pub resident_bytes: u64,
     pub live_database_bytes: Option<u64>,
@@ -881,6 +795,7 @@ pub fn retention_resident_stats(
         recovery_debris_artifacts: recovery_debris.len(),
         direct_backup_only_artifacts,
         reclaimable_staging_bytes: staging_bytes,
+        proactive_backup_staging: proactive_staging,
         resident_bytes: recovery_bytes
             .saturating_add(direct_backup_only_bytes)
             .saturating_add(staging_bytes)
@@ -891,6 +806,14 @@ pub fn retention_resident_stats(
         resident_bytes_by_category,
         reclaimable_bytes,
     })
+}
+
+/// A reclaim rename completed, but durability or namespace revalidation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnconfirmedReclaimMove {
+    pub source: PathBuf,
+    /// Requested destination spelling. A concurrent move may have changed it.
+    pub requested_destination: PathBuf,
 }
 
 /// Outcome of [`consolidate_debris`].
@@ -904,6 +827,30 @@ pub struct ReclaimOutcome {
     /// requested destination and preserves evidence in the retained directory.
     /// Its pathname may have changed; never blindly retry or roll back it.
     pub failures: Vec<(PathBuf, String)>,
+    /// The subset of failures for which a rename already completed.
+    pub unconfirmed_moves: Vec<UnconfirmedReclaimMove>,
+}
+
+#[cfg(unix)]
+impl ReclaimOutcome {
+    fn record_move(&mut self, artifact: &DebrisArtifact, result: std::io::Result<PathBuf>) {
+        match result {
+            Ok(_) => {
+                self.moved += 1;
+                self.moved_bytes = self.moved_bytes.saturating_add(artifact.bytes);
+            }
+            Err(error) => {
+                if let Some(moved) = CompletedReclaimMove::from_io_error(&error) {
+                    self.unconfirmed_moves.push(UnconfirmedReclaimMove {
+                        source: artifact.path.clone(),
+                        requested_destination: moved.requested_destination().to_path_buf(),
+                    });
+                }
+                self.failures
+                    .push((artifact.path.clone(), error.to_string()));
+            }
+        }
+    }
 }
 
 /// Consolidate (MOVE — never delete) the planned debris into `dest_dir`.
@@ -946,13 +893,8 @@ pub fn consolidate_debris(plan: &ReclaimPlan, dest_dir: &Path) -> std::io::Resul
         let destination = namespace::claim_reclaim_directory(&absolute(dest_dir))?;
         let mut outcome = ReclaimOutcome::default();
         for art in &plan.prune {
-            match namespace::move_recovery_debris_into(&absolute(&art.path), &destination) {
-                Ok(_) => {
-                    outcome.moved += 1;
-                    outcome.moved_bytes = outcome.moved_bytes.saturating_add(art.bytes);
-                }
-                Err(error) => outcome.failures.push((art.path.clone(), error.to_string())),
-            }
+            let result = namespace::move_recovery_debris_into(&absolute(&art.path), &destination);
+            outcome.record_move(art, result);
         }
         Ok(outcome)
     }
@@ -1133,18 +1075,23 @@ mod tests {
                 ".lock",
             ] {
                 for ordinal in ["0", "1", "70", "18446744073709551615"] {
-                    let name = format!("{database}{companion}.corrupt{ordinal}");
-                    assert_eq!(
-                        classify_recovery_debris_file(OsStr::new(database), OsStr::new(&name)),
-                        Some(DebrisCategory::CorruptQuarantine),
-                        "{name}"
-                    );
-                    if matches!(companion, "" | "-wal" | "-shm") {
+                    for suffix in [
+                        format!("corrupt{ordinal}"),
+                        format!("corrupt{ordinal}-20260929"),
+                    ] {
+                        let name = format!("{database}{companion}.{suffix}");
                         assert_eq!(
-                            classify_backup_file(OsStr::new(database), OsStr::new(&name)),
-                            Some(BackupKind::Corrupt),
+                            classify_recovery_debris_file(OsStr::new(database), OsStr::new(&name)),
+                            Some(DebrisCategory::CorruptQuarantine),
                             "{name}"
                         );
+                        if matches!(companion, "" | "-wal" | "-shm") {
+                            assert_eq!(
+                                classify_backup_file(OsStr::new(database), OsStr::new(&name)),
+                                Some(BackupKind::Corrupt),
+                                "{name}"
+                            );
+                        }
                     }
                 }
             }
@@ -1159,6 +1106,7 @@ mod tests {
         }
         for name in [
             "mail.db.corrupt",
+            "mail.db.corrupt1-",
             "mail.db.corrupt1.meta.json",
             "mail.db.corrupt1notes",
             "mail.db.corrupt1.bak",
@@ -2076,7 +2024,26 @@ mod tests {
         assert!(message.contains(&dest.join("evidence").display().to_string()));
         assert!(message.contains("durability is unconfirmed"));
         assert!(message.contains("do not retry or roll back"));
-        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+
+        let artifact = DebrisArtifact {
+            path: source.clone(),
+            bytes: 15,
+            modified_us: 0,
+            category: DebrisCategory::CorruptQuarantine,
+        };
+        let mut outcome = ReclaimOutcome::default();
+        outcome.record_move(&artifact, Err(error));
+        assert_eq!(outcome.moved, 0);
+        assert_eq!(outcome.moved_bytes, 0);
+        assert_eq!(outcome.failures, [(source.clone(), message)]);
+        assert_eq!(
+            outcome.unconfirmed_moves,
+            [UnconfirmedReclaimMove {
+                source,
+                requested_destination: dest.join("evidence"),
+            }],
+        );
     }
 
     #[cfg(unix)]
@@ -2335,7 +2302,9 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // APFS and HFS+ refuse non-UTF-8 names (EILSEQ), so this byte-path case
+    // cannot occur on macOS.
+    #[cfg(target_os = "linux")]
     #[test]
     fn recovery_inventory_preserves_non_unicode_database_identity() {
         use std::os::unix::ffi::OsStringExt;
@@ -2442,6 +2411,7 @@ mod tests {
             inspect_proactive_backup_staging(&primary).unwrap(),
             ProactiveBackupStagingInventory {
                 directories: 6,
+                legacy_files: 0,
                 bytes: 186,
             }
         );
@@ -2601,7 +2571,9 @@ mod tests {
         assert!(inspect_proactive_backup_staging(&outside.join("database-alias/mail.db")).is_err());
     }
 
-    #[cfg(unix)]
+    // APFS and HFS+ refuse non-UTF-8 names (EILSEQ), so this byte-path case
+    // cannot occur on macOS.
+    #[cfg(target_os = "linux")]
     #[test]
     fn proactive_staging_inventory_preserves_non_unicode_names_and_sparse_lengths() {
         use std::os::unix::ffi::OsStringExt;
