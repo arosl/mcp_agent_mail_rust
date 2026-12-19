@@ -13,8 +13,8 @@ use crate::error::DbError;
 use crate::pool::DbPool;
 use crate::search_planner::{
     Direction, DocKind, Importance, PlanMethod, PlanParam, RankingMode, RecoverySuggestion,
-    ScopePolicy, SearchCursor, SearchQuery, SearchResponse, SearchResult, TextFieldScope,
-    ZeroResultGuidance, plan_search,
+    ScopePolicy, SearchCursor, SearchPlan, SearchQuery, SearchResponse, SearchResult,
+    TextFieldScope, ZeroResultGuidance, plan_legacy_message_search, plan_search,
 };
 use crate::search_scope::{
     RedactionPolicy, ScopeAuditSummary, ScopeContext, ScopedSearchResult, apply_scope,
@@ -72,7 +72,7 @@ use sqlmodel_core::{Connection, Value};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "hybrid")]
+#[cfg(any(feature = "hybrid", feature = "tantivy-engine"))]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -257,14 +257,23 @@ fn resolve_search_engine(options: &SearchOptions) -> SearchEngine {
     engine_for(options, &mcp_agent_mail_core::Config::get().search_rollout)
 }
 
-/// Semantic retrieval embeds whole messages, so it cannot keep a query to
-/// the subject or the body; such a query runs on the lexical tier, whose
-/// parser and SQL plan both scope every term.
-fn engine_for_text_fields(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
-    if query.text_fields == TextFieldScope::SubjectAndBody {
-        engine
-    } else {
+/// Apply query and compiled-tier capabilities after rollout policy. Semantic
+/// retrieval embeds whole messages and cannot enforce lexical operators, so
+/// explicit text-field scopes and structured semantic queries use the lexical
+/// parser. Portable hybrid and auto queries also run lexical directly:
+/// wrapping the only available source in hybrid fusion would truncate cursor
+/// pagination to a fixed candidate prefix.
+fn engine_for_query(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
+    if query.text_fields != TextFieldScope::SubjectAndBody
+        || (matches!(
+            engine,
+            SearchEngine::Semantic | SearchEngine::Hybrid | SearchEngine::Auto
+        ) && crate::query_assistance::requires_lexical_semantics(&query.text))
+        || (!SEMANTIC_TIER_COMPILED && matches!(engine, SearchEngine::Hybrid | SearchEngine::Auto))
+    {
         SearchEngine::Lexical
+    } else {
+        engine
     }
 }
 
@@ -339,8 +348,8 @@ fn query_assistance_payload(query: &SearchQuery) -> Option<QueryAssistance> {
 
 /// Apply the `field:value` hints `parse_query_assistance` recognises as the
 /// filters they name, with the hints taken out of the text: `from:` (sender),
-/// `thread:`, `importance:`, `after:`, `before:`, and `project:` (by slug, on
-/// an unscoped search only). An explicit facet wins over a hint. Only hints
+/// `thread:`, `importance:`, `after:`, `before:`, and `project:` (by slug,
+/// within the supplied product if any). An explicit facet wins over a hint. Only hints
 /// that took effect are reported in the assistance payload.
 /// Invalid or unresolved active filters fail the query: removing a filter
 /// must never silently broaden a search to other dates, priorities or projects.
@@ -411,7 +420,7 @@ async fn apply_query_hints(
                 }
                 true
             }
-            "project" if hinted.project_id.is_none() && hinted.product_id.is_none() => {
+            "project" if hinted.project_id.is_none() => {
                 match crate::queries::get_project_by_slug(cx, pool, &hint.value).await {
                     Outcome::Ok(project) => {
                         let Some(id) = project.id else {
@@ -620,15 +629,6 @@ fn importance_filter_requires_sql_plan(query: &SearchQuery) -> bool {
     !(exactly_urgent || high_or_urgent || exactly_normal || exactly_low)
 }
 
-fn scoped_project_set_requires_sql_plan(query: &SearchQuery) -> bool {
-    matches!(
-        query.scope,
-        ScopePolicy::ProjectSet {
-            ref allowed_project_ids,
-        } if !allowed_project_ids.is_empty()
-    )
-}
-
 /// Use the SQL planner when correctness depends on filters or ordering that
 /// the Tantivy index cannot enforce before candidate truncation.
 fn message_query_requires_sql_plan(query: &SearchQuery) -> bool {
@@ -642,7 +642,7 @@ fn message_query_requires_sql_plan(query: &SearchQuery) -> bool {
         || query.ack_required.is_some()
         || query_needs_recipient_filter(query)
         || importance_filter_requires_sql_plan(query)
-        || scoped_project_set_requires_sql_plan(query)
+        || matches!(query.scope, ScopePolicy::ProjectSet { .. })
         // A numeric thread id includes its root message, which the index's
         // thread_id field does not carry.
         || query
@@ -1178,9 +1178,9 @@ struct LexicalReadinessSource {
 }
 
 #[cfg(feature = "tantivy-engine")]
-fn lexical_readiness_sources() -> &'static Mutex<HashMap<String, LexicalReadinessSource>> {
-    static SOURCES: OnceLock<Mutex<HashMap<String, LexicalReadinessSource>>> = OnceLock::new();
-    SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+fn lexical_readiness_sources() -> &'static RwLock<HashMap<String, LexicalReadinessSource>> {
+    static SOURCES: OnceLock<RwLock<HashMap<String, LexicalReadinessSource>>> = OnceLock::new();
+    SOURCES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// No database or filesystem work is performed here.
@@ -1199,7 +1199,9 @@ pub fn lexical_readiness(pool: &DbPool) -> LexicalReadiness {
         let Some(bridge) = crate::search_v3::try_get_bridge() else {
             return state;
         };
-        let Ok(sources) = lexical_readiness_sources().try_lock() else {
+        // Health probes can arrive in bursts. Other readers are compatible,
+        // but a source replacement in progress still withholds admission.
+        let Ok(sources) = lexical_readiness_sources().try_read() else {
             return state;
         };
         let Some(source) = sources.get(&pool.engine_identity_key()) else {
@@ -1352,7 +1354,7 @@ pub async fn probe_lexical_readiness(cx: &Cx, pool: &DbPool) -> Outcome<LexicalR
         {
             return lexical_failure(cx, map_bridge_bootstrap_error(&error));
         }
-        match lexical_readiness_sources().lock() {
+        match lexical_readiness_sources().write() {
             Ok(mut sources) => {
                 sources.insert(
                     pool.engine_identity_key(),
@@ -2031,7 +2033,7 @@ pub fn refresh_lexical_index_cancellable(
         if result.is_err() {
             // Even a preflight/open error revokes this pool's earlier proof.
             // Never revoke an unrelated process-global bridge after a switch.
-            let bound_source = lexical_readiness_sources().lock().ok().and_then(|sources| {
+            let bound_source = lexical_readiness_sources().read().ok().and_then(|sources| {
                 sources.get(&pool.engine_identity_key()).and_then(|source| {
                     source
                         .bridge
@@ -5226,7 +5228,13 @@ fn orchestrate_hybrid_results(
         duplicates_removed = prepared.counts.duplicates_removed,
         "hybrid candidate orchestration completed"
     );
-    emit_hybrid_budget_evidence(query, derivation, &prepared.counts, governor);
+    let entry = hybrid_budget_evidence(requested_limit, derivation, &prepared.counts, governor);
+    if append_evidence_entry_if_configured(&entry).is_err() {
+        tracing::debug!(
+            target: "search.metrics",
+            "failed to append hybrid budget evidence entry"
+        );
+    }
 
     merged
 }
@@ -5430,12 +5438,14 @@ const fn mode_label(mode: CandidateMode) -> &'static str {
     }
 }
 
-fn emit_hybrid_budget_evidence(
-    query: &SearchQuery,
+// The evidence writer only needs derived metrics. Keep the query, thread
+// identifier and result documents outside this boundary.
+fn hybrid_budget_evidence(
+    requested_limit: usize,
     derivation: &CandidateBudgetDerivation,
     counts: &CandidateStageCounts,
     governor: HybridBudgetGovernorState,
-) {
+) -> EvidenceLedgerEntry {
     let confidence = decision_confidence(&derivation.decision);
     let action_label = match derivation.decision.chosen_action {
         crate::search_candidates::CandidateBudgetAction::LexicalDominant => "lexical_dominant",
@@ -5445,10 +5455,9 @@ fn emit_hybrid_budget_evidence(
     };
     let mode = derivation.decision.mode;
     let decision_id = format!(
-        "search.hybrid_budget:{}:{}:{}",
+        "search.hybrid_budget:{}:{}:{requested_limit}",
         crate::timestamps::now_micros(),
-        mode_label(mode),
-        query.effective_limit()
+        mode_label(mode)
     );
     let mut entry = EvidenceLedgerEntry::new(
         decision_id,
@@ -5456,10 +5465,9 @@ fn emit_hybrid_budget_evidence(
         action_label,
         confidence,
         serde_json::json!({
-            "query_text": query.text,
             "query_class": derivation.decision.query_class,
             "mode": mode_label(mode),
-            "requested_limit": query.effective_limit(),
+            "requested_limit": requested_limit,
             "budget": derivation.budget,
             "posterior": derivation.decision.posterior,
             "action_losses": derivation.decision.action_losses,
@@ -5473,15 +5481,7 @@ fn emit_hybrid_budget_evidence(
     );
     entry.expected_loss = Some(derivation.decision.chosen_expected_loss);
     entry.expected = Some("budgeted hybrid retrieval with deterministic fusion input".to_string());
-    entry.trace_id.clone_from(&query.thread_id);
-
-    if let Err(error) = append_evidence_entry_if_configured(&entry) {
-        tracing::debug!(
-            target: "search.metrics",
-            error = %error,
-            "failed to append hybrid budget evidence entry"
-        );
-    }
+    entry
 }
 
 fn record_legacy_error_metrics(metric_key: &str, latency_us: u64, track_telemetry: bool) {
@@ -5658,7 +5658,7 @@ fn build_search_cache_key(
     use std::hash::{Hash, Hasher};
 
     let filter = query.to_search_filter();
-    let engine_mode = engine_for_text_fields(resolve_search_engine(options), query);
+    let engine_mode = engine_for_query(resolve_search_engine(options), query);
     let mode = engine_to_search_mode(engine_mode);
     let mut discriminator_hasher = DefaultHasher::new();
     cache_scope_discriminator(query).hash(&mut discriminator_hasher);
@@ -5751,7 +5751,7 @@ pub async fn execute_search(
         // Counted once per executed query (the cache key resolves it again).
         global_metrics().search.record_semantic_killswitch();
     }
-    let engine = engine_for_text_fields(resolved_engine, query);
+    let engine = engine_for_query(resolved_engine, query);
     let needs_lexical_freshness = matches!(
         engine,
         SearchEngine::Lexical | SearchEngine::Hybrid | SearchEngine::Auto
@@ -5812,21 +5812,29 @@ pub async fn execute_search(
 
     #[allow(deprecated)]
     if matches!(engine, SearchEngine::Legacy | SearchEngine::Shadow) {
-        let limit = pagination_fetch_limit(query, legacy_candidate_limit(query));
-        let raw_results = match legacy_sql_candidate_results(cx, pool, query, limit).await {
+        let plan = match plan_legacy_message_search(query) {
+            Ok(plan) => plan,
+            Err(error) => return Outcome::Err(error),
+        };
+        let mut raw_results = match query_search_plan(cx, pool, &plan, query.doc_kind).await {
             Outcome::Ok(results) => results,
             Outcome::Err(err) => return Outcome::Err(err),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
+        // SQL applies the same ID order and boundary before LIMIT on every
+        // page. If a candidate disappears during canonicalization, continue
+        // from the last examined row so later matches stay reachable.
+        let next_cursor = compute_next_cursor(&raw_results, query.effective_limit(), query.ranking);
+        for result in &mut raw_results {
+            result.score = None;
+        }
         let raw_results = match canonicalize_message_results(cx, pool, query, raw_results).await {
             Outcome::Ok(results) => results,
             Outcome::Err(err) => return Outcome::Err(err),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
-        let raw_results = apply_cursor_window(raw_results, query);
-        let raw_results = trim_search_results_to_limit(raw_results, query.effective_limit());
         let explain = if query.explain {
             Some(build_v3_query_explain(query, engine, None))
         } else {
@@ -5839,7 +5847,11 @@ pub async fn execute_search(
         global_metrics()
             .search
             .record_legacy_query(latency_us, false);
-        let resp = finish_scoped_response(raw_results, query, options, assistance.clone(), explain);
+        let mut resp =
+            finish_scoped_response(raw_results, query, options, assistance.clone(), explain);
+        if let Outcome::Ok(ref mut response) = resp {
+            response.next_cursor = next_cursor;
+        }
         if cache_allowed && let Outcome::Ok(ref val) = resp {
             cache.put(cache_key, val.clone());
         }
@@ -6252,6 +6264,7 @@ fn semantic_index_is_foreign_to_pool(pool: &DbPool) -> bool {
 /// from the supplied pool (no Search V3 lexical bridge), so it keeps working when
 /// reads are served from a reconstructed archive snapshot whose lexical index was
 /// never built.
+#[cfg(not(feature = "tantivy-engine"))]
 async fn legacy_sql_candidate_results(
     cx: &Cx,
     pool: &DbPool,
@@ -6467,6 +6480,32 @@ async fn hydrate_plan_recipients(
     Outcome::Ok(results)
 }
 
+async fn query_search_plan(
+    cx: &Cx,
+    pool: &DbPool,
+    plan: &SearchPlan,
+    doc_kind: DocKind,
+) -> Outcome<Vec<SearchResult>, DbError> {
+    if plan.method == PlanMethod::Empty && plan.sql.is_empty() {
+        return Outcome::Ok(Vec::new());
+    }
+    let conn = match pool.acquire(cx).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let params = plan
+        .params
+        .iter()
+        .map(plan_param_to_value)
+        .collect::<Vec<_>>();
+    conn.query(cx, &plan.sql, &params)
+        .await
+        .map(|rows| map_planned_rows(rows, doc_kind))
+        .map_err(|err| DbError::Sqlite(err.to_string()))
+}
+
 async fn execute_sql_plan_search(
     cx: &Cx,
     pool: &DbPool,
@@ -6482,27 +6521,11 @@ async fn execute_sql_plan_search(
     let budgeted_query = product_sql_budgeted_query(query, product_sql_budget);
     let query = &budgeted_query;
     let plan = plan_search(query);
-    let raw_results = if plan.method == PlanMethod::Empty && plan.sql.is_empty() {
-        Vec::new()
-    } else {
-        let conn = match pool.acquire(cx).await {
-            Outcome::Ok(conn) => conn,
-            Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-        };
-        let params = plan
-            .params
-            .iter()
-            .map(plan_param_to_value)
-            .collect::<Vec<_>>();
-        let rows = match conn.query(cx, &plan.sql, &params).await {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-        };
-        map_planned_rows(rows, query.doc_kind)
+    let raw_results = match query_search_plan(cx, pool, &plan, query.doc_kind).await {
+        Outcome::Ok(results) => results,
+        Outcome::Err(err) => return Outcome::Err(err),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
     let raw_results = match hydrate_plan_recipients(cx, pool, query, raw_results).await {
         Outcome::Ok(results) => results,
@@ -6744,6 +6767,16 @@ mod tests {
                 ],
             )
             .unwrap();
+            // GH#404 seeds the file-backed identity during initial checkout.
+            // Recreate an unseeded legacy mailbox for the read-only probe,
+            // then restore the checkpoint's generation before indexing.
+            let generation = crate::queries::db_generation_id_conn(&conn)
+                .expect("file-backed recovery checkpoint generation");
+            assert_eq!(
+                conn.execute_sync("DELETE FROM db_identity WHERE singleton = 0", &[])
+                    .unwrap(),
+                1
+            );
             assert!(crate::queries::db_generation_id_conn(&conn).is_none());
             let before = probe_lexical_readiness(&cx, &pool)
                 .await
@@ -6758,6 +6791,11 @@ mod tests {
                 !before.verified,
                 "bridge existence alone cannot certify this pool"
             );
+            conn.execute_sync(
+                "INSERT INTO db_identity(singleton, generation_id) VALUES (0, ?)",
+                &[Value::Text(generation.clone())],
+            )
+            .unwrap();
             let query = SearchQuery {
                 limit: Some(1),
                 explain: true,
@@ -6785,7 +6823,21 @@ mod tests {
                 .into_result()
                 .unwrap();
             assert!(ready.initialized && ready.available && ready.verified && !ready.backfilling);
+            assert_eq!(
+                crate::queries::db_generation_id_conn(&conn),
+                Some(generation)
+            );
             assert!(!ready.catch_up_required);
+            assert_eq!(lexical_readiness(&pool), ready);
+            {
+                // Hold another request's read access across this lookup.
+                // A writer must still make the proof unavailable immediately.
+                let reader = lexical_readiness_sources().read().unwrap();
+                assert_eq!(lexical_readiness(&pool), ready);
+                drop(reader);
+                let _writer = lexical_readiness_sources().write().unwrap();
+                assert!(!lexical_readiness(&pool).initialized);
+            }
             assert_eq!(lexical_readiness(&pool), ready);
 
             conn.execute_sync(
@@ -6858,6 +6910,48 @@ mod tests {
 
     /// `AM_SEARCH_ENGINE_FOR_<TOOL>` and `AM_SEARCH_SEMANTIC_ENABLED` were
     /// parsed but never consulted: every query ran the global engine.
+    #[test]
+    #[allow(deprecated)]
+    fn query_semantics_preserve_plain_search_and_historical_engine_policy() {
+        let structured = SearchQuery::messages("auth NOT timeout", 1);
+        for engine in [
+            SearchEngine::Semantic,
+            SearchEngine::Hybrid,
+            SearchEngine::Auto,
+        ] {
+            assert_eq!(engine_for_query(engine, &structured), SearchEngine::Lexical);
+        }
+        for engine in [SearchEngine::Legacy, SearchEngine::Shadow] {
+            assert_eq!(
+                engine_for_query(engine, &structured),
+                engine,
+                "historical engine semantics must remain opt-in"
+            );
+        }
+        for text in [
+            "POL-358 rollout",
+            "do not retry or restart",
+            "'twasn't ready",
+        ] {
+            let query = SearchQuery::messages(text, 1);
+            assert_eq!(
+                engine_for_query(SearchEngine::Semantic, &query),
+                SearchEngine::Semantic,
+                "plain explicit semantic queries retain their availability contract"
+            );
+            for engine in [SearchEngine::Hybrid, SearchEngine::Auto] {
+                assert_eq!(
+                    engine_for_query(engine, &query),
+                    if SEMANTIC_TIER_COMPILED {
+                        engine
+                    } else {
+                        SearchEngine::Lexical
+                    }
+                );
+            }
+        }
+    }
+
     #[test]
     fn engine_routing_honors_surface_overrides_and_the_semantic_kill_switch() {
         use mcp_agent_mail_core::config::SearchRolloutConfig;
@@ -6961,7 +7055,7 @@ mod tests {
     fn reset_lexical_bootstrap_tracking() {
         #[cfg(feature = "tantivy-engine")]
         lexical_readiness_sources()
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         lexical_bootstrap_state()
@@ -7448,6 +7542,182 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[cfg(all(feature = "tantivy-engine", not(feature = "hybrid")))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn portable_hybrid_and_auto_search_page_the_complete_lexical_corpus() {
+        if !run_semantic_enabled_search_test_in_child(
+            "search_service::tests::portable_hybrid_and_auto_search_page_the_complete_lexical_corpus",
+        ) {
+            return;
+        }
+        let _guard = SEARCH_BOOTSTRAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_lexical_bootstrap_tracking();
+        crate::search_v3::reset_bridge_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let pool = temp_file_pool(root.path(), "portable-pagination.sqlite3");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let mut projects = Vec::new();
+            for project_root in ["/portable-pagination", "/portable-pagination-foreign"] {
+                let project = crate::queries::ensure_project(&cx, &pool, project_root)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let project_id = project.id.unwrap();
+                let sender = crate::queries::register_agent(
+                    &cx, &pool, project_id, "BlueLake", "codex", "test", None, None, None,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                projects.push((project_id, sender.id.unwrap()));
+            }
+            let project_id = projects[0].0;
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for id in 1_i64..=121 {
+                // The foreign match is inside the date window and must never
+                // enter a page or displace a scoped cursor boundary.
+                let (row_project, row_sender) = projects[usize::from(id == 121)];
+                let created_ts = if id == 121 { 50 } else { id };
+                conn.execute_sync(
+                    "INSERT INTO messages \
+                     (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(row_project),
+                        Value::BigInt(row_sender),
+                        Value::Text("portablepagination".to_string()),
+                        Value::Text("portablepagination canonical body".to_string()),
+                        Value::BigInt(created_ts),
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+            drop(conn);
+
+            let base_query = SearchQuery {
+                explain: true,
+                time_range: crate::search_planner::TimeRange {
+                    min_ts: Some(5),
+                    max_ts: Some(110),
+                },
+                ..SearchQuery::messages("portablepagination", project_id)
+            };
+            assert!(!message_query_requires_sql_plan(&base_query));
+            let lexical_options = SearchOptions {
+                search_engine: Some(SearchEngine::Lexical),
+                ..Default::default()
+            };
+            let kill_switch_hits = global_metrics().snapshot().search.semantic_killswitch_hits;
+            for engine in [SearchEngine::Hybrid, SearchEngine::Auto] {
+                let options = SearchOptions {
+                    search_engine: Some(engine),
+                    ..Default::default()
+                };
+                // Both sizes hit the old 64-candidate ceiling well before the
+                // end of the 106 matching, scoped rows.
+                for page_size in [1, 3] {
+                    let mut query = SearchQuery {
+                        limit: Some(page_size),
+                        ..base_query.clone()
+                    };
+                    let mut ids = Vec::new();
+                    let mut cursors = HashSet::new();
+                    let mut methods = HashSet::new();
+                    let mut exhausted = false;
+                    for _ in 0..=120 {
+                        let page = execute_search(&cx, &pool, &query, &options)
+                            .await
+                            .into_result()
+                            .unwrap();
+                        assert!(page.results.len() <= page_size);
+                        methods.insert(page.explain.as_ref().unwrap().method.clone());
+                        for hit in page.results {
+                            assert_eq!(hit.result.project_id, Some(project_id));
+                            assert_eq!(hit.result.body, "portablepagination canonical body");
+                            ids.push(hit.result.id);
+                        }
+                        let Some(cursor) = page.next_cursor else {
+                            exhausted = true;
+                            break;
+                        };
+                        assert!(cursors.insert(cursor.clone()), "continuation must advance");
+                        query.cursor = Some(cursor);
+                    }
+                    assert!(
+                        exhausted,
+                        "{engine:?}/{page_size}: pagination must terminate"
+                    );
+                    assert_eq!(
+                        ids,
+                        (5..=110).collect::<Vec<_>>(),
+                        "{engine:?}/{page_size}: every matching row must remain reachable"
+                    );
+                    assert_eq!(methods, HashSet::from(["lexical_v3".to_string()]));
+                    assert_eq!(
+                        build_search_cache_key(&pool, &query, &options, 9),
+                        build_search_cache_key(&pool, &query, &lexical_options, 9),
+                        "portable fallback and lexical execution must share a cache mode"
+                    );
+                }
+
+                // A surviving boundary from the former lexical-only RRF path
+                // is refreshed against its current lexical score by identity.
+                let legacy_query = SearchQuery {
+                    limit: Some(3),
+                    cursor: Some(
+                        SearchCursor {
+                            score: 1.0 / (crate::search_fusion::DEFAULT_RRF_K + 65.0),
+                            id: 69,
+                        }
+                        .encode(),
+                    ),
+                    ..base_query.clone()
+                };
+                let resumed = execute_search(&cx, &pool, &legacy_query, &options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    resumed
+                        .results
+                        .iter()
+                        .map(|hit| hit.result.id)
+                        .collect::<Vec<_>>(),
+                    vec![70, 71, 72],
+                    "{engine:?}: a surviving pre-fallback cursor must continue"
+                );
+            }
+
+            // Explicit semantic requests still report unavailable capability.
+            let semantic_options = SearchOptions {
+                search_engine: Some(SearchEngine::Semantic),
+                ..Default::default()
+            };
+            assert!(matches!(
+                execute_search(&cx, &pool, &base_query, &semantic_options).await,
+                Outcome::Err(DbError::Sqlite(ref error))
+                    if error.contains("build without hybrid feature")
+            ));
+            assert_eq!(
+                global_metrics().snapshot().search.semantic_killswitch_hits,
+                kill_switch_hits,
+                "compiled capability fallback is not a rollout kill-switch hit"
+            );
+        });
+        crate::search_v3::reset_bridge_for_tests();
+        reset_lexical_bootstrap_tracking();
     }
 
     #[cfg(feature = "tantivy-engine")]
@@ -10566,6 +10836,52 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_budget_evidence_persists_counts_without_query_or_thread() {
+        let query = SearchQuery {
+            thread_id: Some("private-thread-id".into()),
+            limit: Some(7),
+            ..SearchQuery::messages("RE: private proposal /home/example/draft.txt", 1)
+        };
+        let derivation = CandidateBudget::derive_with_decision(
+            query.effective_limit(),
+            CandidateMode::Hybrid,
+            QueryClass::classify(&query.text),
+            CandidateBudgetConfig::default(),
+        );
+        let counts = CandidateStageCounts {
+            lexical_considered: 11,
+            ..CandidateStageCounts::default()
+        };
+        let entry = hybrid_budget_evidence(
+            query.effective_limit(),
+            &derivation,
+            &counts,
+            passthrough_governor(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("ledger.jsonl");
+        mcp_agent_mail_core::append_evidence_entry_to_path(&path, &entry).unwrap();
+        let line = std::fs::read_to_string(path).unwrap();
+        for forbidden in [
+            "private proposal",
+            "/home/example",
+            "private-thread-id",
+            "query_text",
+        ] {
+            assert!(!line.contains(forbidden));
+        }
+        let saved: EvidenceLedgerEntry = serde_json::from_str(&line).unwrap();
+        assert!(saved.trace_id.is_none());
+        assert_eq!(saved.evidence["requested_limit"], 7);
+        assert_eq!(saved.evidence["counts"]["lexical_considered"], 11);
+        assert_eq!(saved.evidence["mode"], "hybrid");
+    }
+
+    #[test]
     fn hybrid_orchestration_fuses_both_sources_before_limiting() {
         let query = SearchQuery {
             explain: true,
@@ -11327,6 +11643,318 @@ mod tests {
             }
         }
         (root, pool, primary.unwrap())
+    }
+
+    #[cfg(feature = "tantivy-engine")]
+    #[test]
+    fn thread_lexical_service_pages_canonical_message_backed_results() {
+        if !run_semantic_enabled_search_test_in_child(
+            "search_service::tests::thread_lexical_service_pages_canonical_message_backed_results",
+        ) {
+            return;
+        }
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("runtime context for real mailbox operations");
+            let (_root, pool, project) = query_hint_mailbox(&cx).await;
+            let project_id = project.id.unwrap();
+            let other_sender = crate::queries::register_agent(
+                &cx, &pool, project_id, "RedPeak", "codex", "test", None, None, None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET sender_id = ? WHERE id = 1",
+                &[Value::BigInt(other_sender.id.unwrap())],
+            )
+            .unwrap();
+            conn.execute_sync("UPDATE messages SET thread_id = 'thread-mail'", &[])
+                .unwrap();
+            drop(conn);
+
+            for search_engine in [Some(SearchEngine::Lexical), None] {
+                let options = SearchOptions {
+                    search_engine,
+                    ..Default::default()
+                };
+                let mut query = SearchQuery {
+                    doc_kind: DocKind::Thread,
+                    direction: Some(Direction::Outbox),
+                    agent_name: Some("BlueLake".to_string()),
+                    thread_id: Some("thread-mail".to_string()),
+                    limit: Some(1),
+                    ..SearchQuery::messages("commonmail", project_id)
+                };
+                assert!(!message_query_requires_sql_plan(&query));
+                let mut seen_cursors = HashSet::new();
+                for expected in [2, 3] {
+                    let page = execute_search(&cx, &pool, &query, &options)
+                        .await
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(page.results.len(), 1, "engine {search_engine:?}");
+                    let result = &page.results[0].result;
+                    assert_eq!(result.id, expected);
+                    assert_eq!(result.doc_kind, DocKind::Thread);
+                    assert_eq!(result.project_id, Some(project_id));
+                    assert_eq!(result.from_agent.as_deref(), Some("BlueLake"));
+                    assert_eq!(result.thread_id.as_deref(), Some("thread-mail"));
+                    assert_eq!(result.body, "retained message body");
+                    let cursor = page.next_cursor.expect("full-page continuation");
+                    assert!(seen_cursors.insert(cursor.clone()));
+                    query.cursor = Some(cursor);
+                }
+                let terminal = execute_search(&cx, &pool, &query, &options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(terminal.results.is_empty());
+                assert!(terminal.next_cursor.is_none());
+
+                query.cursor = None;
+                query.agent_name = Some("RedPeak".to_string());
+                let other_outbox = execute_search(&cx, &pool, &query, &options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(other_outbox.results.len(), 1);
+                assert_eq!(other_outbox.results[0].result.id, 1);
+            }
+        });
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn shadow_keyword_search_pages_in_id_order_within_project() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let (_root, pool, project) = query_hint_mailbox(&cx).await;
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_sync("UPDATE messages SET importance = 'LOW' WHERE id = 3", &[])
+                .unwrap();
+            drop(conn);
+            let options = SearchOptions {
+                search_engine: Some(SearchEngine::Shadow),
+                ..SearchOptions::default()
+            };
+            let mut query = SearchQuery {
+                limit: Some(1),
+                explain: true,
+                ..SearchQuery::messages("commonmail NOT absentword", project.id.unwrap())
+            };
+            for expected in [1, 2, 3] {
+                let page = execute_search(&cx, &pool, &query, &options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(page.explain.unwrap().method, "shadow_v3");
+                assert_eq!(page.results.len(), 1);
+                assert_eq!(page.results[0].result.id, expected);
+                query.cursor = Some(page.next_cursor.expect("full-page continuation"));
+            }
+            let last = execute_search(&cx, &pool, &query, &options)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(last.results.is_empty());
+            assert!(last.next_cursor.is_none());
+
+            query.cursor = None;
+            query.importance = vec![Importance::Low];
+            let filtered = execute_search(&cx, &pool, &query, &options)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(filtered.results.len(), 1);
+            assert_eq!(filtered.results[0].result.id, 3);
+        });
+    }
+
+    #[test]
+    fn product_search_intersects_live_membership_with_project_hints_and_facets() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let (_root, pool, alpha) = query_hint_mailbox(&cx).await;
+            let beta = crate::queries::get_project_by_human_key(&cx, &pool, "/query-hint-beta")
+                .await
+                .into_result()
+                .unwrap();
+            let product_id = crate::queries::ensure_product(&cx, &pool, Some("hint-product"), None)
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            crate::queries::link_product_to_projects(&cx, &pool, product_id, &[alpha.id.unwrap()])
+                .await
+                .into_result()
+                .unwrap();
+
+            // The selected project exists and has messages, but the product
+            // does not include it. Neither spelling may return those messages
+            // or substitute all mail from the product's other project.
+            let hinted =
+                SearchQuery::product_messages(format!("project:{}", beta.slug), product_id);
+            let explicit = SearchQuery {
+                project_id: beta.id,
+                ..SearchQuery::product_messages("", product_id)
+            };
+            for linked in [false, true] {
+                if linked {
+                    crate::queries::link_product_to_projects(
+                        &cx,
+                        &pool,
+                        product_id,
+                        &[beta.id.unwrap()],
+                    )
+                    .await
+                    .into_result()
+                    .unwrap();
+                }
+                for query in [&hinted, &explicit] {
+                    let response = execute_search(&cx, &pool, query, &SearchOptions::default())
+                        .await
+                        .into_result()
+                        .unwrap();
+                    let ids: Vec<_> = response.results.iter().map(|row| row.result.id).collect();
+                    assert_eq!(ids.as_slice(), if linked { &[4][..] } else { &[][..] });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn metadata_search_pages_within_current_project_and_product_membership() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let (_root, pool, alpha) = query_hint_mailbox(&cx).await;
+            let beta = crate::queries::get_project_by_human_key(&cx, &pool, "/query-hint-beta")
+                .await
+                .into_result()
+                .unwrap();
+            let product = crate::queries::ensure_product(&cx, &pool, Some("directory"), None)
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            crate::queries::link_product_to_projects(&cx, &pool, product, &[beta.id.unwrap()])
+                .await
+                .into_result()
+                .unwrap();
+
+            for (doc_kind, text) in [
+                (DocKind::Agent, "BlueLake"),
+                (DocKind::Project, "query-hint"),
+            ] {
+                let base = SearchQuery {
+                    text: text.to_string(),
+                    doc_kind,
+                    limit: Some(1),
+                    ..Default::default()
+                };
+                let search = async |query: SearchQuery| {
+                    execute_search(&cx, &pool, &query, &SearchOptions::default())
+                        .await
+                        .into_result()
+                        .unwrap()
+                };
+                let alpha_only = search(SearchQuery {
+                    project_id: alpha.id,
+                    ..base.clone()
+                })
+                .await;
+                let beta_only = search(SearchQuery {
+                    project_id: beta.id,
+                    ..base.clone()
+                })
+                .await;
+                assert_eq!(alpha_only.results.len(), 1);
+                assert_eq!(beta_only.results.len(), 1);
+                let alpha_hit = alpha_only.results[0].result.id;
+                let beta_hit = beta_only.results[0].result.id;
+                assert_ne!(alpha_hit, beta_hit);
+
+                let product_page = search(SearchQuery {
+                    product_id: Some(product),
+                    ..base.clone()
+                })
+                .await;
+                assert_eq!(product_page.results.len(), 1);
+                assert_eq!(product_page.results[0].result.id, beta_hit);
+                let intersection = search(SearchQuery {
+                    project_id: alpha.id,
+                    product_id: Some(product),
+                    ..base.clone()
+                })
+                .await;
+                assert_eq!(intersection.sql_row_count, 0);
+
+                let first = search(base.clone()).await;
+                assert_eq!(first.results[0].result.id, alpha_hit);
+                let second = search(SearchQuery {
+                    cursor: Some(first.next_cursor.unwrap()),
+                    ..base.clone()
+                })
+                .await;
+                assert_eq!(second.results[0].result.id, beta_hit);
+                let end = search(SearchQuery {
+                    cursor: Some(second.next_cursor.unwrap()),
+                    ..base
+                })
+                .await;
+                assert!(end.results.is_empty());
+                assert!(end.next_cursor.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn empty_project_allowlist_denies_every_document_kind() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let (_root, pool, alpha) = query_hint_mailbox(&cx).await;
+            for (doc_kind, text) in [
+                (DocKind::Message, "commonmail"),
+                (DocKind::Thread, "commonmail"),
+                (DocKind::Agent, "BlueLake"),
+                (DocKind::Project, "alpha"),
+            ] {
+                for allowed_project_ids in [vec![alpha.id.unwrap()], Vec::new()] {
+                    let allowed = !allowed_project_ids.is_empty();
+                    let query = SearchQuery {
+                        doc_kind,
+                        text: text.to_string(),
+                        scope: ScopePolicy::ProjectSet {
+                            allowed_project_ids,
+                        },
+                        ..Default::default()
+                    };
+                    let response = execute_search(&cx, &pool, &query, &SearchOptions::default())
+                        .await
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(!response.results.is_empty(), allowed, "{doc_kind:?}");
+                    assert_eq!(response.sql_row_count > 0, allowed, "{doc_kind:?}");
+                }
+            }
+        });
     }
 
     #[test]
@@ -12262,6 +12890,173 @@ mod tests {
             ))
             .into_result()
             .unwrap()
+    }
+
+    #[cfg(all(feature = "hybrid", feature = "tantivy-engine"))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn structured_queries_keep_lexical_constraints_with_semantic_engines() {
+        if !run_semantic_enabled_search_test_in_child(
+            "search_service::tests::structured_queries_keep_lexical_constraints_with_semantic_engines",
+        ) {
+            return;
+        }
+        let _guard = SEARCH_BOOTSTRAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_lexical_bootstrap_tracking();
+        crate::search_v3::reset_bridge_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let pool = semantic_history_pool(root.path(), "structured-semantics.sqlite3", 0);
+        let bridge = Arc::new(manual_semantic_history_bridge(Arc::new(
+            FixedSemanticTestEmbedder::new(4),
+        )));
+        assert!(SEMANTIC_BRIDGE.set(Some(bridge.clone())).is_ok());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let conn = crate::guard_db_conn(
+                crate::DbConn::open_file(pool.sqlite_path()).unwrap(),
+                "structured semantic query fixture",
+            );
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (2, 'foreign', '/structured-foreign', 1)",
+            )
+            .unwrap();
+            conn.execute_raw(
+                "INSERT INTO agents \
+                 (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (2, 2, 'RedPeak', 'test', 'test', 1, 1)",
+            )
+            .unwrap();
+            for (id, project_id, subject, body) in [
+                (1, 1, "auth migration plan", "healthy worker flow"),
+                (2, 1, "auth timeout", "migration plan failed"),
+                (3, 1, "other", "auth migration delayed plan"),
+                (4, 1, "migration plan", "healthy worker flow"),
+                (
+                    5,
+                    2,
+                    "auth migration plan",
+                    "foreign body must stay private",
+                ),
+            ] {
+                conn.execute_sync(
+                    "INSERT INTO messages \
+                     (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (?, ?, ?, ?, ?, 1000000)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(project_id),
+                        Value::BigInt(project_id),
+                        Value::Text(subject.to_string()),
+                        Value::Text(body.to_string()),
+                    ],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            assert!(bridge.source.bind_pool(&pool));
+            assert_eq!(bridge.refresh_worker.run_cycle(), 5);
+            assert_eq!(bridge.index().len(), 5);
+
+            let semantic_options = SearchOptions {
+                search_engine: Some(SearchEngine::Semantic),
+                ..Default::default()
+            };
+            let lexical_options = SearchOptions {
+                search_engine: Some(SearchEngine::Lexical),
+                ..Default::default()
+            };
+            let kill_switch_hits = global_metrics().snapshot().search.semantic_killswitch_hits;
+            // Every fixture has the same controlled vector. Real semantic
+            // searches must retrieve even the rows that lexical syntax excludes.
+            for text in [
+                "explain how authentication and recovery work",
+                "POL-358 rollout",
+                "don't retry when workers' leases expire",
+                "'tis the driver's task",
+            ] {
+                let query = SearchQuery {
+                    explain: true,
+                    ..SearchQuery::messages(text, 1)
+                };
+                let response = execute_search(&cx, &pool, &query, &semantic_options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let mut ids = response
+                    .results
+                    .iter()
+                    .map(|hit| hit.result.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 2, 3, 4], "plain semantic query {text:?}");
+                assert_eq!(response.explain.unwrap().method, "semantic_v3");
+            }
+            let cases: &[(&str, &[i64])] = &[
+                ("auth NOT timeout", &[1, 3]),
+                ("auth -timeout", &[1, 3]),
+                ("auth AND timeout", &[2]),
+                ("auth OR timeout", &[1, 2, 3]),
+                ("+auth +timeout", &[2]),
+                ("(auth OR missing) AND timeout", &[2]),
+                ("(auth migration)", &[1, 2, 3]),
+                ("NOT timeout", &[1, 3, 4]),
+                ("auth AND NOT timeout", &[1, 3]),
+                ("NOT timeout AND auth", &[1, 3]),
+                ("-timeout -healthy", &[3]),
+                ("\"migration plan\"", &[1, 2, 4]),
+                ("'migration plan'", &[1, 2, 4]),
+                ("subject:auth", &[1, 2]),
+                ("body:auth", &[3]),
+                ("subject:auth*", &[1, 2]),
+                ("body:auth*", &[3]),
+            ];
+            for engine in [
+                SearchEngine::Semantic,
+                SearchEngine::Hybrid,
+                SearchEngine::Auto,
+            ] {
+                let options = SearchOptions {
+                    search_engine: Some(engine),
+                    ..Default::default()
+                };
+                for &(text, expected) in cases {
+                    let query = SearchQuery {
+                        explain: true,
+                        ..SearchQuery::messages(text, 1)
+                    };
+                    let response = execute_search(&cx, &pool, &query, &options)
+                        .await
+                        .into_result()
+                        .unwrap();
+                    let mut ids = response
+                        .results
+                        .iter()
+                        .map(|hit| hit.result.id)
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    assert_eq!(ids, expected, "{engine:?}: {text:?}");
+                    assert_eq!(response.explain.unwrap().method, "lexical_v3");
+                    assert_eq!(
+                        build_search_cache_key(&pool, &query, &options, 9),
+                        build_search_cache_key(&pool, &query, &lexical_options, 9),
+                        "structured execution and cache modes must agree"
+                    );
+                }
+            }
+            assert_eq!(
+                global_metrics().snapshot().search.semantic_killswitch_hits,
+                kill_switch_hits,
+                "lexical syntax routing is not a rollout kill-switch hit"
+            );
+        });
+        crate::search_v3::reset_bridge_for_tests();
+        reset_lexical_bootstrap_tracking();
     }
 
     #[cfg(feature = "hybrid")]

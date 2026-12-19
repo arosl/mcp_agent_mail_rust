@@ -47,7 +47,30 @@ E2E_CARGO_REQUIRE_RCH="${E2E_CARGO_REQUIRE_RCH:-0}"
 E2E_RCH_TIMEOUT_SECONDS="${E2E_RCH_TIMEOUT_SECONDS:-900}"
 E2E_RCH_MOCK_CIRCUIT_OPEN="${E2E_RCH_MOCK_CIRCUIT_OPEN:-0}"
 
+_e2e_requires_remote() {
+    local value
+    for value in "${E2E_CARGO_REQUIRE_RCH:-0}" "${RCH_REQUIRE_REMOTE:-0}"; do
+        # Match RCH's case-insensitive truthy policy, including surrounding
+        # whitespace, at every build and artifact-fallback boundary.
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$value" in
+            1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 e2e_run_cargo() {
+    local -a rch_args=(exec)
+    if _e2e_requires_remote; then
+        if [ "${E2E_CARGO_FORCE_LOCAL}" = "1" ]; then
+            e2e_log "ERROR: E2E_CARGO_FORCE_LOCAL=1 conflicts with required remote execution."
+            return 64
+        fi
+        rch_args+=(--require-remote)
+    fi
+
     if [ "${E2E_CARGO_FORCE_LOCAL}" = "1" ]; then
         cargo "$@"
         return $?
@@ -57,22 +80,22 @@ e2e_run_cargo() {
         if command -v timeout >/dev/null 2>&1; then
             if [ "${E2E_RCH_MOCK_CIRCUIT_OPEN}" = "1" ]; then
                 timeout "${E2E_RCH_TIMEOUT_SECONDS}" \
-                    env RCH_MOCK_CIRCUIT_OPEN=1 rch exec -- env -u CARGO_TARGET_DIR cargo "$@"
+                    env RCH_MOCK_CIRCUIT_OPEN=1 rch "${rch_args[@]}" -- env -u CARGO_TARGET_DIR cargo "$@"
             else
                 timeout "${E2E_RCH_TIMEOUT_SECONDS}" \
-                    rch exec -- env -u CARGO_TARGET_DIR cargo "$@"
+                    rch "${rch_args[@]}" -- env -u CARGO_TARGET_DIR cargo "$@"
             fi
         else
             if [ "${E2E_RCH_MOCK_CIRCUIT_OPEN}" = "1" ]; then
-                env RCH_MOCK_CIRCUIT_OPEN=1 rch exec -- env -u CARGO_TARGET_DIR cargo "$@"
+                env RCH_MOCK_CIRCUIT_OPEN=1 rch "${rch_args[@]}" -- env -u CARGO_TARGET_DIR cargo "$@"
             else
-                rch exec -- env -u CARGO_TARGET_DIR cargo "$@"
+                rch "${rch_args[@]}" -- env -u CARGO_TARGET_DIR cargo "$@"
             fi
         fi
         return $?
     fi
 
-    if [ "${E2E_CARGO_REQUIRE_RCH}" = "1" ] || [ "${RCH_REQUIRE_REMOTE:-0}" = "1" ]; then
+    if _e2e_requires_remote; then
         e2e_log "ERROR: rch is required but not available in PATH."
         return 127
     fi
@@ -95,7 +118,7 @@ e2e_sqlite3_compat_bin() {
         return 0
     fi
 
-    if [ "${E2E_CARGO_REQUIRE_RCH}" = "1" ] || [ "${RCH_REQUIRE_REMOTE:-0}" = "1" ]; then
+    if _e2e_requires_remote; then
         e2e_log "ERROR: sqlite3 and the prepared test_db binary are unavailable; remote-required mode forbids a local helper build."
         return 127
     fi
@@ -2842,16 +2865,17 @@ _e2e_build_binary() {
     printf '%s\n' "$build_output" | tail -5
 }
 
+# Return the executable path on stdout and build diagnostics on stderr.
 e2e_ensure_binary() {
     local bin_name="${1:-mcp-agent-mail}"
     local bin_path="${CARGO_TARGET_DIR}/debug/${bin_name}"
     local workspace_fallback="${E2E_PROJECT_ROOT}/target/debug/${bin_name}"
     if [ ! -x "$bin_path" ] || [ "${E2E_FORCE_BUILD:-0}" = "1" ]; then
         e2e_log "Building ${bin_name}..."
-        _e2e_build_binary "${bin_name}"
+        _e2e_build_binary "${bin_name}" >&2 || return $?
     fi
 
-    if [ ! -x "$bin_path" ] && { [ "${E2E_CARGO_REQUIRE_RCH}" = "1" ] || [ "${RCH_REQUIRE_REMOTE:-0}" = "1" ]; }; then
+    if [ ! -x "$bin_path" ] && _e2e_requires_remote; then
         e2e_log "ERROR: remote build did not provide ${bin_name} at ${bin_path}; remote-required mode forbids a fallback binary or local retry."
         return 1
     fi
@@ -2862,7 +2886,7 @@ e2e_ensure_binary() {
     fi
     if [ ! -x "$bin_path" ] && [ "${E2E_CARGO_FORCE_LOCAL}" != "1" ]; then
         e2e_log "Remote build left no local ${bin_name}; retrying build locally"
-        E2E_CARGO_FORCE_LOCAL=1 _e2e_build_binary "${bin_name}"
+        E2E_CARGO_FORCE_LOCAL=1 _e2e_build_binary "${bin_name}" >&2 || return $?
         if [ ! -x "$bin_path" ] && [ -x "$workspace_fallback" ]; then
             bin_path="$workspace_fallback"
         fi
@@ -2880,9 +2904,11 @@ e2e_ensure_binary() {
 }
 
 # ---------------------------------------------------------------------------
-# Run an initialized MCP stdio session against a real server. By default each
-# response precedes the next request. --pipeline submits the remaining batch
-# together after the handshake, retaining every response for the caller.
+# Run an initialized MCP stdio session against a real server. An explicit
+# initialized notification is sent at the position supplied by the caller.
+# By default each response precedes the next request. --pipeline sends the
+# remaining frames in order without waiting between them.
+# E2E_STDIO_DEFAULT_ENTRYPOINT=1 starts the selected launcher without args.
 e2e_stdio_session() {
     local mode=ordered
     if [ "${1:-}" = "--pipeline" ]; then
@@ -2914,9 +2940,12 @@ deadline = time.monotonic() + float(os.environ.get("E2E_STDIO_TIMEOUT_SECONDS", 
 env = dict(os.environ, DATABASE_URL="sqlite:///" + Path(db_path).absolute().as_posix())
 env.setdefault("RUST_LOG", "error")
 stderr_path = env.get("E2E_STDIO_STDERR_PATH")
+command = [env.get("E2E_STDIO_BINARY", "am")]
+if env.get("E2E_STDIO_DEFAULT_ENTRYPOINT") != "1":
+    command.append("serve-stdio")
 with (open(stderr_path, "wb") if stderr_path else
       tempfile.NamedTemporaryFile(dir=log_dir, prefix="stdio-", suffix=".log", delete=False)) as log:
-    server = subprocess.Popen([env.get("E2E_STDIO_BINARY", "am"), "serve-stdio"],
+    server = subprocess.Popen(command,
                               env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8")
 lines = queue.Queue()
@@ -2927,6 +2956,8 @@ def read_stdout():
     try:
         for line in server.stdout:
             lines.put(line)
+    except (OSError, UnicodeError) as error:
+        lines.put(error)
     finally:
         lines.put(None)
 
@@ -2952,29 +2983,65 @@ def send(request):
     if error is not None:
         sys.exit(f"Could not write stdio {request['method']}: {error}. See {log.name}")
 
-def receive(pending):
-    while pending:
+def receive(pending, end_by, *, until_eof=False):
+    while pending or until_eof:
         try:
-            line = lines.get(timeout=max(0, deadline - time.monotonic()))
+            remaining = end_by - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            line = lines.get(timeout=remaining)
         except queue.Empty:
+            if until_eof:
+                sys.exit(f"Timed out draining stdio after EOF. See {log.name}")
             print(f"Timed out waiting for stdio response ids {sorted(pending, key=str)}. See {log.name}", file=sys.stderr)
             sys.exit(124)
         if line is None:
+            if until_eof:
+                return
             sys.exit(f"Server exited before stdio response ids {sorted(pending, key=str)}. See {log.name}")
-        response = json.loads(line)
+        if isinstance(line, Exception):
+            sys.exit(f"Could not read server stdout: {line}. See {log.name}")
         print(line, end="", flush=True)
-        if "result" in response or "error" in response:
-            pending.remove(response["id"])
-    return response
+        try:
+            response = json.loads(line)
+        except json.JSONDecodeError as error:
+            sys.exit(f"Invalid JSON on server stdout: {error}. See {log.name}")
+        if not isinstance(response, dict) or response.get("jsonrpc") != "2.0":
+            sys.exit(f"Invalid JSON-RPC frame on server stdout. See {log.name}")
+        has_result = "result" in response
+        has_error = "error" in response
+        if has_result or has_error:
+            if has_result == has_error or "id" not in response:
+                sys.exit(f"Invalid JSON-RPC reply on server stdout. See {log.name}")
+            response_id = response["id"]
+            if type(response_id) not in (int, str) or response_id not in pending:
+                sys.exit(f"Unexpected or duplicate stdio response id {response_id!r}. See {log.name}")
+            pending.remove(response_id)
+            if not pending:
+                return response
+        elif not isinstance(response.get("method"), str):
+            sys.exit(f"Expected a JSON-RPC reply or method on server stdout. See {log.name}")
 
 writer = threading.Thread(target=write_stdin, daemon=True)
 writer.start()
 try:
     threading.Thread(target=read_stdout, daemon=True).start()
     send(first)
-    if "error" in receive({first["id"]}):
+    initialized = receive({first["id"]}, deadline)
+    if "error" in initialized:
         sys.exit("MCP initialize failed")
-    if not requests or requests[0].get("method") != "notifications/initialized":
+    result = initialized.get("result")
+    server_info = result.get("serverInfo") if isinstance(result, dict) else None
+    # A successful JSON-RPC envelope can still contain an invalid
+    # InitializeResult. Reject it before notifying the peer or sending tools.
+    if (not isinstance(result, dict)
+            or not isinstance(result.get("protocolVersion"), str)
+            or not isinstance(result.get("capabilities"), dict)
+            or not isinstance(server_info, dict)
+            or not isinstance(server_info.get("name"), str)
+            or not isinstance(server_info.get("version"), str)):
+        sys.exit(f"Invalid MCP initialize result metadata. See {log.name}")
+    if not any(request.get("method") == "notifications/initialized" for request in requests):
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     pending = set()
     for request in requests:
@@ -2982,14 +3049,16 @@ try:
         if "id" in request:
             pending.add(request["id"])
             if mode == "ordered":
-                receive(pending)
+                receive(pending, deadline)
     if pending:
-        receive(pending)
+        receive(pending, deadline)
     writes.put(None)
     # The request budget ends at the last reply. EOF also needs to drain
     # acknowledged archive work before the next session opens this mailbox.
+    shutdown_deadline = time.monotonic() + 5
+    receive(set(), shutdown_deadline, until_eof=True)
     try:
-        exit_code = server.wait(timeout=5)
+        exit_code = server.wait(timeout=max(0, shutdown_deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         sys.exit(f"stdio server did not exit within five seconds after EOF. See {log.name}")
     if exit_code:

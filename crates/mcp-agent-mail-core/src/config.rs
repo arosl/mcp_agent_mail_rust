@@ -312,7 +312,7 @@ pub struct Config {
 
     // Application
     pub app_environment: AppEnvironment,
-    /// A rejected user-global env-file authority.
+    /// A rejected user-global env-file or explicit bearer-token-file authority.
     ///
     /// When present, higher-level server entry points must refuse startup. A
     /// missing or rejected bearer token cannot safely degrade to `None`,
@@ -734,8 +734,8 @@ pub struct Config {
     /// that wedged startup; ts2: 859K rows / 3.36 GB corrupted `SQLite`). `0`
     /// disables the ceiling.
     pub atc_experience_max_rows: i64,
-    /// Cadence (seconds) for the background ATC experience-ceiling sweep. `0`
-    /// disables the periodic sweep (the ceiling is then never enforced).
+    /// Seconds between background ATC age and row-ceiling sweeps. Zero
+    /// disables periodic sweeps. The append-time row ceiling is independent.
     pub atc_retention_sweep_interval_secs: u64,
 
     // Write-behind queue (WBQ) tuning
@@ -1469,6 +1469,48 @@ fn matches_default_storage_root(storage_root: &Path) -> bool {
 /// Used when `ephemeral_root` is not explicitly configured.
 const DEFAULT_EPHEMERAL_BASE: &str = "/tmp/.am-ephemeral";
 
+// MCP workers, the tool cache and fresh DB pool configurations all load
+// configuration independently. Pin the isolated mailbox before starting any
+// of them. A request must never redirect another session's workers.
+static SERVER_EPHEMERAL_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+// Create one component at a time, before startup can create a lock, a DB
+// sidecar or a Git directory. A predictable name in a shared temp directory
+// is safe to reuse only under a trusted owner and a private final directory.
+fn prepare_ephemeral_directory(root: &Path) -> io::Result<()> {
+    crate::journal_io::prepare_mailbox_tree(root, |current, meta| {
+        #[cfg(not(unix))]
+        let _ = (current, meta);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // AM_EPHEMERAL_ROOT comes from the operator. Mounts above the
+            // selected base may be administered by a different account.
+            // The handle walk still refuses symlinks along the entire path.
+            let base = root.parent();
+            let system_temp =
+                base == Some(Path::new(DEFAULT_EPHEMERAL_BASE)) && current == Path::new("/tmp");
+            if !system_temp && Some(current) != base && current != root {
+                return Ok(());
+            }
+            let owned = meta.uid() == nix::unistd::geteuid().as_raw();
+            let private = owned && meta.mode() & 0o777 == 0o700;
+            let trusted_parent = (owned || meta.uid() == 0)
+                && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0);
+            if (current == root && !private) || !trusted_parent {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "unsafe ephemeral storage at {}. Set AM_EPHEMERAL_ROOT to a private directory",
+                        current.display()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Compute an isolated storage root for an ephemeral project.
 ///
 /// When a project's path is detected as ephemeral (under `/tmp`, `/dev/shm`,
@@ -1505,7 +1547,10 @@ pub fn compute_ephemeral_storage_root_with_env(
     use crate::ephemeral::{classify_ephemeral, resolve_ephemeral_class};
 
     // 1. Skip if the operator explicitly set a non-default storage root.
-    if !is_default_storage_root(&config.storage_root) {
+    if config.ephemeral_mode == crate::ephemeral::EphemeralMode::Deny
+        || config.server_mailbox_is_isolated()
+        || !matches_default_storage_root(&config.storage_root)
+    {
         return None;
     }
 
@@ -1518,7 +1563,11 @@ pub fn compute_ephemeral_storage_root_with_env(
     }
 
     // 3. Compute a deterministic hash of the project path.
-    let path_str = project_root.to_string_lossy();
+    let resolved = fs::canonicalize(project_root).ok();
+    let path_str = resolved
+        .as_deref()
+        .unwrap_or(project_root)
+        .to_string_lossy();
     let hash_hex = ephemeral_path_hash(&path_str);
 
     // 4. Build the isolated root.
@@ -2286,13 +2335,14 @@ impl Config {
             "ALLOW_ABSOLUTE_ATTACHMENT_PATHS",
             config.allow_absolute_attachment_paths,
         );
-        config.allow_ephemeral_projects_in_default_storage = env_bool(
-            "ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE",
-            config.allow_ephemeral_projects_in_default_storage,
-        );
+        // These settings select the mailbox just like STORAGE_ROOT. A checkout's
+        // .env must not be able to opt into sharing or choose the destination.
+        config.allow_ephemeral_projects_in_default_storage =
+            infra_env_value("ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE")
+                .is_some_and(|value| parse_bool(&value, false));
 
         // Ephemeral isolation
-        if let Some(v) = env_value("AM_EPHEMERAL_MODE") {
+        if let Some(v) = infra_env_value("AM_EPHEMERAL_MODE") {
             config.ephemeral_mode = crate::ephemeral::EphemeralMode::from_str_lossy(&v);
         }
         // Legacy compat: ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE=true → Deny mode
@@ -2301,7 +2351,7 @@ impl Config {
         {
             config.ephemeral_mode = crate::ephemeral::EphemeralMode::Deny;
         }
-        if let Some(v) = env_value("AM_EPHEMERAL_ROOT") {
+        if let Some(v) = infra_env_value("AM_EPHEMERAL_ROOT") {
             config.ephemeral_root = Some(std::path::PathBuf::from(
                 shellexpand::tilde(&v).into_owned(),
             ));
@@ -2409,7 +2459,18 @@ impl Config {
         if let Some(v) = env_value("HTTP_PATH") {
             config.http_path = normalize_http_path(&v);
         }
-        config.http_bearer_token = full_env_value("HTTP_BEARER_TOKEN").filter(|s| !s.is_empty());
+        // Service managers carry only this path, never the credential itself.
+        // An explicitly selected file is authoritative even when an inline
+        // token is also present; unreadable credentials must not downgrade the
+        // loopback server to its intentionally supported no-auth mode.
+        match configured_http_bearer_token_file() {
+            Ok(Some(token)) => config.http_bearer_token = Some(token),
+            Ok(None) => {
+                config.http_bearer_token =
+                    full_env_value("HTTP_BEARER_TOKEN").filter(|s| !s.is_empty());
+            }
+            Err(error) => config.user_env_authority_error = Some(error.to_string()),
+        }
         config.http_allow_localhost_unauthenticated = env_bool(
             "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED",
             config.http_allow_localhost_unauthenticated,
@@ -2651,10 +2712,16 @@ impl Config {
         );
         // Per-surface engine overrides: AM_SEARCH_ENGINE_FOR_<TOOL_NAME>
         // e.g., AM_SEARCH_ENGINE_FOR_SEARCH_MESSAGES=hybrid
-        for (key, value) in env::vars() {
-            if let Some(tool_name) = key.strip_prefix("AM_SEARCH_ENGINE_FOR_") {
+        // Inspect only UTF-8 overrides; an unrelated malformed environment
+        // value must not panic before a recorded credential error is returned.
+        for (key, value) in env::vars_os() {
+            if let Some(tool_name) = key
+                .to_str()
+                .and_then(|key| key.strip_prefix("AM_SEARCH_ENGINE_FOR_"))
+                && let Some(value) = value.to_str()
+            {
                 let tool_name = tool_name.to_lowercase();
-                let engine = SearchEngine::parse(&value);
+                let engine = SearchEngine::parse(value);
                 config
                     .search_rollout
                     .surface_overrides
@@ -3140,6 +3207,9 @@ impl Config {
             config.database_url =
                 crate::disk::sqlite_url_from_path(&config.storage_root.join("storage.sqlite3"));
         }
+        if let Some(root) = SERVER_EPHEMERAL_ROOT.get() {
+            config.use_ephemeral_root(root);
+        }
 
         // ────────────────────────────────────────────────────────────
         // Test-mode guard (C2, br-99aih): if this process looks like it's
@@ -3150,10 +3220,121 @@ impl Config {
         // funnel, which refuses to initialize this root under the same
         // predicate; `AM_ALLOW_HOME_STORAGE_ROOT=1` bypasses both.
         // ────────────────────────────────────────────────────────────
-        config.user_env_authority_error = user_env_authority_error();
+        config.user_env_authority_error = config
+            .user_env_authority_error
+            .or_else(user_env_authority_error);
         guard_against_default_storage_root_in_test_mode(&config.storage_root);
 
         config
+    }
+
+    fn use_ephemeral_root(&mut self, root: &Path) {
+        self.storage_root = root.to_path_buf();
+        self.database_url = crate::disk::sqlite_url_from_path(&root.join("storage.sqlite3"));
+        self.notifications_signals_dir = root.join("signals");
+    }
+
+    /// A private server must never attach to or take over a different listener.
+    #[must_use]
+    pub fn server_mailbox_is_isolated(&self) -> bool {
+        SERVER_EPHEMERAL_ROOT.get() == Some(&self.storage_root)
+    }
+
+    /// Disabling automatic routing does not authorize a temporary project
+    /// to write to the operator's default mailbox. Sharing is a separate opt-in.
+    #[must_use]
+    pub fn project_requires_isolation(&self, project: &Path) -> bool {
+        use crate::ephemeral::{EphemeralMode, classify_ephemeral, std_env_lookup};
+        if self.allow_ephemeral_projects_in_default_storage
+            || self.server_mailbox_is_isolated()
+            || !matches_default_storage_root(&self.storage_root)
+        {
+            return false;
+        }
+        self.ephemeral_mode == EphemeralMode::Force
+            || classify_ephemeral(project, &std_env_lookup)
+                .0
+                .is_ephemeral()
+    }
+
+    /// Select the server mailbox and restrict new server files to their owner.
+    /// Call once in the executable before owner checks, setup or worker startup.
+    /// On Unix this tightens the process umask for the lifetime of the server.
+    /// Embedders retain their caller-supplied mailbox and creation policy.
+    pub fn isolate_server_mailbox(&mut self) -> io::Result<()> {
+        self.validate_user_env_authority()?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, umask};
+
+            // SQLite and Git create their own files. Restrict the initial inode
+            // mode, including sidecars, without chmod or a placeholder database
+            // that could mask a missing primary during recovery.
+            let private = Mode::S_IRWXG | Mode::S_IRWXO;
+            let inherited = umask(Mode::S_IRWXU | private);
+            umask(inherited | private);
+        }
+        if let Some(pinned) = SERVER_EPHEMERAL_ROOT.get() {
+            if pinned != &self.storage_root
+                || self.database_url
+                    != crate::disk::sqlite_url_from_path(&pinned.join("storage.sqlite3"))
+            {
+                return Err(io::Error::other("server already owns a different mailbox"));
+            }
+            return Ok(());
+        }
+        let Some(root) = compute_ephemeral_storage_root(&env::current_dir()?, self) else {
+            // A fresh XDG home needs its private directory before restart
+            // coordination or any SQL probe. Never infer permission to create
+            // the parent of a separately configured database.
+            if matches_default_storage_root(&self.storage_root)
+                && self.database_url
+                    == crate::disk::sqlite_url_from_path(&self.storage_root.join("storage.sqlite3"))
+                && !self.storage_root.try_exists()?
+                && !default_storage_root_refused_under_test_harness(&self.storage_root)
+            {
+                crate::journal_io::prepare_mailbox_tree(&self.storage_root, |_, _| Ok(()))?;
+            }
+            return Ok(());
+        };
+        self.validate_ephemeral_root(&root)?;
+        prepare_ephemeral_directory(&root)?;
+        let pinned = SERVER_EPHEMERAL_ROOT.get_or_init(|| root.clone());
+        if *pinned != root {
+            return Err(io::Error::other("server already owns a different mailbox"));
+        }
+        self.use_ephemeral_root(pinned);
+        Self::reset_cached();
+        Ok(())
+    }
+
+    fn validate_ephemeral_root(&self, root: &Path) -> io::Result<()> {
+        let default_url =
+            crate::disk::sqlite_url_from_path(&self.storage_root.join("storage.sqlite3"));
+        if self.database_url != default_url {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ephemeral launch with an explicit DATABASE_URL requires its own STORAGE_ROOT",
+            ));
+        }
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AM_EPHEMERAL_ROOT must be an absolute directory without parent traversal",
+            ));
+        }
+        let canonical = canonicalize_storage_root(root)?;
+        if canonical.starts_with(&self.storage_root) || self.storage_root.starts_with(&canonical) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ephemeral storage must be separate from the default mailbox",
+            ));
+        }
+        Ok(())
     }
 
     /// Return a clone of the globally cached configuration.
@@ -3187,8 +3368,8 @@ impl Config {
         global_config_cache_reset();
     }
 
-    /// Reject use of a configuration whose user-global env-file authority
-    /// could not be read safely.
+    /// Reject use of a configuration whose user-global env-file or explicit
+    /// bearer-token-file authority could not be read safely.
     ///
     /// Callers must perform this check before any server startup mutation. In
     /// particular, silently treating an unsafe credential file as absent would
@@ -3340,7 +3521,11 @@ impl Config {
                 .http_bearer_token
                 .as_ref()
                 .map_or(ConfigSource::Default, |_| {
-                    detect_source("HTTP_BEARER_TOKEN")
+                    if infra_env_value("HTTP_BEARER_TOKEN_FILE").is_some() {
+                        detect_source("HTTP_BEARER_TOKEN_FILE")
+                    } else {
+                        detect_source("HTTP_BEARER_TOKEN")
+                    }
                 }),
         });
         lines.push(BootstrapLine {
@@ -4152,6 +4337,84 @@ pub fn read_env_authority_text(path: &Path) -> io::Result<Option<String>> {
     })
 }
 
+/// Resolve the credential-file authority shared by runtime startup and setup.
+///
+/// A process value takes precedence over the user-global configuration; a
+/// project .env cannot choose the file. Keep this separate from inline-token
+/// resolution because setup ranks its explicit env-file snapshot ahead of an
+/// inline process token. An invalid selected file must never fall through to
+/// another credential source or to unauthenticated startup.
+///
+/// # Errors
+///
+/// Rejects non-UTF-8 process paths and invalid or unreadable credential files.
+pub(crate) fn configured_http_bearer_token_file() -> io::Result<Option<String>> {
+    if matches!(
+        env::var("HTTP_BEARER_TOKEN_FILE"),
+        Err(env::VarError::NotUnicode(_))
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP_BEARER_TOKEN_FILE must name a valid UTF-8 absolute path",
+        ));
+    }
+    infra_env_value("HTTP_BEARER_TOKEN_FILE")
+        .map(|path| read_http_bearer_token_file(Path::new(&path)))
+        .transpose()
+}
+
+/// Read an explicitly selected bearer token without exposing it in process
+/// arguments, service-manager metadata, or the process environment.
+///
+/// The file must have an absolute path and satisfy the same bounded,
+/// regular-file, no-follow authority checks as user configuration. Its content
+/// is literal UTF-8, not shell or dotenv syntax. One final LF or CRLF is allowed;
+/// all other whitespace and punctuation are preserved exactly.
+///
+/// # Errors
+///
+/// Rejects missing, unsafe, unreadable, oversized, or invalid UTF-8 files, as
+/// well as empty/whitespace-only tokens and tokens containing CR, LF, or NUL.
+/// Error messages identify the file but never include credential contents.
+pub fn read_http_bearer_token_file(path: &Path) -> io::Result<String> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP_BEARER_TOKEN_FILE must name an absolute path",
+        ));
+    }
+    let contents = read_env_authority_text(path)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot read HTTP_BEARER_TOKEN_FILE {}: {error}",
+                    path.display()
+                ),
+            )
+        })?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("HTTP_BEARER_TOKEN_FILE {} does not exist", path.display()),
+            )
+        })?;
+    let token = contents
+        .strip_suffix("\r\n")
+        .or_else(|| contents.strip_suffix('\n'))
+        .unwrap_or(&contents);
+    if token.trim().is_empty() || token.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "HTTP_BEARER_TOKEN_FILE {} must contain one nonempty token without CR, LF, or NUL",
+                path.display()
+            ),
+        ));
+    }
+    Ok(token.to_owned())
+}
+
 /// Return the current process's user env-file authority candidates in exact
 /// precedence order.
 ///
@@ -4472,7 +4735,7 @@ pub fn update_envfile<S: std::hash::BuildHasher>(
     }
 }
 
-fn parse_dotenv_contents(contents: &str) -> HashMap<String, String> {
+pub(crate) fn parse_dotenv_contents(contents: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -6083,16 +6346,10 @@ mod tests {
 
     /// Config fields whose only job is to feed another field during
     /// `from_env`; the knob works, the stored copy is informational.
-    const PARSE_TIME_ONLY_FIELDS: &[(&str, &str)] = &[
-        (
-            "cache_profile",
-            "AM_CACHE_PROFILE selects database_cache_budget_kb and the read-cache sizes in from_env",
-        ),
-        (
-            "allow_ephemeral_projects_in_default_storage",
-            "legacy alias folded into ephemeral_mode = Deny in from_env",
-        ),
-    ];
+    const PARSE_TIME_ONLY_FIELDS: &[(&str, &str)] = &[(
+        "cache_profile",
+        "AM_CACHE_PROFILE selects database_cache_budget_kb and the read-cache sizes in from_env",
+    )];
 
     #[test]
     fn dead_field_detector_flags_a_field_nothing_reads() {
@@ -6168,29 +6425,32 @@ mod tests {
         "env_usize(",
     ];
 
-    /// Env names the `from_env` body passes as a string literal to any call.
+    /// Env names the configuration parsers pass as a string literal to any call.
     fn env_names_parsed_by_config(config_rs: &str) -> std::collections::BTreeSet<String> {
-        let start = config_rs
-            .find("    fn from_env_with_generation_hook(")
-            .expect("from_env parser");
-        let open = start + config_rs[start..].find('{').expect("parser body");
-        let end = matching_brace_end(config_rs, open).expect("parser end");
-        let parser = &config_rs[start..end];
         let mut names = std::collections::BTreeSet::new();
-        for (at, _) in parser.match_indices('(') {
-            // Calls rustfmt splits across lines put the literal on the next line.
-            let Some(rest) = parser[at + 1..].trim_start().strip_prefix('"') else {
-                continue;
-            };
-            let Some(end) = rest.find('"') else { continue };
-            let name = &rest[..end];
-            if name.len() >= 3
-                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            {
-                names.insert(name.to_string());
+        for header in [
+            "    fn from_env_with_generation_hook(",
+            "pub(crate) fn configured_http_bearer_token_file(",
+        ] {
+            let start = config_rs.find(header).expect("configuration parser");
+            let open = start + config_rs[start..].find('{').expect("parser body");
+            let end = matching_brace_end(config_rs, open).expect("parser end");
+            let parser = &config_rs[start..end];
+            for (at, _) in parser.match_indices('(') {
+                // Calls rustfmt splits across lines put the literal on the next line.
+                let Some(rest) = parser[at + 1..].trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                let Some(end) = rest.find('"') else { continue };
+                let name = &rest[..end];
+                if name.len() >= 3
+                    && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                {
+                    names.insert(name.to_string());
+                }
             }
         }
         names
@@ -6296,6 +6556,29 @@ mod tests {
     }
 
     #[test]
+    fn reread_detector_keeps_delegated_token_file_authority() {
+        let names = env_names_parsed_by_config(
+            r#"impl Config {
+    fn from_env_with_generation_hook() {
+        configured_http_bearer_token_file();
+    }
+}
+pub(crate) fn configured_http_bearer_token_file() {
+    infra_env_value("HTTP_BEARER_TOKEN_FILE");
+}
+"#,
+        );
+        let source = vec![(
+            "setup.rs".to_string(),
+            "let path = infra_env_value(\"HTTP_BEARER_TOKEN_FILE\");".to_string(),
+        )];
+        assert_eq!(
+            raw_rereads(&names, &source),
+            vec![("HTTP_BEARER_TOKEN_FILE".to_string(), "setup.rs".to_string())]
+        );
+    }
+
+    #[test]
     fn test_module_stripping_skips_braces_in_literals_and_comments() {
         let source = r##"fn before() { var("KEEP_BEFORE"); }
 #[cfg(test)]
@@ -6325,7 +6608,9 @@ fn after() { var("KEEP_AFTER"); }
         let config_rs = config_rs_source();
         let names = env_names_parsed_by_config(&config_rs);
         assert!(
-            names.len() > 150 && names.contains("DATABASE_POOL_SIZE"),
+            names.len() > 150
+                && names.contains("DATABASE_POOL_SIZE")
+                && names.contains("HTTP_BEARER_TOKEN_FILE"),
             "expected the full from_env knob list, parsed {}",
             names.len()
         );
@@ -6549,6 +6834,270 @@ fn after() { var("KEEP_AFTER"); }
         let _env = TestEnvOverrideGuard::set(&[("HTTP_BEARER_TOKEN", "")]);
         let config = Config::from_env();
         assert!(config.http_bearer_token.is_none());
+    }
+
+    #[test]
+    fn bearer_token_file_preserves_literal_bytes_and_one_final_line_ending() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("service.token");
+        let token = " \ttok#en'\"\\$%&<> =ümlaut\t ";
+        for ending in ["", "\n", "\r\n"] {
+            fs::write(&path, format!("{token}{ending}")).unwrap();
+            assert_eq!(read_http_bearer_token_file(&path).unwrap(), token);
+        }
+    }
+
+    #[test]
+    fn bearer_token_file_rejects_invalid_contents_without_echoing_secrets() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("service.token");
+        for token in [
+            "",
+            " \t ",
+            "\n",
+            "\r\n",
+            "private-sentinel\nsecond",
+            "private-sentinel\n\n",
+            "private-sentinel\r",
+            "private-sentinel\0",
+        ] {
+            fs::write(&path, token).unwrap();
+            let error = read_http_bearer_token_file(&path).expect_err("invalid token");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("HTTP_BEARER_TOKEN_FILE"));
+            assert!(!error.to_string().contains("private-sentinel"));
+        }
+    }
+
+    #[test]
+    fn bearer_token_file_rejects_missing_relative_and_nonregular_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("missing.token");
+        assert_eq!(
+            read_http_bearer_token_file(&missing).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        for path in [Path::new(""), Path::new("relative.token")] {
+            assert_eq!(
+                read_http_bearer_token_file(path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(read_http_bearer_token_file(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn bearer_token_file_rejects_invalid_utf8_and_oversized_authorities() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("service.token");
+        fs::write(&path, b"private-sentinel\xff").unwrap();
+        let error = read_http_bearer_token_file(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("private-sentinel"));
+
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(ENV_AUTHORITY_FILE_MAX_BYTES + 1)
+            .unwrap();
+        let error = read_http_bearer_token_file(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!error.to_string().contains("private-sentinel"));
+    }
+
+    #[cfg(all(unix, not(target_os = "redox")))]
+    #[test]
+    fn bearer_token_file_rejects_symlinks_and_fifo() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_parent = tmp.path().join("real-parent");
+        fs::create_dir(&real_parent).unwrap();
+        let real = real_parent.join("service.token");
+        fs::write(&real, "private-sentinel").unwrap();
+        let linked_file = tmp.path().join("linked.token");
+        symlink(&real, &linked_file).unwrap();
+        let linked_parent = tmp.path().join("linked-parent");
+        symlink(&real_parent, &linked_parent).unwrap();
+        let fifo = tmp.path().join("fifo.token");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+
+        for path in [linked_file, linked_parent.join("service.token"), fifo] {
+            let error = read_http_bearer_token_file(&path).expect_err("unsafe authority");
+            assert!(!error.to_string().contains("private-sentinel"));
+        }
+        assert_eq!(fs::read_to_string(&real).unwrap(), "private-sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bearer_token_file_rejects_unreadable_authority() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("service.token");
+        fs::write(&path, "private-sentinel").unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged runner can still read mode 000; do not claim it exercised
+        // the kernel's permission denial in that case.
+        let unreadable = fs::File::open(&path).is_err();
+        let result = read_http_bearer_token_file(&path);
+        fs::set_permissions(&path, permissions).unwrap();
+        if unreadable {
+            let error = result.expect_err("unreadable credential must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!error.to_string().contains("private-sentinel"));
+        }
+    }
+
+    #[test]
+    fn bearer_token_file_overrides_inline_token_and_invalid_file_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("service.token");
+        let _generation = ConfigGenerationGuard::enter(std::sync::Arc::default());
+        let _env = TestEnvOverrideGuard::set(&[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("XDG_CONFIG_HOME", tmp.path().to_str().unwrap()),
+            ("STORAGE_ROOT", tmp.path().to_str().unwrap()),
+            ("HTTP_BEARER_TOKEN_FILE", path.to_str().unwrap()),
+            ("HTTP_BEARER_TOKEN", "forbidden-inline-fallback"),
+        ]);
+
+        let missing = Config::from_env();
+        assert!(missing.http_bearer_token.is_none());
+        assert!(missing.validate_user_env_authority().is_err());
+
+        fs::write(&path, "private-file-token").unwrap();
+        let valid = Config::from_env();
+        assert_eq!(
+            valid.http_bearer_token.as_deref(),
+            Some("private-file-token")
+        );
+        valid.validate_user_env_authority().unwrap();
+        assert!(!format!("{valid:?}").contains("private-file-token"));
+
+        fs::write(&path, "private-file-token\nsecond-line").unwrap();
+        let invalid = Config::from_env();
+        assert!(invalid.http_bearer_token.is_none());
+        let error = invalid.validate_user_env_authority().unwrap_err();
+        assert!(error.to_string().contains("HTTP_BEARER_TOKEN_FILE"));
+        assert!(!error.to_string().contains("private-file-token"));
+        assert!(!format!("{invalid:?}").contains("private-file-token"));
+    }
+
+    #[test]
+    fn bearer_token_file_empty_setting_fails_closed() {
+        let _env = TestEnvOverrideGuard::set(&[
+            ("HTTP_BEARER_TOKEN_FILE", ""),
+            ("HTTP_BEARER_TOKEN", "forbidden-inline-fallback"),
+        ]);
+        let config = Config::from_env();
+        assert!(config.http_bearer_token.is_none());
+        assert!(config.validate_user_env_authority().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_process_bearer_token_file_rejects_non_utf8_path_without_fallback() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        const CHILD_MARKER: &str = "AM_TEST_NON_UTF8_BEARER_TOKEN_FILE_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let config = Config::from_env();
+            assert!(config.http_bearer_token.is_none());
+            let error = config.validate_user_env_authority().unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("HTTP_BEARER_TOKEN_FILE"));
+            assert!(message.contains("valid UTF-8"));
+            assert!(!message.contains("private-sentinel"));
+            println!("{CHILD_MARKER}:executed");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::fresh_process_bearer_token_file_rejects_non_utf8_path_without_fallback",
+                "--nocapture",
+            ])
+            .current_dir(tmp.path())
+            .env(CHILD_MARKER, "1")
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("STORAGE_ROOT", tmp.path().join("storage"))
+            .env("HTTP_BEARER_TOKEN", "forbidden-inline-fallback")
+            .env(
+                "HTTP_BEARER_TOKEN_FILE",
+                std::ffi::OsString::from_vec(b"/private-sentinel-\xff".to_vec()),
+            )
+            .output()
+            .expect("spawn isolated invalid token-file path child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains(&format!("{CHILD_MARKER}:executed")),
+            "child must execute the non-UTF-8 case: {stdout}\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn fresh_process_bearer_token_file_uses_user_config_but_ignores_project_override() {
+        const CHILD_MARKER: &str = "AM_TEST_BEARER_TOKEN_FILE_AUTHORITY_CHILD";
+        if let Ok(mode) = std::env::var(CHILD_MARKER) {
+            let config = Config::from_env();
+            let expected = if mode == "user" {
+                "user-file-token"
+            } else {
+                "inline-token"
+            };
+            assert_eq!(config.http_bearer_token.as_deref(), Some(expected));
+            config.validate_user_env_authority().unwrap();
+            println!("{CHILD_MARKER}:{mode}:executed");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config_dir = tmp.path().join("user").join(XDG_APP_DIR);
+        fs::create_dir_all(&config_dir).unwrap();
+        let token_path = tmp.path().join("service.token");
+        fs::write(&token_path, "user-file-token").unwrap();
+        fs::write(
+            config_dir.join("config.env"),
+            format!("HTTP_BEARER_TOKEN_FILE={}\n", token_path.display()),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".env"),
+            "HTTP_BEARER_TOKEN_FILE=forbidden-relative-project-path\n",
+        )
+        .unwrap();
+
+        for mode in ["user", "project"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::fresh_process_bearer_token_file_uses_user_config_but_ignores_project_override",
+                    "--nocapture",
+                ])
+                .current_dir(tmp.path())
+                .env(CHILD_MARKER, mode)
+                .env("HOME", tmp.path())
+                .env("XDG_CONFIG_HOME", tmp.path().join(mode))
+                .env("STORAGE_ROOT", tmp.path().join("storage"))
+                .env("HTTP_BEARER_TOKEN", "inline-token")
+                .env_remove("HTTP_BEARER_TOKEN_FILE")
+                .output()
+                .expect("spawn isolated token-file config child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("{CHILD_MARKER}:{mode}:executed")),
+                "child must execute the selected case: {stdout}\n{stderr}"
+            );
+        }
     }
 
     #[test]
@@ -8326,6 +8875,186 @@ fn after() { var("KEEP_AFTER"); }
     }
 
     // ── Ephemeral auto-reroute ───────────────────────────────────────
+
+    #[test]
+    fn ephemeral_server_pins_one_mailbox_for_every_worker() {
+        // Each server has its own process. Do not pin the test runner's cache.
+        const CHILD: &str = "AM_TEST_MAILBOX_CHILD";
+        if let Ok(case) = env::var(CHILD) {
+            check_server_mailbox_case(&case);
+            println!("verified mailbox {case}");
+            return;
+        }
+        for case in [
+            "auto", "force", "deny", "share", "explicit", "storage", "conflict",
+        ] {
+            let temp = tempfile::Builder::new()
+                .prefix("am-session-")
+                .tempdir()
+                .unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let mut child = std::process::Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::ephemeral_server_pins_one_mailbox_for_every_worker",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .current_dir(&home)
+                .env(CHILD, case)
+                .env("HOME", &home)
+                .env("TMPDIR", &home)
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("AM_EPHEMERAL_ROOT", home.join("private"));
+            if case == "share" {
+                // This child is still a Cargo test binary. Its entire HOME
+                // and XDG tree above belong to this private fixture.
+                child.env("AM_ALLOW_HOME_STORAGE_ROOT", "1");
+                child.env("ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE", "1");
+            } else if matches!(case, "deny" | "force") {
+                child.env("AM_EPHEMERAL_MODE", case);
+            }
+            if matches!(case, "explicit" | "storage") {
+                child.env("STORAGE_ROOT", home.join("archive"));
+            }
+            if matches!(case, "explicit" | "conflict") {
+                child.env(
+                    "DATABASE_URL",
+                    crate::disk::sqlite_url_from_path(&home.join("other.sqlite3")),
+                );
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains(&format!("verified mailbox {case}")),
+                "isolated server case {case} failed: {output:?}"
+            );
+        }
+    }
+
+    fn check_server_mailbox_case(case: &str) {
+        let mut config = Config::get();
+        let mut original = config.clone();
+        let base = env::current_dir().unwrap().join("private");
+        if case == "conflict" {
+            let err = config.isolate_server_mailbox().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(!base.exists());
+            assert!(!original.storage_root.exists());
+            return;
+        }
+        // Only this fixture's subprocess changes its creation mask.
+        #[cfg(unix)]
+        nix::sys::stat::umask(nix::sys::stat::Mode::empty());
+        config.isolate_server_mailbox().unwrap();
+        config.isolate_server_mailbox().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let file = std::fs::File::create_new("new-mailbox-file").unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        if matches!(case, "deny" | "share" | "explicit" | "storage") {
+            assert_eq!(config.storage_root, original.storage_root);
+            assert_eq!(config.database_url, original.database_url);
+            assert!(!config.server_mailbox_is_isolated());
+            assert_eq!(config.project_requires_isolation(&base), case == "deny");
+            assert!(!base.exists());
+            if case == "share" {
+                assert!(config.storage_root.is_dir());
+                assert!(!config.storage_root.join("storage.sqlite3").exists());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let mode = config.storage_root.metadata().unwrap().mode();
+                    assert_eq!(mode & 0o777, 0o700);
+                }
+            }
+            return;
+        }
+        assert!(config.server_mailbox_is_isolated());
+        assert_eq!(config.storage_root.parent(), Some(base.as_path()));
+        assert!(!original.storage_root.exists());
+        assert_eq!(
+            config.notifications_signals_dir,
+            config.storage_root.join("signals")
+        );
+        assert_eq!(
+            config.database_url,
+            crate::disk::sqlite_url_from_path(&config.storage_root.join("storage.sqlite3"))
+        );
+        assert_eq!(Config::get().storage_root, config.storage_root);
+        Config::reset_cached();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(Config::get().storage_root, config.storage_root);
+                    assert_eq!(Config::from_env().database_url, config.database_url);
+                });
+            }
+        });
+        assert!(original.isolate_server_mailbox().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_server_rejects_unsafe_storage_and_resolves_aliases() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let root = home.join("default");
+        let config = Config {
+            storage_root: root.clone(),
+            database_url: crate::disk::sqlite_url_from_path(&root.join("storage.sqlite3")),
+            ..Config::default()
+        };
+        for unsafe_path in [
+            root.join("sub"),
+            home.clone(),
+            home.join("../other"),
+            PathBuf::from("relative"),
+        ] {
+            assert!(config.validate_ephemeral_root(&unsafe_path).is_err());
+        }
+        let alias = home.join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(prepare_ephemeral_directory(&alias.join("new")).is_err());
+        assert!(!home.join("new").exists());
+        let safe = home.join("new/private");
+        prepare_ephemeral_directory(&safe).unwrap();
+        assert_eq!(safe.metadata().unwrap().mode() & 0o777, 0o700);
+        let untrusted_base = home.join("untrusted");
+        fs::create_dir(&untrusted_base).unwrap();
+        fs::set_permissions(&untrusted_base, fs::Permissions::from_mode(0o777)).unwrap();
+        let refused = untrusted_base.join("mailbox");
+        let err = prepare_ephemeral_directory(&refused).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!refused.exists());
+        let left = home.join("collision-a");
+        let right = home.join("collision_a");
+        assert_eq!(
+            crate::slugify(&left.to_string_lossy()),
+            crate::slugify(&right.to_string_lossy())
+        );
+        let automatic = Config {
+            storage_root: default_storage_root_path(),
+            ephemeral_mode: crate::ephemeral::EphemeralMode::Force,
+            ..Config::default()
+        };
+        let real = compute_ephemeral_storage_root(&home, &automatic).unwrap();
+        assert_ne!(
+            compute_ephemeral_storage_root(&left, &automatic).unwrap(),
+            compute_ephemeral_storage_root(&right, &automatic).unwrap()
+        );
+        assert_eq!(
+            compute_ephemeral_storage_root(&alias, &automatic),
+            Some(real)
+        );
+    }
 
     #[test]
     fn ephemeral_path_hash_deterministic() {

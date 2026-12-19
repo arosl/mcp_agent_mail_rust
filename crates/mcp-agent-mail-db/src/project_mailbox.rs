@@ -45,11 +45,19 @@ use crate::models::MessageRow;
 use crate::queries::InboxRow;
 #[cfg(test)]
 use crate::queries::UNKNOWN_SENDER_DISPLAY;
+use crate::recovery_state::ReceiptPublication;
 #[cfg(test)]
 use crate::sync::InboxBodyPolicy;
 use crate::sync::InboxFetchOptions;
+use crate::sync::{
+    ReceiptWriteError, SyncWriteTransaction, receipt_write_checkpoint, receipt_write_outcome,
+    retry_receipt_archive_contention,
+};
 use sqlmodel_core::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+mod context;
+pub use context::{SharedRecipientSummary, shared_recipient_summaries};
 
 /// Recipient `kind` reported for a project mailbox delivery. It never appears
 /// in `message_recipients`.
@@ -244,88 +252,444 @@ pub fn has_project_mailbox_deliveries(
     crate::sync::inbox::with_snapshot(conn, || has_project_deliveries(conn, project_id))
 }
 
-/// Unread messages for every agent in a project, including eligible shared mail.
+/// Hard work ceilings for one exact roster count. Exhaustion is an explicit
+/// refusal, never an apparently complete set of partial or zero counts.
+pub const ROSTER_UNREAD_MAX_ROWS: usize = 100_000;
+pub const ROSTER_UNREAD_MAX_QUERIES: usize = 10_000;
+const ROSTER_UNREAD_PAGE_SIZE: usize = 128;
+
+fn roster_unread_limit_error() -> DbError {
+    DbError::invalid(
+        "unread",
+        "complete roster unread counts exceed the bounded read budget; retry the roster with unread=false or read an individual agent's inbox",
+    )
+}
+
+fn roster_unread_sql_error(error: sqlmodel_core::Error) -> DbError {
+    DbError::Sqlite(error.to_string())
+}
+
+struct RosterUnreadBudget {
+    rows: usize,
+    queries: usize,
+}
+
+impl RosterUnreadBudget {
+    fn visit_rows(&mut self, rows: usize) -> Result<(), DbError> {
+        self.rows = self
+            .rows
+            .checked_sub(rows)
+            .ok_or_else(roster_unread_limit_error)?;
+        Ok(())
+    }
+
+    fn query(
+        &mut self,
+        conn: &impl crate::pool::SyncQuery,
+        sql: &str,
+        params: &[Value],
+        maximum_rows: usize,
+    ) -> Result<Vec<sqlmodel_core::Row>, DbError> {
+        self.queries = self
+            .queries
+            .checked_sub(1)
+            .ok_or_else(roster_unread_limit_error)?;
+        let rows = conn
+            .query_sync(sql, params)
+            .map_err(roster_unread_sql_error)?;
+        if rows.len() > maximum_rows {
+            return Err(DbError::Internal(
+                "roster unread query exceeded its row bound".into(),
+            ));
+        }
+        self.visit_rows(rows.len())?;
+        Ok(rows)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RosterUnreadViewer {
+    id: i64,
+    inception_ts: i64,
+}
+
+/// Table, key and projection are internal constants. These lookups use one
+/// integer primary key, not a join or the engine's composite-IN fallback.
+fn roster_unread_lookup(
+    table: &str,
+    key: &str,
+    columns: &str,
+    ids: &[i64],
+) -> (String, Vec<Value>) {
+    debug_assert!(!ids.is_empty() && ids.len() <= ROSTER_UNREAD_PAGE_SIZE);
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        format!("SELECT {columns} FROM {table} WHERE {key} IN ({placeholders})"),
+        ids.iter().copied().map(Value::BigInt).collect(),
+    )
+}
+
+fn roster_unread_viewers(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    budget: &mut RosterUnreadBudget,
+) -> Result<Vec<RosterUnreadViewer>, DbError> {
+    // A wholly retired/blocked or empty roster must still observe lifecycle
+    // authority. The former EXISTS query checked this even with no viewers.
+    conn.query_sync("SELECT agent_id FROM agent_deregistrations LIMIT 0", &[])
+        .map_err(roster_unread_sql_error)?;
+    let maximum = crate::queries::AGENT_ROSTER_MAX_ROWS;
+    // Only integers cross the driver boundary: neither large task/profile
+    // strings nor a lifecycle join can multiply this bounded observation.
+    // Guard the policy before LOWER allocates its result. This helper owns a
+    // separate snapshot from roster hydration and is also called independently.
+    let rows = budget.query(
+        conn,
+        "SELECT id, \
+         CASE WHEN typeof(inception_ts) = 'integer' THEN inception_ts ELSE NULL END AS inception_ts, \
+         CASE WHEN retired_at IS NOT NULL THEN 0 \
+              WHEN contact_policy IS NULL THEN 1 \
+              WHEN typeof(contact_policy) <> 'text' THEN NULL \
+              WHEN length(CAST(contact_policy AS BLOB)) > ?3 THEN NULL \
+              WHEN LOWER(contact_policy) = 'block_all' THEN 0 \
+              ELSE 1 END AS eligible \
+         FROM agents WHERE project_id = ?1 LIMIT ?2",
+        &[
+            Value::BigInt(project_id),
+            Value::BigInt(i64::try_from(maximum + 1).unwrap_or(i64::MAX)),
+            Value::BigInt(
+                i64::try_from(crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES)
+                    .unwrap_or(i64::MAX),
+            ),
+        ],
+        maximum + 1,
+    )?;
+    if rows.len() > maximum {
+        return Err(roster_unread_limit_error());
+    }
+    let mut viewers = Vec::new();
+    for row in rows {
+        if row
+            .get_named::<i64>("eligible")
+            .map_err(|_| roster_unread_limit_error())?
+            != 0
+        {
+            let id = row.get_named("id").map_err(roster_unread_sql_error)?;
+            if id <= 0 {
+                return Err(DbError::Internal("invalid roster unread viewer id".into()));
+            }
+            viewers.push(RosterUnreadViewer {
+                id,
+                inception_ts: row
+                    .get_named("inception_ts")
+                    .map_err(roster_unread_sql_error)?,
+            });
+        }
+    }
+    let mut deregistered = HashSet::new();
+    for chunk in viewers.chunks(ROSTER_UNREAD_PAGE_SIZE) {
+        let ids: Vec<_> = chunk.iter().map(|viewer| viewer.id).collect();
+        let (sql, params) =
+            roster_unread_lookup("agent_deregistrations", "agent_id", "agent_id", &ids);
+        for row in budget.query(conn, &sql, &params, ids.len())? {
+            deregistered.insert(
+                row.get_named::<i64>("agent_id")
+                    .map_err(roster_unread_sql_error)?,
+            );
+        }
+    }
+    viewers.retain(|viewer| !deregistered.contains(&viewer.id));
+    viewers.sort_unstable_by_key(|viewer| (viewer.inception_ts, viewer.id));
+    Ok(viewers)
+}
+
+/// A single message's actual recipients/receipts, never its virtual viewers.
+/// A numeric projection and an index-prefix equality avoid history-sized
+/// joins and sorting. A sentinel refuses excessive fanout before a larger
+/// result is materialized. Duplicate legacy recipient slots still count one
+/// unread message if any slot is unread, matching `COUNT(DISTINCT message_id)`.
+fn roster_unread_receipts(
+    conn: &impl crate::pool::SyncQuery,
+    table: &str,
+    message_id: i64,
+    budget: &mut RosterUnreadBudget,
+) -> Result<HashMap<i64, bool>, DbError> {
+    let maximum = budget.rows.min(crate::queries::AGENT_ROSTER_MAX_ROWS);
+    let sql = format!(
+        "SELECT CASE WHEN typeof(agent_id) = 'integer' THEN agent_id ELSE NULL END AS agent_id, \
+         read_ts IS NULL AS unread FROM {table} \
+         WHERE message_id = ? LIMIT ?"
+    );
+    let rows = budget.query(
+        conn,
+        &sql,
+        &[
+            Value::BigInt(message_id),
+            Value::BigInt(i64::try_from(maximum + 1).unwrap_or(i64::MAX)),
+        ],
+        maximum + 1,
+    )?;
+    if rows.len() > maximum {
+        return Err(roster_unread_limit_error());
+    }
+    let mut receipts = HashMap::new();
+    for row in rows {
+        let agent_id = row
+            .get_named::<i64>("agent_id")
+            .map_err(roster_unread_sql_error)?;
+        if agent_id <= 0 {
+            return Err(DbError::Internal("invalid roster unread receipt id".into()));
+        }
+        let unread = row
+            .get_named::<i64>("unread")
+            .map_err(roster_unread_sql_error)?
+            != 0;
+        receipts
+            .entry(agent_id)
+            .and_modify(|existing| *existing |= unread)
+            .or_insert(unread);
+    }
+    Ok(receipts)
+}
+
+fn add_roster_unread_count(
+    counts: &mut HashMap<i64, i64>,
+    agent_id: i64,
+    unread: i64,
+) -> Result<(), DbError> {
+    if unread == 0 {
+        return Ok(());
+    }
+    if unread < 0 || agent_id <= 0 {
+        return Err(DbError::Internal("invalid roster unread count".into()));
+    }
+    if !counts.contains_key(&agent_id) && counts.len() >= crate::queries::AGENT_ROSTER_MAX_ROWS {
+        return Err(roster_unread_limit_error());
+    }
+    let total = counts.entry(agent_id).or_default();
+    *total = total
+        .checked_add(unread)
+        .ok_or_else(|| DbError::Internal("roster unread count overflow".into()))?;
+    Ok(())
+}
+
+/// Count only while the caller's request and runtime context remain live.
 ///
-/// Direct and shared receipts are observed together; a direct delivery takes
-/// precedence even when its own receipt is already read. Shared history is
-/// visited in bounded delivery pages instead of rescanned for every agent.
+/// Cancellation is checked around each bounded statement. Snapshot cleanup
+/// remains executable after cancellation and no partial counts are returned.
+pub fn project_inbox_unread_counts(
+    cx: &asupersync::Cx,
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    request_live: &dyn Fn() -> bool,
+) -> asupersync::Outcome<HashMap<i64, i64>, DbError> {
+    let read =
+        crate::sync::inbox::CancellableRead::new(conn, cx).with_request_liveness(request_live);
+    read.finish(project_inbox_unread_counts_from_conn(&read, project_id))
+}
+
+/// Exact unread counts with bounded memory and work, in one read snapshot.
+///
+/// Header pages contain only numeric metadata. Shared deliveries increment
+/// the prefix of viewers registered by the send time; sparse sender, direct
+/// recipient and read-receipt exceptions are subtracted once. No statement
+/// or Rust loop creates the agent-by-delivery Cartesian product. Direct
+/// history remains readable for retired and deregistered identities.
 pub fn project_inbox_unread_counts_from_conn(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
 ) -> Result<HashMap<i64, i64>, DbError> {
-    crate::sync::inbox::with_snapshot(conn, || {
-        let mut counts = HashMap::new();
-        let rows = conn
-            .query_sync(
-                "SELECT r.agent_id, COUNT(DISTINCT r.message_id) AS unread \
-                 FROM message_recipients r JOIN messages m ON m.id = r.message_id \
-                 WHERE m.project_id = ? AND r.read_ts IS NULL GROUP BY r.agent_id",
-                &[Value::BigInt(project_id)],
-            )
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        merge_unread_counts(&mut counts, rows, None)?;
-        if !has_project_deliveries(conn, project_id)? {
-            return Ok(counts);
-        }
-        let mut floor = None;
-        let mut skip_at_floor = 0;
-        loop {
-            let ids =
-                project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
-            if ids.is_empty() {
-                return Ok(counts);
-            }
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            let sql = format!(
-                "SELECT viewer.id AS agent_id, COUNT(DISTINCT d.message_id) AS unread \
-                 FROM project_mailbox_deliveries d \
-                 JOIN messages m ON m.id = d.message_id \
-                 JOIN agents viewer ON viewer.project_id = d.project_id \
-                 LEFT JOIN project_mailbox_receipts pr \
-                     ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-                 WHERE d.project_id = ? AND d.message_id IN ({placeholders}) \
-                     AND {VISIBLE_TO_VIEWER_SQL} AND pr.read_ts IS NULL \
-                 GROUP BY viewer.id"
-            );
-            let mut params = vec![Value::BigInt(project_id)];
-            params.extend(ids.iter().copied().map(Value::BigInt));
-            let rows = conn
-                .query_sync(&sql, &params)
-                .map_err(|error| DbError::Sqlite(error.to_string()))?;
-            merge_unread_counts(&mut counts, rows, Some(ids.len()))?;
-            if ids.len() < 128 {
-                return Ok(counts);
-            }
-        }
-    })
+    project_inbox_unread_counts_with_budget(
+        conn,
+        project_id,
+        RosterUnreadBudget {
+            rows: ROSTER_UNREAD_MAX_ROWS,
+            queries: ROSTER_UNREAD_MAX_QUERIES,
+        },
+    )
 }
 
-fn merge_unread_counts(
-    counts: &mut HashMap<i64, i64>,
-    rows: Vec<sqlmodel_core::Row>,
-    maximum: Option<usize>,
-) -> Result<(), DbError> {
-    for row in rows {
-        let agent_id = row
-            .get_named::<i64>("agent_id")
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        let unread = row
-            .get_named::<i64>("unread")
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        if agent_id <= 0
-            || unread < 0
-            || maximum.is_some_and(|bound| usize::try_from(unread).map_or(true, |n| n > bound))
-        {
-            return Err(DbError::Internal(
-                "invalid project unread count".to_string(),
-            ));
+#[allow(clippy::too_many_lines)]
+fn project_inbox_unread_counts_with_budget(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    mut budget: RosterUnreadBudget,
+) -> Result<HashMap<i64, i64>, DbError> {
+    crate::sync::inbox::with_snapshot(conn, || {
+        // Zero messages is meaningful only if direct receipt authority is
+        // readable. The former aggregate checked this even on an empty project.
+        conn.query_sync(
+            "SELECT message_id, agent_id, read_ts FROM message_recipients LIMIT 0",
+            &[],
+        )
+        .map_err(roster_unread_sql_error)?;
+        let shared_schema = has_project_deliveries(conn, project_id)?;
+        if shared_schema {
+            // Even an entirely retired roster must not mask lost receipts.
+            conn.query_sync(
+                "SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts LIMIT 0",
+                &[],
+            )
+            .map_err(roster_unread_sql_error)?;
         }
-        let total = counts.entry(agent_id).or_default();
-        *total = total
-            .checked_add(unread)
-            .ok_or_else(|| DbError::Internal("project unread count overflow".to_string()))?;
-    }
-    Ok(())
+        let viewers = if shared_schema {
+            roster_unread_viewers(conn, project_id, &mut budget)?
+        } else {
+            Vec::new()
+        };
+        let positions: HashMap<_, _> = viewers
+            .iter()
+            .enumerate()
+            .map(|(index, viewer)| (viewer.id, index))
+            .collect();
+        let mut prefix_changes = vec![0_i64; viewers.len() + 1];
+        let mut excluded = vec![0_i64; viewers.len()];
+        let mut counts = HashMap::new();
+        let mut ceiling = None;
+        let mut skip_at_ceiling = 0_i64;
+        let mut previous_key = None;
+        loop {
+            // Match the runtime engine's streaming project/timestamp seek.
+            // Explicit range and ID tie-break avoid ORDER BY materialization.
+            // Typed projections prevent corrupt legacy TEXT/BLOB metadata
+            // from crossing the driver as unbounded strings. ORDER BY names
+            // the underlying index columns, not these nullable projections.
+            let mut sql = "SELECT id, \
+                           CASE WHEN typeof(project_id) = 'integer' THEN project_id ELSE NULL END AS project_id, \
+                           CASE WHEN typeof(sender_id) = 'integer' THEN sender_id ELSE NULL END AS sender_id, \
+                           CASE WHEN typeof(created_ts) = 'integer' THEN created_ts ELSE NULL END AS created_ts \
+                           FROM messages WHERE project_id = ? AND created_ts >= ?"
+                .to_string();
+            let mut params = vec![Value::BigInt(project_id), Value::BigInt(i64::MIN)];
+            if let Some(timestamp) = ceiling {
+                sql.push_str(" AND created_ts <= ?");
+                params.push(Value::BigInt(timestamp));
+            }
+            sql.push_str(" ORDER BY messages.created_ts DESC, messages.id DESC LIMIT 128 OFFSET ?");
+            params.push(Value::BigInt(skip_at_ceiling));
+            // Skipped timestamp ties are visited work too. Charge them before
+            // the statement so equal-timestamp runs cannot hide quadratic scans.
+            budget.visit_rows(usize::try_from(skip_at_ceiling).map_err(|_| {
+                DbError::Internal("invalid roster unread timestamp offset".into())
+            })?)?;
+            let rows = budget.query(conn, &sql, &params, ROSTER_UNREAD_PAGE_SIZE)?;
+            if rows.is_empty() {
+                break;
+            }
+            let finished = rows.len() < ROSTER_UNREAD_PAGE_SIZE;
+            let mut headers = Vec::with_capacity(rows.len());
+            for row in rows {
+                let id = row
+                    .get_named::<i64>("id")
+                    .map_err(roster_unread_sql_error)?;
+                let created = row
+                    .get_named::<i64>("created_ts")
+                    .map_err(roster_unread_sql_error)?;
+                let key = (created, id);
+                if id <= 0
+                    || previous_key.is_some_and(|previous| key >= previous)
+                    || row
+                        .get_named::<i64>("project_id")
+                        .map_err(roster_unread_sql_error)?
+                        != project_id
+                {
+                    return Err(DbError::Internal(
+                        "invalid roster unread header page".into(),
+                    ));
+                }
+                skip_at_ceiling = if ceiling == Some(created) {
+                    skip_at_ceiling.checked_add(1).ok_or_else(|| {
+                        DbError::Internal("roster unread timestamp offset overflow".into())
+                    })?
+                } else {
+                    1
+                };
+                ceiling = Some(created);
+                previous_key = Some(key);
+                headers.push((
+                    id,
+                    row.get_named::<i64>("sender_id")
+                        .map_err(roster_unread_sql_error)?,
+                    created,
+                ));
+            }
+            let mut shared_ids = HashSet::new();
+            if !viewers.is_empty() {
+                let ids: Vec<_> = headers.iter().map(|header| header.0).collect();
+                let (sql, params) = roster_unread_lookup(
+                    "project_mailbox_deliveries",
+                    "message_id",
+                    "message_id, CASE WHEN typeof(project_id) = 'integer' THEN project_id ELSE NULL END AS project_id",
+                    &ids,
+                );
+                for row in budget.query(conn, &sql, &params, ids.len())? {
+                    if row
+                        .get_named::<i64>("project_id")
+                        .map_err(roster_unread_sql_error)?
+                        == project_id
+                    {
+                        shared_ids.insert(
+                            row.get_named::<i64>("message_id")
+                                .map_err(roster_unread_sql_error)?,
+                        );
+                    }
+                }
+            }
+            for (message_id, sender_id, created) in headers {
+                let direct =
+                    roster_unread_receipts(conn, "message_recipients", message_id, &mut budget)?;
+                for (&agent_id, &unread) in &direct {
+                    if unread {
+                        add_roster_unread_count(&mut counts, agent_id, 1)?;
+                    }
+                }
+                if !shared_ids.contains(&message_id) {
+                    continue;
+                }
+                let end = viewers.partition_point(|viewer| viewer.inception_ts <= created);
+                if end == 0 {
+                    continue;
+                }
+                // The row budget bounds every increment well below i64::MAX.
+                prefix_changes[0] += 1;
+                prefix_changes[end] -= 1;
+                if let Some(&index) = positions.get(&sender_id).filter(|&&index| index < end) {
+                    excluded[index] += 1;
+                }
+                for agent_id in direct.keys().filter(|&&id| id != sender_id) {
+                    if let Some(&index) = positions.get(agent_id).filter(|&&index| index < end) {
+                        excluded[index] += 1;
+                    }
+                }
+                let shared = roster_unread_receipts(
+                    conn,
+                    "project_mailbox_receipts",
+                    message_id,
+                    &mut budget,
+                )?;
+                for (agent_id, unread) in shared {
+                    if !unread
+                        && agent_id != sender_id
+                        && !direct.contains_key(&agent_id)
+                        && let Some(&index) = positions.get(&agent_id).filter(|&&index| index < end)
+                    {
+                        excluded[index] += 1;
+                    }
+                }
+            }
+            if finished {
+                break;
+            }
+        }
+        let mut shared_count = 0_i64;
+        for (index, viewer) in viewers.iter().enumerate() {
+            shared_count += prefix_changes[index];
+            add_roster_unread_count(&mut counts, viewer.id, shared_count - excluded[index])?;
+        }
+        Ok(counts)
+    })
 }
 
 /// Canonical shared-mailbox addresses and their durable to/cc delivery slots
@@ -585,6 +949,184 @@ fn project_mailbox_count_page(
         ack_required: bounded_count("ack_required")?,
         ack_overdue: bounded_count("ack_overdue")?,
     })
+}
+
+/// Read and acknowledgement state of one visible ACK-required message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxAckStatusRow {
+    pub id: i64,
+    pub subject: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    pub created_ts: i64,
+    pub read_ts: Option<i64>,
+    pub ack_ts: Option<i64>,
+}
+
+type AckStatusWindow = std::collections::BTreeMap<(i64, i64), InboxAckStatusRow>;
+
+/// Recent ACK-required mail, including both pending and acknowledged messages.
+///
+/// Direct and eligible shared delivery use one snapshot, order and limit.
+/// Receipt and delivery candidates are paged; only a bounded metadata lookup
+/// is performed for each page. No message bodies or per-agent shared receipts
+/// are created. Direct receipts take precedence over shared delivery.
+pub fn inbox_ack_status_rows_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+) -> Result<Vec<InboxAckStatusRow>, DbError> {
+    i64::try_from(limit).map_err(|_| DbError::invalid("limit", "limit exceeds i64::MAX"))?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    crate::sync::inbox::with_snapshot(conn, || {
+        let shared = has_project_deliveries(conn, project_id)?;
+        let mut newest = AckStatusWindow::new();
+        let mut after = None;
+        loop {
+            let page = crate::sync::inbox::receipt_page(conn, agent_id, after)?;
+            let finished = page.len() < crate::sync::inbox::PAGE_SIZE;
+            let mut receipts = Vec::with_capacity(page.len());
+            for (id, row) in page {
+                if after.is_some_and(|previous| id <= previous) {
+                    return Err(DbError::Internal(
+                        "acknowledgement status receipt cursor did not advance".into(),
+                    ));
+                }
+                after = Some(id);
+                receipts.push((
+                    id,
+                    receipt_timestamp(&row, "read_ts")?,
+                    receipt_timestamp(&row, "ack_ts")?,
+                ));
+            }
+            extend_ack_status_window(conn, project_id, receipts, limit, &mut newest)?;
+            if finished {
+                break;
+            }
+        }
+        if shared {
+            let mut floor = None;
+            let mut skip_at_floor = 0;
+            loop {
+                let ids =
+                    project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
+                let receipts = visible_receipts(conn, agent_id, &ids)?;
+                extend_ack_status_window(conn, project_id, receipts, limit, &mut newest)?;
+                if ids.len() < 128 {
+                    break;
+                }
+            }
+        }
+        let mut rows: Vec<_> = newest.into_values().rev().collect();
+        for chunk in rows.chunks_mut(crate::sync::inbox::PAGE_SIZE) {
+            let mut ids: Vec<_> = chunk.iter().map(|row| row.sender_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let (sql, params) = crate::sync::inbox::lookup_query("agents", "id, name", &ids);
+            let sender_rows = conn
+                .query_sync(&sql, &params)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?;
+            let mut senders = HashMap::new();
+            for sender in sender_rows {
+                let id = sender
+                    .get_named::<i64>("id")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                let name = sender
+                    .get_named::<Option<String>>("name")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                if !ids.contains(&id) || senders.insert(id, name).is_some() {
+                    return Err(DbError::Internal(
+                        "unrequested or duplicate acknowledgement sender".into(),
+                    ));
+                }
+            }
+            for row in chunk {
+                row.sender_name = senders
+                    .get(&row.sender_id)
+                    .and_then(Clone::clone)
+                    .unwrap_or_else(|| crate::queries::UNKNOWN_SENDER_DISPLAY.to_string());
+            }
+        }
+        Ok(rows)
+    })
+}
+
+fn extend_ack_status_window(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    receipts: Vec<VisibleReceipt>,
+    limit: usize,
+    newest: &mut AckStatusWindow,
+) -> Result<(), DbError> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let mut state = HashMap::new();
+    for (id, read_ts, ack_ts) in receipts {
+        if state.insert(id, (read_ts, ack_ts)).is_some() {
+            return Err(DbError::Internal(
+                "duplicate acknowledgement status receipt".into(),
+            ));
+        }
+    }
+    let ids: Vec<_> = state.keys().copied().collect();
+    let (sql, params) = crate::sync::inbox::lookup_query(
+        "messages",
+        "id, project_id, sender_id, subject, created_ts, ack_required",
+        &ids,
+    );
+    let rows = conn
+        .query_sync(&sql, &params)
+        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+    for row in rows {
+        let id = row
+            .get_named::<i64>("id")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        let (read_ts, ack_ts) = state.remove(&id).ok_or_else(|| {
+            DbError::Internal("unrequested or duplicate acknowledgement header".into())
+        })?;
+        if row
+            .get_named::<i64>("project_id")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?
+            != project_id
+            || row
+                .get_named::<i64>("ack_required")
+                .map_err(|error| DbError::Sqlite(error.to_string()))?
+                != 1
+        {
+            continue;
+        }
+        let created_ts = row
+            .get_named::<i64>("created_ts")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        let key = (created_ts, id);
+        if newest.len() == limit && newest.first_key_value().is_some_and(|(old, _)| key <= *old) {
+            continue;
+        }
+        newest.insert(
+            key,
+            InboxAckStatusRow {
+                id,
+                subject: row
+                    .get_named("subject")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?,
+                sender_id: row
+                    .get_named("sender_id")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?,
+                sender_name: String::new(),
+                created_ts,
+                read_ts,
+                ack_ts,
+            },
+        );
+        if newest.len() > limit {
+            newest.pop_first();
+        }
+    }
+    Ok(())
 }
 
 /// Shared-mailbox inbox rows for one agent, newest first, with the same
@@ -878,7 +1420,7 @@ pub fn merge_inbox_rows(
 }
 
 /// A visible project delivery: `(message_id, read_ts, ack_ts)` of the viewer.
-type VisibleReceipt = (i64, Option<i64>, Option<i64>);
+pub(crate) type VisibleReceipt = (i64, Option<i64>, Option<i64>);
 
 /// Receipt state is authority, not best-effort display data. A malformed
 /// timestamp must never become an apparently unread/unacknowledged delivery.
@@ -898,7 +1440,7 @@ pub(crate) fn receipt_timestamp(
 
 /// Message ids among `message_ids` that are project deliveries visible to
 /// `agent_id`, together with the agent's stored receipt.
-fn visible_receipts(
+pub(crate) fn visible_receipts(
     conn: &impl crate::pool::SyncQuery,
     agent_id: i64,
     message_ids: &[i64],
@@ -1050,63 +1592,11 @@ pub struct ProjectMailboxReadBatch {
     pub message_ids: Vec<i64>,
 }
 
-/// Own only the transaction this call successfully began. A failed COMMIT can
-/// leave it active; a failed body or unwinding must also release its writer.
-/// Never roll back a caller's transaction when our nested BEGIN was refused.
-struct ReceiptTransaction<'a> {
-    conn: &'a DbConn,
-    active: bool,
-}
-
-impl<'a> ReceiptTransaction<'a> {
-    fn begin(conn: &'a DbConn) -> Result<Self, DbError> {
-        conn.execute_sync("BEGIN IMMEDIATE", &[])
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        Ok(Self { conn, active: true })
-    }
-
-    fn finish<T>(mut self, result: Result<T, DbError>) -> Result<T, DbError> {
-        let result = result.and_then(|value| {
-            self.conn
-                .execute_sync("COMMIT", &[])
-                .map(|_| value)
-                .map_err(|error| DbError::Sqlite(error.to_string()))
-        });
-        match result {
-            Ok(value) => {
-                self.active = false;
-                Ok(value)
-            }
-            Err(error) => match self.conn.execute_sync("ROLLBACK", &[]) {
-                Ok(_) => {
-                    self.active = false;
-                    Err(error)
-                }
-                Err(rollback) => {
-                    // Drop makes one last cleanup attempt. The caller still
-                    // receives an error, not a reusable-session guarantee.
-                    Err(DbError::Sqlite(format!(
-                        "project mailbox receipt transaction failed ({error}); rollback failed ({rollback})"
-                    )))
-                }
-            },
-        }
-    }
-}
-
-impl Drop for ReceiptTransaction<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.conn.execute_sync("ROLLBACK", &[]);
-        }
-    }
-}
-
 /// Recheck every observed receipt after the writes, within the same transaction.
 /// Do not trust affected-row counts: an ignored insert/update is not a receipt.
 /// Checking the complete observation also catches a trigger changing a receipt
 /// that was already read, or changing an ACK while recording another read.
-fn verify_read_receipts(
+pub(crate) fn verify_read_receipts(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
@@ -1135,6 +1625,24 @@ pub fn mark_project_mailbox_read_batch_sync_conn(
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Option<ProjectMailboxReadBatch>, DbError> {
+    mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+        conn,
+        agent_id,
+        message_ids,
+        None,
+        &|| Ok(()),
+    )
+    .map_err(ReceiptWriteError::into_database_error)
+}
+
+fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+    conn: &DbConn,
+    agent_id: i64,
+    message_ids: &[i64],
+    publication: Option<&ReceiptPublication<'_>>,
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Option<ProjectMailboxReadBatch>, ReceiptWriteError> {
+    checkpoint()?;
     if message_ids.is_empty() {
         return Ok(None);
     }
@@ -1143,51 +1651,137 @@ pub fn mark_project_mailbox_read_batch_sync_conn(
     unique.dedup();
     let read_ts = crate::now_micros();
 
-    let transaction = ReceiptTransaction::begin(conn)?;
-    let result = (|| -> Result<Vec<i64>, DbError> {
-        let mut updated = Vec::new();
+    let transaction =
+        SyncWriteTransaction::begin_with_context(conn, "project mailbox receipt transaction")?;
+    let result = (|| -> Result<Vec<i64>, ReceiptWriteError> {
+        // Admission may have waited behind a peer after transport cancellation.
+        checkpoint()?;
         let mut expected = visible_receipts(conn, agent_id, &unique)?;
-        for (message_id, existing_read, _) in &mut expected {
-            if existing_read.is_some() {
-                continue;
-            }
-            for (sql, params) in
-                receipt_write_statements(ReceiptUpdate::Read, *message_id, agent_id, read_ts)
-            {
-                conn.execute_sync(sql, &params)
-                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
-            }
-            *existing_read = Some(read_ts);
-            updated.push(*message_id);
-        }
+        let updated = apply_read_receipts(conn, agent_id, read_ts, &mut expected, checkpoint)?;
         if !updated.is_empty() {
             verify_read_receipts(conn, agent_id, &unique, &mut expected)?;
         }
+        checkpoint()?;
         Ok(updated)
     })();
-    let updated = transaction.finish(result)?;
+    let updated = transaction.finish_receipts(result, publication, checkpoint)?;
     Ok((!updated.is_empty()).then_some(ProjectMailboxReadBatch {
         read_ts,
         message_ids: updated,
     }))
 }
 
+/// Apply an observed shared batch inside the caller's receipt transaction.
+/// The caller must verify it again after all other lanes and stats writes.
+pub(crate) fn apply_read_receipts(
+    conn: &DbConn,
+    agent_id: i64,
+    read_ts: i64,
+    expected: &mut [VisibleReceipt],
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Vec<i64>, ReceiptWriteError> {
+    let mut updated = Vec::new();
+    for (message_id, existing_read, _) in expected {
+        if existing_read.is_some() {
+            continue;
+        }
+        for (sql, params) in
+            receipt_write_statements(ReceiptUpdate::Read, *message_id, agent_id, read_ts)
+        {
+            checkpoint()?;
+            conn.execute_sync(sql, &params)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        }
+        *existing_read = Some(read_ts);
+        updated.push(*message_id);
+    }
+    Ok(updated)
+}
+
 /// Open `sqlite_path` and run [`mark_project_mailbox_read_batch_sync_conn`].
 pub fn mark_project_mailbox_read_batch_sync(
     sqlite_path: &str,
+    storage_root: &std::path::Path,
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Option<ProjectMailboxReadBatch>, DbError> {
+    mark_project_mailbox_read_batch_sync_with_checkpoint(
+        sqlite_path,
+        storage_root,
+        agent_id,
+        message_ids,
+        &|| Ok(()),
+    )
+    .map_err(ReceiptWriteError::into_database_error)
+}
+
+/// Publish shared-mailbox read receipts while the consuming request is live.
+///
+/// Checks transport liveness and the ambient context before opening the
+/// database, after writer admission, between mutations and before commit.
+/// Observed cancellation rolls back; a committed receipt still completes its
+/// recovery publication. The predicate must not acquire database connections.
+pub fn mark_project_mailbox_read_batch_sync_if_live(
+    cx: &asupersync::Cx,
+    sqlite_path: &str,
+    storage_root: &std::path::Path,
+    agent_id: i64,
+    message_ids: &[i64],
+    request_live: &dyn Fn() -> bool,
+) -> asupersync::Outcome<Option<ProjectMailboxReadBatch>, DbError> {
+    receipt_write_outcome(mark_project_mailbox_read_batch_sync_with_checkpoint(
+        sqlite_path,
+        storage_root,
+        agent_id,
+        message_ids,
+        &|| receipt_write_checkpoint(cx, request_live),
+    ))
+}
+
+fn mark_project_mailbox_read_batch_sync_with_checkpoint(
+    sqlite_path: &str,
+    storage_root: &std::path::Path,
+    agent_id: i64,
+    message_ids: &[i64],
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Option<ProjectMailboxReadBatch>, ReceiptWriteError> {
+    checkpoint()?;
     if message_ids.is_empty() {
         return Ok(None);
     }
+    // The direct SQLite path has no pooled writer lease. Exclude recovery
+    // before opening the file, and retain admission through archive publication.
+    let _write_activity = if sqlite_path == ":memory:" {
+        None
+    } else {
+        Some(
+            crate::write_barrier::try_begin_write_activity().ok_or_else(|| {
+                DbError::ResourceBusy(
+                    "shared inbox read receipt is blocked by recovery admission; retry".to_string(),
+                )
+            })?,
+        )
+    };
     let conn = DbConn::open_file(sqlite_path.to_string())
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
     let _ = conn.execute_raw(&format!(
         "PRAGMA busy_timeout = {}",
         mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
     ));
-    let result = mark_project_mailbox_read_batch_sync_conn(&conn, agent_id, message_ids);
+    let result = (|| {
+        let publication = (sqlite_path != ":memory:")
+            .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
+            .transpose()?;
+        retry_receipt_archive_contention(publication.as_ref(), checkpoint, || {
+            mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+                &conn,
+                agent_id,
+                message_ids,
+                publication.as_ref(),
+                checkpoint,
+            )
+        })
+    })();
     crate::close_db_conn(conn, "mark_project_mailbox_read_batch_sync connection");
     result
 }
@@ -1448,6 +2042,516 @@ mod tests {
         conn
     }
 
+    struct RosterReadObservation<'a> {
+        conn: &'a DbConn,
+        queries: std::cell::RefCell<Vec<String>>,
+        checked_plans: std::cell::RefCell<HashSet<&'static str>>,
+    }
+
+    impl crate::pool::SyncQuery for RosterReadObservation<'_> {
+        fn query_sync(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+            assert!(
+                !sql.contains(" JOIN "),
+                "roster counts must not join: {sql}"
+            );
+            assert!(
+                !sql.contains("GROUP BY") && !sql.contains("body_md"),
+                "roster counts must not aggregate history or hydrate bodies: {sql}"
+            );
+            self.queries.borrow_mut().push(sql.to_string());
+            let family = if sql.starts_with("SELECT id, CASE WHEN typeof(project_id)") {
+                Some("headers")
+            } else if sql.contains("read_ts IS NULL AS unread FROM message_recipients") {
+                Some("direct")
+            } else if sql.contains("read_ts IS NULL AS unread FROM project_mailbox_receipts") {
+                Some("shared")
+            } else {
+                None
+            };
+            if let Some(family) = family
+                && self.checked_plans.borrow_mut().insert(family)
+            {
+                let program = self.conn.query_sync(&format!("EXPLAIN {sql}"), params)?;
+                let ops: Vec<String> = program
+                    .iter()
+                    .map(|row| row.get_as::<String>(1).unwrap())
+                    .collect();
+                assert!(
+                    ops.iter().any(|op| matches!(
+                        op.as_str(),
+                        "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT" | "SeekRowid"
+                    )),
+                    "{family} must seek its bounded range: {ops:?}"
+                );
+                assert!(
+                    ops.iter().all(|op| !matches!(
+                        op.as_str(),
+                        "OpenEphemeral" | "SorterOpen" | "SorterInsert" | "SorterSort" | "Sort"
+                    )),
+                    "{family} must not materialize or sort history: {ops:?}"
+                );
+            }
+            let rows = self.conn.query_sync(sql, params)?;
+            assert!(rows.len() <= crate::queries::AGENT_ROSTER_MAX_ROWS + 1);
+            Ok(rows)
+        }
+
+        fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+            self.conn.execute_raw(sql)
+        }
+    }
+
+    #[test]
+    fn roster_unread_counts_use_bounded_seeks_without_agent_delivery_pairs() {
+        let conn = test_conn();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'roster', '/roster', 0);
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES (1, 1, 'Sender', 'test', 'test', 0, 0);
+             BEGIN;",
+        )
+        .unwrap();
+        let mut expected = HashMap::new();
+        for id in 2..=130 {
+            let inception = if id % 3 == 0 { 101 } else { 100 };
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES ({id}, 1, 'Reader{id}', 'test', 'test', {inception}, 0)"
+            ))
+            .unwrap();
+            if inception == 100 {
+                expected.insert(id, 129);
+            }
+        }
+        for id in 1..=129 {
+            // Message-time ties cross a header page; delivery timestamps are
+            // intentionally unrelated to visibility's authoritative send time.
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts)
+                 VALUES ({id}, 1, 1, 'shared', '', 100);
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES ({id}, 1, 'to', {id})"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+        let observed = RosterReadObservation {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+            checked_plans: std::cell::RefCell::new(HashSet::new()),
+        };
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&observed, 1).unwrap(),
+            expected
+        );
+        assert_eq!(observed.checked_plans.borrow().len(), 3);
+        assert!(
+            observed.queries.borrow().len() < 300,
+            "query work must follow headers and actual receipts, not viewer/message pairs"
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM project_mailbox_receipts", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            0,
+            "counting must not fan out virtual receipts"
+        );
+    }
+
+    #[test]
+    fn roster_unread_counts_deduplicate_legacy_slots_and_shared_exceptions() {
+        let conn = resource_delivery_fixture();
+        conn.execute_raw(
+            "ALTER TABLE message_recipients RENAME TO retained_recipients;
+             CREATE TABLE message_recipients (
+                 message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL,
+                 kind TEXT NOT NULL, read_ts INTEGER, ack_ts INTEGER,
+                 PRIMARY KEY(message_id, agent_id, kind));
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
+                 SELECT message_id, agent_id, kind, read_ts, ack_ts FROM retained_recipients;
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts) VALUES
+                 (102, 2, 'cc', NULL), (101, 8, 'cc', 600),
+                 (101, 3, 'to', 600), (101, 1, 'to', 600),
+                 (100, 5, 'to', NULL), (102, 7, 'to', NULL);
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts) VALUES
+                 (100, 3, NULL, 600), (101, 3, 600, 600), (101, 1, 600, 600);
+             INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (8, 700);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1), (3, 1), (5, 1), (7, 1), (8, 1)]),
+            "direct mail survives lifecycle changes; overlapping exclusions subtract only once; ACK-only receipts stay unread"
+        );
+    }
+
+    #[test]
+    fn roster_unread_budget_boundaries_refuse_partial_counts_and_release_snapshot() {
+        let conn = test_conn();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'direct', '/direct', 0);
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES (1, 1, 'Sender', 'test', 'test', 0, 0), (2, 1, 'Reader', 'test', 'test', 0, 0);
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts)
+             VALUES (1, 1, 1, 'one', '', 100), (2, 1, 1, 'two', '', 100);
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts)
+             VALUES (1, 2, 'to', NULL), (2, 2, 'to', NULL);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_with_budget(
+                &conn,
+                1,
+                RosterUnreadBudget {
+                    rows: 4,
+                    queries: 3
+                },
+            )
+            .unwrap(),
+            HashMap::from([(2, 2)])
+        );
+        for budget in [
+            RosterUnreadBudget {
+                rows: 3,
+                queries: 3,
+            },
+            RosterUnreadBudget {
+                rows: 4,
+                queries: 2,
+            },
+            RosterUnreadBudget {
+                rows: 0,
+                queries: 0,
+            },
+        ] {
+            let error = project_inbox_unread_counts_with_budget(&conn, 1, budget)
+                .expect_err("a work cap must not return a partial successful roster");
+            assert!(matches!(
+                error,
+                DbError::InvalidArgument {
+                    field: "unread",
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("unread=false"));
+            conn.execute_raw("BEGIN; ROLLBACK")
+                .expect("a refused count must release its snapshot");
+        }
+    }
+
+    #[test]
+    fn roster_unread_budget_charges_timestamp_ties_before_rescanning() {
+        let conn = test_conn();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'ties', '/ties', 0);
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES (1, 1, 'Sender', 'test', 'test', 0, 0);
+             BEGIN;",
+        )
+        .unwrap();
+        for id in 1..=129 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts)
+                 VALUES ({id}, 1, 1, 'same timestamp', '', 100)"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+        // 129 headers plus the 128 rows skipped at the boundary timestamp.
+        assert!(
+            project_inbox_unread_counts_with_budget(
+                &conn,
+                1,
+                RosterUnreadBudget {
+                    rows: 257,
+                    queries: 131
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let observed = RosterReadObservation {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+            checked_plans: std::cell::RefCell::new(HashSet::new()),
+        };
+        assert!(
+            project_inbox_unread_counts_with_budget(
+                &observed,
+                1,
+                RosterUnreadBudget {
+                    rows: 128,
+                    queries: 131
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            observed
+                .queries
+                .borrow()
+                .iter()
+                .filter(|sql| { sql.starts_with("SELECT id, CASE WHEN typeof(project_id)") })
+                .count(),
+            1,
+            "charge the offset before starting the next history scan"
+        );
+        conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn roster_unread_rejects_noninteger_metadata_without_hydrating_it() {
+        for mutation in [
+            "UPDATE agents SET inception_ts = zeroblob(1048576) WHERE id = 2",
+            "UPDATE messages SET sender_id = zeroblob(1048576) WHERE id = 102",
+            "UPDATE message_recipients SET agent_id = zeroblob(1048576) WHERE message_id = 102",
+        ] {
+            let conn = resource_delivery_fixture();
+            conn.execute_raw("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute_raw(mutation).unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            assert!(
+                project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+                "invalid metadata must be a refusal: {mutation}"
+            );
+        }
+    }
+
+    #[test]
+    fn roster_unread_count_cancellation_stops_queries_but_releases_snapshot() {
+        struct Interrupt<'a> {
+            conn: &'a DbConn,
+            cx: &'a asupersync::Cx,
+            live: &'a std::cell::Cell<bool>,
+            cancel_cx: bool,
+            target: &'a str,
+            interrupted: std::cell::Cell<bool>,
+            queries_after_cancel: std::cell::Cell<usize>,
+            releases_after_cancel: std::cell::Cell<usize>,
+        }
+        impl crate::pool::SyncQuery for Interrupt<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+                if self.cx.is_cancel_requested() || !self.live.get() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                if sql.contains(self.target) {
+                    self.interrupted.set(true);
+                    if self.cancel_cx {
+                        self.cx.set_cancel_requested(true);
+                    } else {
+                        self.live.set(false);
+                    }
+                }
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+                if (self.cx.is_cancel_requested() || !self.live.get())
+                    && sql == "RELEASE SAVEPOINT am_inbox_read"
+                {
+                    self.releases_after_cancel
+                        .set(self.releases_after_cancel.get() + 1);
+                }
+                self.conn.execute_raw(sql)
+            }
+        }
+        let conn = resource_delivery_fixture();
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        let expected = HashMap::from([(2, 1), (3, 2), (8, 2)]);
+        for cancel_cx in [false, true] {
+            for target in [
+                "SELECT id, CASE WHEN typeof(inception_ts)",
+                "SELECT id, CASE WHEN typeof(project_id)",
+                "read_ts IS NULL AS unread FROM message_recipients",
+                "read_ts IS NULL AS unread FROM project_mailbox_receipts",
+            ] {
+                let cx = asupersync::Cx::for_testing();
+                let live = std::cell::Cell::new(true);
+                let interrupted = Interrupt {
+                    conn: &conn,
+                    cx: &cx,
+                    live: &live,
+                    cancel_cx,
+                    target,
+                    interrupted: std::cell::Cell::new(false),
+                    queries_after_cancel: std::cell::Cell::new(0),
+                    releases_after_cancel: std::cell::Cell::new(0),
+                };
+                assert!(matches!(
+                    project_inbox_unread_counts(&cx, &interrupted, 1, &|| live.get()),
+                    asupersync::Outcome::Cancelled(_)
+                ));
+                assert!(interrupted.interrupted.get(), "{target}");
+                assert_eq!(interrupted.queries_after_cancel.get(), 0, "{target}");
+                assert_eq!(interrupted.releases_after_cancel.get(), 1, "{target}");
+                conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+                assert_eq!(
+                    project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+                    expected,
+                    "cancelled reads leave the connection reusable and receipts unchanged"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn roster_unread_retired_viewers_do_not_hide_missing_receipts() {
+        let conn = resource_delivery_fixture();
+        conn.execute_raw(
+            "UPDATE agents SET retired_at = 1000;
+             ALTER TABLE project_mailbox_receipts RENAME TO retained_receipts;
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert!(project_inbox_unread_counts_from_conn(&conn, 1).is_err());
+    }
+
+    #[test]
+    fn roster_unread_empty_project_does_not_hide_unreadable_direct_receipts() {
+        for replacement in [
+            "",
+            "CREATE VIEW message_recipients AS SELECT * FROM missing_direct_receipts",
+            "CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER)",
+        ] {
+            let conn = test_conn();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'empty', '/empty', 0);
+                 ALTER TABLE message_recipients RENAME TO retained_direct_receipts;",
+            )
+            .unwrap();
+            if !replacement.is_empty() {
+                conn.execute_raw(replacement).unwrap();
+            }
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            assert!(
+                project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+                "unreadable direct receipt authority must not become zero counts: {replacement}"
+            );
+        }
+    }
+
+    #[test]
+    fn roster_unread_ineligible_viewers_still_require_lifecycle_authority() {
+        for (mutation, replacement) in [
+            ("UPDATE agents SET retired_at = 1000", ""),
+            (
+                "UPDATE agents SET contact_policy = 'BLOCK_ALL'",
+                "CREATE VIEW agent_deregistrations AS SELECT * FROM missing_lifecycle",
+            ),
+            (
+                "UPDATE agents SET project_id = 2 WHERE project_id = 1",
+                "CREATE TABLE agent_deregistrations (lost_agent_id INTEGER)",
+            ),
+        ] {
+            let conn = resource_delivery_fixture();
+            conn.execute_raw(mutation).unwrap();
+            assert_eq!(
+                project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+                HashMap::from([(2, 1), (8, 1)]),
+                "healthy lifecycle authority preserves direct history"
+            );
+            conn.execute_raw("ALTER TABLE agent_deregistrations RENAME TO retained_lifecycle")
+                .unwrap();
+            if !replacement.is_empty() {
+                conn.execute_raw(replacement).unwrap();
+            }
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            assert!(
+                project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+                "empty/retired/blocked viewers cannot mask unreadable lifecycle authority: {mutation}"
+            );
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
+    fn roster_unread_policies_are_bounded_before_case_folding() {
+        // Legacy profiles can have a nullable policy. Keep that historical
+        // auto-policy behavior while refusing malformed active profile data.
+        let conn = DbConn::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, inception_ts INTEGER,
+                                  retired_at INTEGER, contact_policy TEXT);
+             CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, created_ts INTEGER);
+             CREATE INDEX idx_roster_message_time ON messages(project_id, created_ts);
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER,
+                                             PRIMARY KEY(message_id, agent_id));
+             CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER);
+             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, read_ts INTEGER,
+                                                   ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
+             INSERT INTO agents VALUES (1, 1, 0, NULL, 'auto'), (2, 1, 0, NULL, NULL),
+                                       (3, 1, 0, NULL, 'BLOCK_ALL'), (4, 1, 101, NULL, 'auto');
+             INSERT INTO messages VALUES (10, 1, 1, 100);
+             INSERT INTO project_mailbox_deliveries VALUES (10, 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "NULL contact policy retains the auto default"
+        );
+        conn.execute_sync(
+            "UPDATE agents SET contact_policy = ? WHERE id = 2",
+            &[Value::Text(
+                "x".repeat(crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "the policy byte ceiling is inclusive"
+        );
+        conn.execute_sync(
+            "UPDATE agents SET contact_policy = ? WHERE id = 2",
+            &[Value::Text("x".repeat(
+                crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES + 1,
+            ))],
+        )
+        .unwrap();
+        let error = project_inbox_unread_counts_from_conn(&conn, 1)
+            .expect_err("oversized active policy must refuse the complete count");
+        assert!(matches!(
+            error,
+            DbError::InvalidArgument {
+                field: "unread",
+                ..
+            }
+        ));
+        conn.execute_raw("UPDATE agents SET contact_policy = zeroblob(8) WHERE id = 2")
+            .unwrap();
+        assert!(
+            project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+            "a small malformed BLOB policy is not a successfully observed auto policy"
+        );
+        conn.execute_raw(
+            "UPDATE agents SET retired_at = 200, contact_policy = zeroblob(1048576) WHERE id = 2;
+             INSERT INTO message_recipients VALUES (10, 2, NULL);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "retired policies are not evaluated and historical direct delivery still counts"
+        );
+    }
+
     #[test]
     fn resource_delivery_helpers_preserve_visibility_receipts_and_slots() {
         let conn = resource_delivery_fixture();
@@ -1557,6 +2661,73 @@ mod tests {
     }
 
     #[test]
+    fn shared_read_receipts_cancel_before_commit_without_consuming_mail() {
+        for before_admission in [true, false] {
+            receipt_fixture(|conn| {
+                conn.execute_raw(
+                    "INSERT INTO project_mailbox_receipts VALUES (100, 20, NULL, 77), (100, 30, 11, 22)",
+                )
+                .unwrap();
+                let observed_mutation = std::cell::Cell::new(false);
+                let cx = asupersync::Cx::for_testing();
+                let still_live = || {
+                    if before_admission {
+                        return false;
+                    }
+                    let rows = conn
+                        .query_sync(
+                            "SELECT message_id FROM project_mailbox_receipts \
+                             WHERE agent_id = 20 AND read_ts IS NOT NULL ORDER BY message_id",
+                            &[],
+                        )
+                        .unwrap();
+                    if rows.len() == 2 {
+                        observed_mutation.set(true);
+                        false
+                    } else {
+                        true
+                    }
+                };
+                let result = mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+                    conn,
+                    20,
+                    &[100, 200],
+                    None,
+                    &|| receipt_write_checkpoint(&cx, &still_live),
+                );
+                assert!(matches!(
+                    receipt_write_outcome(result),
+                    asupersync::Outcome::Cancelled(_)
+                ));
+                assert_eq!(observed_mutation.get(), !before_admission);
+                let rows = conn
+                    .query_sync(
+                        "SELECT agent_id, read_ts, ack_ts FROM project_mailbox_receipts ORDER BY agent_id",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 2, "the new lazy receipt must roll back");
+                assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), 77);
+                assert_eq!(rows[1].get_named::<i64>("read_ts").unwrap(), 11);
+                assert_eq!(rows[1].get_named::<i64>("ack_ts").unwrap(), 22);
+                assert_receipt_writer_released(conn);
+
+                let committed = mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+                    conn,
+                    20,
+                    &[100, 200],
+                    None,
+                    &|| receipt_write_checkpoint(&cx, &|| true),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(committed.message_ids, vec![100, 200]);
+            });
+        }
+    }
+
+    #[test]
     fn read_batch_verifies_receipts_and_preserves_existing_ack_and_peer_state() {
         receipt_fixture(|conn| {
             conn.execute_raw(
@@ -1659,7 +2830,11 @@ mod tests {
     #[test]
     fn receipt_transaction_rolls_back_body_errors_and_unwinding() {
         receipt_fixture(|conn| {
-            let transaction = ReceiptTransaction::begin(conn).unwrap();
+            let transaction = SyncWriteTransaction::begin_with_context(
+                conn,
+                "project mailbox receipt transaction",
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (100, 20, 42, NULL)")
                 .unwrap();
             let result = conn
@@ -1674,7 +2849,11 @@ mod tests {
             assert_receipt_writer_released(conn);
 
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _transaction = ReceiptTransaction::begin(conn).unwrap();
+                let _transaction = SyncWriteTransaction::begin_with_context(
+                    conn,
+                    "project mailbox receipt transaction",
+                )
+                .unwrap();
                 conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (100, 20, 42, NULL)")
                     .unwrap();
                 panic!("receipt transaction unwind");
@@ -2712,11 +3891,15 @@ mod tests {
     #[test]
     fn shared_inbox_finishes_large_timestamp_ties_and_skips_invisible_pages() {
         let conn = shared_reader_fixture(600);
+        // Receipts are written while every delivery is still valid: since
+        // 8f8ae34f a shared receipt write RAISEs unless its message has a
+        // delivery in the message's own project. Then 599's delivery and 598's
+        // message move to project 2, leaving two invisible candidates.
         conn.execute_raw(
             "UPDATE messages SET created_ts=1000;
+            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE project_mailbox_deliveries SET project_id=2 WHERE message_id=599;
             UPDATE messages SET project_id=2 WHERE id=598;
-            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE agents SET inception_ts=1000 WHERE id=2",
         )
         .unwrap();

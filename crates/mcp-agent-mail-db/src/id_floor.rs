@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use asupersync::runtime::JoinError;
 use asupersync::sync::{LockError, Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 use asupersync::{CancelReason, Cx, Outcome, PanicPayload};
+use mcp_agent_mail_core::lock_order::{LockLevel, ObservedLock, ObservedLockGuard};
 use sqlmodel_core::Value;
 use sqlmodel_sqlite::SqliteConnection;
 
@@ -79,9 +80,14 @@ fn scan_until_settled(
     storage_root: &Path,
     hook: &mut impl FnMut(&Path, descriptor_scan::Phase),
 ) -> DbResult<Option<i64>> {
+    retry_on_archive_append(|| descriptor_scan::scan(storage_root, hook))
+}
+
+#[cfg(unix)]
+fn retry_on_archive_append<T>(mut scan: impl FnMut() -> DbResult<T>) -> DbResult<T> {
     let mut attempt = 1;
     loop {
-        match descriptor_scan::scan(storage_root, hook) {
+        match scan() {
             Err(DbError::Internal(message))
                 if attempt < ARCHIVE_SCAN_ATTEMPTS
                     && message.contains(ARCHIVE_CONTENTS_CHANGED) =>
@@ -98,14 +104,60 @@ fn scan_until_settled(
     }
 }
 
+/// Collect drift evidence during the strict floor walk. The floor always comes
+/// from the descriptor scan, never the more permissive drift parser. In
+/// particular a file larger than the reconstruction cap still reserves its ID
+/// but cannot contribute to a recovery decision.
+#[cfg(unix)]
+pub(crate) fn scan_startup_archive(
+    storage_root: &Path,
+) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
+    scan_startup_archive_with_hook(storage_root, &mut |_, _| {})
+}
+
+#[cfg(unix)]
+fn scan_startup_archive_with_hook(
+    storage_root: &Path,
+    hook: &mut impl FnMut(&Path, descriptor_scan::Phase),
+) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
+    use crate::reconstruct::{ArchiveMessageInventory, MAX_ARCHIVE_ARTIFACT_BYTES};
+    use descriptor_scan::Phase;
+    use std::collections::BTreeSet;
+
+    retry_on_archive_append(|| {
+        // An unsuccessful attempt must leave no counts, IDs or project
+        // identities behind, even if it failed on the last directory.
+        let mut inventory = ArchiveMessageInventory::default();
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        let floor = descriptor_scan::scan(storage_root, &mut |path, phase| {
+            hook(path, phase);
+            match phase {
+                Phase::Project => inventory.record_project(path),
+                Phase::Message { id, bytes } => {
+                    inventory.canonical_message_files += 1;
+                    if bytes > MAX_ARCHIVE_ARTIFACT_BYTES {
+                        inventory.parse_errors += 1;
+                    } else {
+                        inventory.record_message_id(id, &mut seen, &mut duplicates);
+                    }
+                }
+                Phase::Classified | Phase::Opened | Phase::Scanned => {}
+            }
+        })?;
+        Ok((inventory, floor))
+    })
+}
+
 /// Keep every open relative to a retained directory. Generation checks reject
 /// replacement during acquisition and changes while reading each directory or
 /// file. This is not a transaction snapshot of concurrent archive appends:
 /// completed branches are released. Descriptor use depends on path depth, not
 /// the number of archived messages.
-/// A project's non-message siblings do not contribute to the floor. Its fixed
-/// messages entry stays bound until project completion, rather than treating
-/// ordinary reservation/profile/lock traffic as canonical-history changes.
+/// Only projects below the storage root and messages below each project
+/// contribute to the floor. Keep each fixed child bound until its parent
+/// completes; SQLite sidecars and reservation/profile/lock traffic do not
+/// change canonical history.
 #[cfg(unix)]
 mod descriptor_scan {
     use std::ffi::OsStr;
@@ -136,6 +188,8 @@ mod descriptor_scan {
         Classified,
         Opened,
         Scanned,
+        Project,
+        Message { id: i64, bytes: u64 },
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,10 +226,10 @@ mod descriptor_scan {
     /// What a classified entry must still match once it is opened.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum OpenCheck {
-        /// Enumerated archive directories, storage root and canonical files:
+        /// Enumerated archive directories and canonical files:
         /// changes to their contents refuse the scan.
         Generation,
-        /// Unlisted ancestors or a project whose single messages child is
+        /// Unlisted ancestors, storage root or a project whose fixed child is
         /// independently retained: unrelated siblings cannot change the floor.
         /// Swaps still refuse; this is never used for enumerated directories.
         Identity,
@@ -320,8 +374,13 @@ mod descriptor_scan {
             let id = read_message_id_from_frontmatter(&child.path, &child.file)?;
             hook(&child.path, Phase::Scanned);
             validate_generation(&child)?;
+            let bytes = u64::try_from(child.stat.st_size).unwrap_or(u64::MAX);
+            hook(&child.path, Phase::Message { id, bytes });
             Some(id)
         } else {
+            if level == Level::Projects {
+                hook(&child.path, Phase::Project);
+            }
             let next = match level {
                 Level::Root => Level::Projects,
                 Level::Projects => Level::Project,
@@ -335,17 +394,18 @@ mod descriptor_scan {
         Ok(result)
     }
 
-    // Project membership is one fixed child, not the set of directory entries.
+    // Membership here is one fixed child, not the set of directory entries.
     // Keep its descriptor (or proven absence) through the parent's final seam,
-    // including a fresh generation check after traversal. A project lock-file
-    // rename is irrelevant; a replaced/created messages entry is never ignored.
-    fn scan_project(
-        project: &Opened,
+    // including a fresh generation check after traversal. A sidecar or lock
+    // rename is irrelevant; a replaced/created canonical child is never ignored.
+    fn scan_fixed_child(
+        parent: &Opened,
+        name: &OsStr,
+        child_level: Level,
         hook: &mut impl FnMut(&Path, Phase),
     ) -> DbResult<Option<i64>> {
-        let name = OsStr::new("messages");
         let child = open_child(
-            project,
+            parent,
             name,
             FileType::Directory,
             true,
@@ -354,23 +414,23 @@ mod descriptor_scan {
             hook,
         )?;
         let result = match &child {
-            Some(messages) => scan_directory(messages, Level::Messages, hook)?,
+            Some(directory) => scan_directory(directory, child_level, hook)?,
             None => None,
         };
-        hook(&project.path, Phase::Scanned);
+        hook(&parent.path, Phase::Scanned);
         match child {
-            Some(messages) => {
-                validate_entry(project, name, &messages)?;
-                validate_generation(&messages)?;
+            Some(directory) => {
+                validate_entry(parent, name, &directory)?;
+                validate_generation(&directory)?;
             }
             None => {
                 if !matches!(
-                    rustix::fs::statat(&project.file, name, AtFlags::SYMLINK_NOFOLLOW),
+                    rustix::fs::statat(&parent.file, name, AtFlags::SYMLINK_NOFOLLOW),
                     Err(error) if error == rustix::io::Errno::NOENT
                 ) {
                     return Err(archive_scan_error(
-                        &project.path.join(name),
-                        "revalidate absent project messages",
+                        &parent.path.join(name),
+                        "revalidate absent archive directory",
                         "archive entry appeared during scan",
                     ));
                 }
@@ -385,8 +445,12 @@ mod descriptor_scan {
         hook: &mut impl FnMut(&Path, Phase),
     ) -> DbResult<Option<i64>> {
         let result = match level {
-            Level::Root => scan_child(directory, OsStr::new("projects"), level, hook)?,
-            Level::Project => return scan_project(directory, hook),
+            Level::Root => {
+                return scan_fixed_child(directory, OsStr::new("projects"), Level::Projects, hook);
+            }
+            Level::Project => {
+                return scan_fixed_child(directory, OsStr::new("messages"), Level::Messages, hook);
+            }
             _ => {
                 let readable = rustix::fs::openat(
                     &directory.file,
@@ -482,23 +546,25 @@ mod descriptor_scan {
             stat,
         }];
         let mut missing = false;
-        let mut components = absolute.components().peekable();
-        while let Some(component) = components.next() {
+        for component in absolute.components() {
             let name = match component {
                 Component::RootDir | Component::CurDir => continue,
                 Component::Normal(name) => name,
                 Component::ParentDir => OsStr::new(".."),
                 Component::Prefix(_) => unreachable!("Unix paths have no prefix components"),
             };
-            // Only the last component, the storage root itself, is archive.
-            let check = if components.peek().is_some() {
-                OpenCheck::Identity
-            } else {
-                OpenCheck::Generation
-            };
+            // These directories are searched, never enumerated. The storage
+            // root's fixed projects child has its own retained generation.
             let parent = &ancestors[ancestors.len() - 1];
-            let Some(child) =
-                open_child(parent, name, FileType::Directory, true, false, check, hook)?
+            let Some(child) = open_child(
+                parent,
+                name,
+                FileType::Directory,
+                true,
+                false,
+                OpenCheck::Identity,
+                hook,
+            )?
             else {
                 validate_generation(parent)?;
                 missing = true;
@@ -982,8 +1048,8 @@ where
 /// live `MAX(id)` at every election, so the degraded-engine mode stays
 /// reuse-proof without per-process memory.
 ///
-/// This struct's remaining job is the one input the database cannot know on
-/// its own: the canonical archive's high-water mark. The scan is deduplicated
+/// This struct supplies the one input the database cannot know on its own:
+/// the canonical archive's high-water mark. The scan is deduplicated
 /// per process with a cancel-aware `OnceCell` (concurrent first callers wait
 /// without spinning; a failed, cancelled, or panicked scan stays retryable)
 /// and is consumed only while the durable election floor would otherwise
@@ -991,7 +1057,10 @@ where
 ///
 /// File-backed allocators are keyed by normalized SQLite identity (see
 /// [`DbPool::message_id_allocator`](crate::DbPool::message_id_allocator)), so
-/// independent pools for the same live database share one scan.
+/// independent pools for the same live database share one scan and one
+/// cancel-aware message-write admission lock and WAL reset gate. Unrelated
+/// databases must not queue behind each other's message transactions,
+/// stalled writers, or checkpoint drain attempts.
 /// In-memory databases remain scoped to their underlying pool `Arc`.
 pub struct MessageIdAllocator {
     /// Terminal invalidation published before recovery exposes a replacement
@@ -1008,6 +1077,16 @@ pub struct MessageIdAllocator {
     /// their own `Cx` so cancellation does not depend on the elected scanner
     /// finishing first.
     archive_init_lock: Arc<AsyncMutex<()>>,
+    /// Serialize message id election and insertion only within this database
+    /// generation. All aliases share this allocator; recovery retires it.
+    message_write_lock: Arc<AsyncMutex<()>>,
+    /// Observe this particular mutex, preserving distinct holders and waiters
+    /// when several independent mailboxes write at the same time.
+    message_write_activity: ObservedLock,
+    /// Checkout admission and failed-reset cooldown belong to this database
+    /// generation. Retained connections must not coordinate their cleanup
+    /// with a replacement generation after recovery retires this allocator.
+    wal_reset_gate: crate::pool::WalResetGate,
 }
 
 impl std::fmt::Debug for MessageIdAllocator {
@@ -1099,7 +1178,35 @@ impl MessageIdAllocator {
             retired: AtomicBool::new(false),
             archive_floor: OnceCell::new(),
             archive_init_lock: Arc::new(AsyncMutex::new(())),
+            message_write_lock: Arc::new(AsyncMutex::new(())),
+            message_write_activity: ObservedLock::new(LockLevel::DbMessageWriteSerializer),
+            wal_reset_gate: crate::pool::WalResetGate::new(),
         }
+    }
+
+    pub(crate) const fn wal_reset_gate(&self) -> &crate::pool::WalResetGate {
+        &self.wal_reset_gate
+    }
+
+    /// Serialize id election and the message insert transaction (br-5e8ew).
+    /// The owned guard remains Send across async database I/O. Callers retain
+    /// this allocator through the operation so cleanup cannot silently switch
+    /// to a replacement database generation's admission lock.
+    #[track_caller]
+    pub(crate) fn lock_message_write<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<ObservedLockGuard<OwnedMutexGuard<()>>, LockError>> + 'a {
+        self.message_write_activity
+            .observe_acquisition(OwnedMutexGuard::lock(
+                Arc::clone(&self.message_write_lock),
+                cx,
+            ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message_write_is_locked(&self) -> bool {
+        self.message_write_lock.is_locked()
     }
 
     /// Whether the canonical archive still needs to be scanned to seed the
@@ -1280,6 +1387,99 @@ mod tests {
 
         let max = max_message_id_in_archive(root).expect("scan canonical archive");
         assert_eq!(max, Some(3846));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_reads_each_uncommitted_file_once_and_matches_drift_inventory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let agents = root.join("projects/empty/agents/RedFox");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("profile.json"), "{}").unwrap();
+        fs::write(
+            root.join("projects/empty/project.json"),
+            r#"{"slug":"empty","human_key":"/data/projects/empty"}"#,
+        )
+        .unwrap();
+        for (project, name, id) in [("a", "one", 7), ("b", "two", 7), ("b", "three", 97)] {
+            write_canonical_message(root, project, "2026", "12", &format!("{name}.md"), id);
+        }
+        let mut reads = 0;
+        let (inventory, floor) = scan_startup_archive_with_hook(root, &mut |path, phase| {
+            if phase == descriptor_scan::Phase::Opened
+                && path.extension().is_some_and(|e| e == "md")
+            {
+                reads += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert_eq!(floor, Some(97));
+        assert_eq!(inventory.projects, 3);
+        assert_eq!(inventory.agents, 1);
+        assert_eq!(inventory.unique_message_ids, 2);
+        assert_eq!(inventory.duplicate_canonical_message_ids, 1);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_discards_inventory_on_directory_retry() {
+        let dir = tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        write_canonical_message(root, "a", "2026", "12", "one.md", 7);
+        let month = root.join("projects/a/messages/2026/12");
+        let mut passes = 0;
+        let (inventory, floor) = scan_startup_archive_with_hook(root, &mut |path, phase| {
+            if path == month && phase == descriptor_scan::Phase::Scanned {
+                passes += 1;
+                if passes == 1 {
+                    write_canonical_message(root, "a", "2026", "12", "late.md", 101);
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(passes, 2);
+        assert_eq!(floor, Some(101));
+        assert_eq!(inventory.canonical_message_files, 2);
+        assert_eq!(inventory.duplicate_canonical_message_files, 0);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_keeps_reconstruction_cap_separate_from_allocator_authority() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_canonical_message(root, "a", "2026", "12", "large.md", 110);
+        let path = root.join("projects/a/messages/2026/12/large.md");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES + 1)
+            .unwrap();
+        let (inventory, floor) = scan_startup_archive(root).unwrap();
+        assert_eq!(floor, Some(110));
+        assert_eq!(inventory.parse_errors, 1);
+        assert_eq!(inventory.latest_message_id, None);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+
+        fs::write(path, "legacy\n---json\n{\"id\":120}\n---\n").unwrap();
+        assert!(scan_startup_archive(root).is_err());
+        let legacy = crate::reconstruct::scan_archive_message_inventory(root);
+        assert_eq!(legacy.latest_message_id, Some(120));
     }
 
     #[test]
@@ -1517,6 +1717,117 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn assert_storage_sidecar_churn_preserves_floor(phase: descriptor_scan::Phase) {
+        let temp = tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("storage");
+        write_canonical_message(&root, "proj", "2026", "05", "01__97.md", 97);
+        let message = root.join("projects/proj/messages/2026/05/01__97.md");
+        let original = fs::read(&message).unwrap();
+        let mut churns = 0;
+        let result = scan_until_settled(&root, &mut |path, observed| {
+            if path == root && observed == phase {
+                churns += 1;
+                let sidecar = root.join("storage.sqlite3-wal-cert-head.tmp");
+                fs::write(&sidecar, b"ordinary SQLite sidecar publication").unwrap();
+                fs::rename(&sidecar, base.join(format!("retained-sidecar-{churns}"))).unwrap();
+            }
+        });
+        assert!(
+            churns > 0,
+            "storage boundary was never exercised: {phase:?}"
+        );
+        assert_eq!(fs::read(message).unwrap(), original);
+        assert_eq!(result.unwrap(), Some(97), "{phase:?}");
+        assert_eq!(churns, 1, "sidecars must not rescan canonical history");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_floor_ignores_storage_sidecars_before_root_open() {
+        assert_storage_sidecar_churn_preserves_floor(descriptor_scan::Phase::Classified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_floor_ignores_storage_sidecars_after_root_open() {
+        assert_storage_sidecar_churn_preserves_floor(descriptor_scan::Phase::Opened);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_floor_ignores_storage_sidecars_before_floor_publication() {
+        assert_storage_sidecar_churn_preserves_floor(descriptor_scan::Phase::Scanned);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_floor_rechecks_projects_entry_at_storage_completion() {
+        for replacement in ["directory", "symlink", "missing", "new-project"] {
+            let temp = tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let root = base.join("storage");
+            write_canonical_message(&root, "proj", "2026", "05", "01__97.md", 97);
+            let projects = root.join("projects");
+            let original = fs::read(projects.join("proj/messages/2026/05/01__97.md")).unwrap();
+            let foreign = base.join("foreign");
+            write_canonical_message(&foreign, "late", "2027", "01", "01__997.md", 997);
+            let mut injected = false;
+            let result = descriptor_scan::scan(&root, &mut |path, phase| {
+                if path == root && phase == descriptor_scan::Phase::Scanned && !injected {
+                    injected = true;
+                    if replacement == "new-project" {
+                        write_canonical_message(&root, "late", "2027", "01", "01__997.md", 997);
+                    } else {
+                        fs::rename(&projects, base.join("retained-projects")).unwrap();
+                        if replacement == "directory" {
+                            fs::rename(foreign.join("projects"), &projects).unwrap();
+                        } else if replacement == "symlink" {
+                            std::os::unix::fs::symlink(foreign.join("projects"), &projects)
+                                .unwrap();
+                        }
+                    }
+                }
+            });
+            assert!(injected, "storage completion boundary was not reached");
+            assert!(
+                result.is_err(),
+                "changed projects authority cannot publish a floor: {replacement}: {result:?}"
+            );
+            let retained = if replacement == "new-project" {
+                projects
+            } else {
+                base.join("retained-projects")
+            };
+            assert_eq!(
+                fs::read(retained.join("proj/messages/2026/05/01__97.md")).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_floor_rechecks_absent_projects_at_storage_completion() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("storage");
+        fs::create_dir(&root).unwrap();
+        let mut injected = false;
+        let result = descriptor_scan::scan(&root, &mut |path, phase| {
+            if path == root && phase == descriptor_scan::Phase::Scanned && !injected {
+                injected = true;
+                write_canonical_message(&root, "proj", "2026", "05", "01__997.md", 997);
+            }
+        });
+        assert!(injected);
+        assert!(
+            result.is_err(),
+            "new projects must not become an empty floor"
+        );
+        assert_eq!(max_message_id_in_archive(&root).unwrap(), Some(997));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn archive_floor_rechecks_messages_entry_at_project_completion() {
         for replacement in ["directory", "symlink", "missing", "new-year"] {
@@ -1739,23 +2050,26 @@ mod tests {
         assert_eq!(result.unwrap(), Some(97));
     }
 
-    /// The storage root is archive: the same activity at the same seam there
-    /// still refuses the scan.
+    /// The projects directory is enumerated: adding a project between
+    /// classification and open must still refuse the scan.
     #[cfg(unix)]
     #[test]
-    fn archive_scan_refuses_storage_root_activity_between_classification_and_open() {
+    fn archive_scan_refuses_projects_activity_between_classification_and_open() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("storage");
         write_canonical_message(&root, "proj", "2026", "05", "01__97.md", 97);
         let mut injected = false;
         let result = descriptor_scan::scan(&root, &mut |path, phase| {
-            if path == root && phase == descriptor_scan::Phase::Classified && !injected {
+            if path == root.join("projects")
+                && phase == descriptor_scan::Phase::Classified
+                && !injected
+            {
                 injected = true;
-                fs::write(root.join("unrelated-sibling"), b"unrelated").unwrap();
+                write_canonical_message(&root, "late", "2027", "01", "01__997.md", 997);
             }
         });
         assert!(injected);
-        let error = result.expect_err("a storage root changed before open must not publish");
+        let error = result.expect_err("a projects directory changed before open must not publish");
         assert!(
             error
                 .to_string()

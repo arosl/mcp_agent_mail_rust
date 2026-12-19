@@ -21,7 +21,7 @@ use asupersync::{Cx, Outcome};
 use fastmcp_core::block_on;
 use git2::{ObjectType, Oid, Repository};
 use mcp_agent_mail_core::{Config, reservation_artifact::reservation_artifact_filename};
-use mcp_agent_mail_db::{DbConn, DbError, DbPool, corruption_circuit_breaker};
+use mcp_agent_mail_db::{DbConn, DbError, DbPool, FileReservationRow, corruption_circuit_breaker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -293,6 +293,9 @@ struct Source {
     slug: String,
     generation: String,
     artifact: Value,
+    // A foreground grant bypasses maintenance's grace and gets one bounded
+    // turn at publication. All lifecycle and identity checks still apply.
+    embedded_grant: bool,
 }
 
 fn invalid(message: impl Into<String>) -> crate::StorageError {
@@ -348,11 +351,21 @@ fn validate_source(cx: &Cx, pool: &DbPool, config: &Config) -> Result<(), String
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<Source>, RepairFailure> {
+    read_source_with_recent(cx, pool, id, false)
+}
+
+fn read_source_with_recent(
+    cx: &Cx,
+    pool: &DbPool,
+    id: i64,
+    admit_recent: bool,
+) -> Result<Option<Source>, RepairFailure> {
     let conn = outcome(block_on(pool.acquire(cx))).map_err(|detail| RepairFailure {
         detail,
         transient: true,
     })?;
-    let result = read_source_connection(&conn, id);
+    let result =
+        read_source_connection_with_recent(&conn, id, admit_recent, || pool.mailbox_now_micros());
     if result.as_ref().is_err_and(|error| error.transient) {
         // Retrying the same failed pager in the worker's single idle slot can
         // wedge otherwise valid grants indefinitely. Successful reads that
@@ -362,7 +375,17 @@ fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<Source>, Repair
     result
 }
 
+#[cfg(test)]
 fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, RepairFailure> {
+    read_source_connection_with_recent(conn, id, false, || Ok(mcp_agent_mail_db::now_micros()))
+}
+
+fn read_source_connection_with_recent(
+    conn: &DbConn,
+    id: i64,
+    admit_recent: bool,
+    sample: impl FnOnce() -> mcp_agent_mail_db::DbResult<i64>,
+) -> Result<Option<Source>, RepairFailure> {
     // One SQL snapshot supplies the holder, generation and both release stores.
     // The size predicate bounds materialized strings, not the SQL engine's work.
     let rows = super::query_reservation_source(conn, id, SOURCE_BYTES)
@@ -396,8 +419,8 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
     }
     let created = integer("created_ts")?;
     let expires = integer("expires_ts")?;
-    let now = mcp_agent_mail_db::now_micros();
-    if expires <= now || created > now.saturating_sub(GRANT_GRACE_US) {
+    let now = sample().map_err(source_error)?;
+    if expires <= now || (!admit_recent && created > now.saturating_sub(GRANT_GRACE_US)) {
         return Ok(None);
     }
     let generation = row
@@ -444,6 +467,7 @@ fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, Repa
         agent_id: integer("agent_id")?,
         slug,
         generation: generation.clone(),
+        embedded_grant: admit_recent,
         artifact: json!({
             "id": id, "project": key, "agent": name, "path_pattern": pattern.trim(),
             "exclusive": exclusive != 0, "reason": text("reason")?, "revision": revision,
@@ -544,9 +568,12 @@ fn repair_one(
     // Keep the source lease out of an unbounded archive wait. Use the same
     // native fence and project locks as terminal/message recovery, not a
     // second publication protocol or a detached writer.
-    let mutation = crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, || {
-        stop.load(Ordering::Acquire) || cx.checkpoint().is_err()
-    })
+    let cancelled = || stop.load(Ordering::Acquire) || cx.checkpoint().is_err();
+    let mutation = if original.embedded_grant {
+        crate::ArchiveMutationGuard::begin_repair(&config.storage_root, cancelled)
+    } else {
+        crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, cancelled)
+    }
     .map_err(RepairFailure::from)?;
     let archive = crate::ensure_archive(config, &original.slug).map_err(RepairFailure::from)?;
     // The project-lock closure returns StorageError. Retain the classification
@@ -555,9 +582,11 @@ fn repair_one(
     let mut source_transient = false;
     let publish = || {
         checkpoint(cx, stop)?;
-        if read_source_connection(
+        if read_source_connection_with_recent(
             conn.as_ref().expect("retained source connection"),
             original.id,
+            original.embedded_grant,
+            || pool.mailbox_now_micros(),
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -673,9 +702,11 @@ fn repair_one(
             None
         };
         checkpoint(cx, stop)?;
-        if read_source_connection(
+        if read_source_connection_with_recent(
             conn.as_ref().expect("retained source connection"),
             original.id,
+            original.embedded_grant,
+            || pool.mailbox_now_micros(),
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -731,7 +762,7 @@ fn repair_one(
         }
         Ok(true)
     };
-    let result = archive.with_repair_lock(
+    let result = archive.with_reservation_repair_lock(
         || stop.load(Ordering::Acquire) || cx.checkpoint().is_err(),
         publish,
     );
@@ -758,6 +789,83 @@ fn checkpoint(cx: &Cx, stop: &AtomicBool) -> crate::Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// Verify/publish a just-committed embedded grant from current live authority.
+/// The saved result proves only immutable identity, never current lease state.
+/// Unlike a maintenance scan, an explicit grant need not wait thirty seconds.
+/// Every guarded source recheck uses that same eligibility policy.
+///
+/// `None` means the live source proves the lease released or expired. `Some`
+/// means current active coverage was verified in both the working tree and Git;
+/// its boolean reports whether repair was needed. A stale, conflicting or
+/// unavailable source is an error and cannot be presented as a durable grant.
+pub(crate) fn reconcile_mailbox_reservation(
+    cx: &Cx,
+    pool: &DbPool,
+    config: &Config,
+    reservation: &FileReservationRow,
+    expected_generation: &str,
+) -> Result<Option<bool>, String> {
+    let stop = AtomicBool::new(false);
+    checkpoint(cx, &stop).map_err(|error| error.to_string())?;
+    let id = reservation
+        .id
+        .filter(|id| *id > 0)
+        .ok_or("embedded reservation publication requires a positive identity")?;
+    if expected_generation.is_empty()
+        || expected_generation.len() > 128
+        || !expected_generation
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("embedded reservation publication requires a captured live generation".into());
+    }
+    if mcp_agent_mail_core::global_metrics()
+        .system
+        .disk_pressure_level
+        .load()
+        >= mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64()
+    {
+        return Err("critical disk pressure prevented reservation artifact publication".into());
+    }
+    if corruption_circuit_breaker().is_tripped() {
+        return Err("embedded reservation publication refused: corruption breaker open".into());
+    }
+    let _activity = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
+        .ok_or("embedded reservation publication deferred by recovery promotion")?;
+    validate_source(cx, pool, config)?;
+    let Some(source) = read_source_with_recent(cx, pool, id, true).map_err(|error| error.detail)?
+    else {
+        return Ok(None);
+    };
+    let revision = crate::reservation_publication_revision(id, &source.artifact)
+        .map_err(|error| error.to_string())?;
+    if source.generation != expected_generation
+        || source.project_id != reservation.project_id
+        || source.agent_id != reservation.agent_id
+        || timestamp(&source.artifact["created_ts"]) != Some(reservation.created_ts)
+        || source.artifact["path_pattern"].as_str() != Some(reservation.path_pattern.trim())
+        || reservation.revision < 0
+        || revision < reservation.revision
+        || (source.artifact["exclusive"].as_bool().map(i64::from) != Some(reservation.exclusive)
+            && revision <= reservation.revision)
+    {
+        return Err(
+            "embedded reservation identity or generation changed; archive preserved".into(),
+        );
+    }
+    repair_one(
+        cx,
+        pool,
+        config,
+        &source,
+        &mut false,
+        &stop,
+        &mut ReservationArchiveState::default(),
+    )
+    .map(Some)
+    .map_err(|error| error.detail)
 }
 
 struct ActiveSelection {
@@ -800,7 +908,7 @@ fn select_ids(
                 .map_err(source_error)?,
         )
     };
-    let now = mcp_agent_mail_db::now_micros();
+    let now = pool.mailbox_now_micros().map_err(source_error)?;
     let rows = conn.query_sync(
         "SELECT id, CASE WHEN expires_ts > ?3 AND created_ts <= ?4 \
          AND (released_ts IS NULL OR released_ts <= 0) \
@@ -1195,12 +1303,19 @@ mod tests {
 
     #[test]
     fn active_checkout_contention_revalidates_release_renewal_and_generation() {
-        for change in [
+        for (index, change) in [
             "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(401,5000000)",
             "UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401",
             "UPDATE file_reservations SET revision=revision+1 WHERE id=401",
             "UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Each child owns one independent database and runs only its change.
+            if isolated(Some(index)) {
+                continue;
+            }
             checkout_contention(Some(change), false);
         }
     }
@@ -1298,6 +1413,88 @@ mod tests {
         config
             .storage_root
             .join("projects/project/file_reservations/id-401-gaabb.json")
+    }
+
+    #[test]
+    fn embedded_grant_bypasses_only_grace_and_replays_current_authority() {
+        fixture(|cx, pool, config| {
+            let created = mcp_agent_mail_db::now_micros();
+            let expires = created + 3_600_000_000;
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE file_reservations SET created_ts={created}, expires_ts={expires} WHERE id=401"
+            )).unwrap();
+            drop(conn);
+            let captured = FileReservationRow {
+                id: Some(401),
+                project_id: 71,
+                agent_id: 81,
+                path_pattern: "src/*.rs".into(),
+                exclusive: 1,
+                reason: "active-test".into(),
+                created_ts: created,
+                expires_ts: expires,
+                released_ts: None,
+                revision: 0,
+            };
+            assert!(
+                read_source(cx, pool, 401).unwrap().is_none(),
+                "maintenance retains its grace"
+            );
+            assert!(reconcile_mailbox_reservation(cx, pool, config, &captured, "ccdd").is_err());
+            assert!(!target(config).exists());
+
+            let pressure = &mcp_agent_mail_core::global_metrics()
+                .system
+                .disk_pressure_level;
+            let previous = pressure.load();
+            pressure.set(mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64());
+            let refused = reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb");
+            pressure.set(previous);
+            assert!(
+                refused.is_err(),
+                "disk-critical publication is not a durable grant"
+            );
+            assert!(!target(config).exists());
+
+            let publication = crate::recovery::with_competing_publisher(|| {
+                reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb")
+            });
+            assert_eq!(publication.unwrap(), Some(true));
+            let bytes = fs::read(target(config)).unwrap();
+            let artifact: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(artifact["id"], 401);
+            assert_eq!(artifact["agent"], "BlueLake");
+            assert_eq!(artifact["path_pattern"], "src/*.rs");
+            assert_eq!(
+                artifact["created_ts"],
+                mcp_agent_mail_db::micros_to_iso(created)
+            );
+            assert_eq!(
+                artifact["expires_ts"],
+                mcp_agent_mail_db::micros_to_iso(expires)
+            );
+            assert_eq!(artifact["db_generation"], "aabb");
+            assert_eq!(
+                reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb").unwrap(),
+                Some(false)
+            );
+
+            // A release committed after the receipt must win even before its
+            // terminal artifact is published. The old grant cannot be replayed.
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(401,{})",
+                mcp_agent_mail_db::now_micros(),
+            ))
+            .unwrap();
+            drop(conn);
+            assert_eq!(
+                reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb").unwrap(),
+                None
+            );
+            assert_eq!(fs::read(target(config)).unwrap(), bytes);
+        });
     }
 
     fn pass(cx: &Cx, pool: &DbPool, config: &Config) -> ActiveReservationReport {
@@ -2772,7 +2969,7 @@ mod tests {
                 // Latch the real project-lock lookup after mutation admission.
                 // Its window then stays observable until shutdown is requested,
                 // even when a fenced repair only tries the busy project once.
-                let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().write();
+                let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().locks.write();
                 ready_tx.send(()).unwrap();
                 // Observe the actual repair mutation window, not a timed guess
                 // about when the worker will reach the held project mutex.

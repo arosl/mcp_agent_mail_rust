@@ -147,12 +147,13 @@ fn parse_macro_inbox_limit(inbox_limit: Option<i32>) -> McpResult<i32> {
 /// - `file_reservation_reason`: Reason for reservations
 /// - `file_reservation_ttl_seconds`: TTL for reservations
 /// - `inbox_limit`: Max inbox messages to fetch
+/// - `return_registration_token`: Return the rotated credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
 #[allow(clippy::too_many_arguments)]
 #[tool(
-    description = "Macro helper that boots a project session: ensure project, register agent,\noptionally file_reservation paths, and fetch the latest inbox snapshot."
+    description = "Ensure a project, register an agent, optionally reserve paths, and fetch the latest inbox snapshot. Registration rotates the credential. Set return_registration_token=false to omit it from the response and receive agent.registration_token_returned=false. The default is true."
 )]
 pub async fn macro_start_session(
     ctx: &McpContext,
@@ -173,6 +174,7 @@ pub async fn macro_start_session(
     // header and ignores any body value. Ignored when `pane_id` is absent.
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
+    return_registration_token: Option<bool>,
 ) -> McpResult<String> {
     let tmux_socket_path =
         crate::identity::validated_tmux_socket_path(tmux_socket_path.as_deref())?;
@@ -229,6 +231,7 @@ pub async fn macro_start_session(
         pane_id,
         tmux_socket_path,
         registration_proof,
+        return_registration_token,
     )
     .await?;
     let agent: AgentResponse = parse_json(agent_json, "agent")?;
@@ -319,12 +322,13 @@ pub async fn macro_start_session(
 /// - `llm_mode`: Use LLM for summary refinement
 /// - `llm_model`: Override LLM model
 /// - `inbox_limit`: Max inbox messages
+/// - `return_registration_token`: Return a newly issued credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[tool(
-    description = "Macro helper that aligns an agent with an existing thread by ensuring registration,\nsummarising the thread, and fetching recent inbox context."
+    description = "Prepare an agent for a thread with optional registration, a summary, and recent inbox context. An existing credential stays private and unchanged. Set return_registration_token=false to also omit any newly issued credential and receive agent.registration_token_returned=false. The default is true."
 )]
 pub async fn macro_prepare_thread(
     ctx: &McpContext,
@@ -341,6 +345,7 @@ pub async fn macro_prepare_thread(
     llm_model: Option<String>,
     inbox_limit: Option<i32>,
     registration_proof: Option<String>,
+    return_registration_token: Option<bool>,
 ) -> McpResult<String> {
     let thread_id_trimmed = thread_id.trim();
     if thread_id_trimmed.is_empty() {
@@ -403,6 +408,7 @@ pub async fn macro_prepare_thread(
             None,
             registration_proof,
             crate::identity::TokenPolicy::KeepExisting,
+            return_registration_token.unwrap_or(true),
         )
         .await?;
         parse_json(agent_json, "agent")?
@@ -418,7 +424,9 @@ pub async fn macro_prepare_thread(
         let whois_json =
             crate::identity::whois(ctx, project.human_key.clone(), agent_name, None, None).await?;
         let whois: WhoisResponse = parse_json(whois_json, "agent")?;
-        whois.agent
+        let mut agent = whois.agent;
+        agent.registration_token_returned = return_registration_token.filter(|echo| !echo);
+        agent
     };
 
     let include_examples = include_examples.unwrap_or(true);
@@ -520,9 +528,13 @@ pub async fn macro_prepare_thread(
     }
     tracing::debug!("Inbox limit: {}", inbox_limit);
 
+    if return_registration_token == Some(false) {
+        return serde_json::to_string(&response)
+            .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")));
+    }
     let mut value = serde_json::to_value(&response)
         .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))?;
-    // The agent object always carries `registration_token`, as the Python
+    // By default the agent carries `registration_token`, as the Python
     // response did; a token this call kept (or did not mint) is null, never
     // the running agent's credential.
     if let Some(agent) = value.get_mut("agent").and_then(Value::as_object_mut) {
@@ -917,7 +929,9 @@ pub async fn macro_contact_handshake(
             } else {
                 target_agent_name.clone()
             };
-            let sent = crate::messaging::send_message(
+            // Only a handshake with a welcome message needs the send future.
+            // Keep it out of the state carried by every handshake caller.
+            let sent = Box::pin(crate::messaging::send_message(
                 ctx,
                 source_project_key.clone(),
                 from_agent.clone(),
@@ -940,7 +954,7 @@ pub async fn macro_contact_handshake(
                 // closed under MESSAGING_FAIL_CLOSED_SEND_PROFILE).
                 sender_token,
                 None, // idempotency_key
-            )
+            ))
             .await;
             match sent {
                 Ok(welcome_json) => Some(parse_json(welcome_json, "welcome_message")?),
@@ -1154,6 +1168,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1335,6 +1350,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1524,6 +1540,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1571,6 +1588,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -1636,6 +1654,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },

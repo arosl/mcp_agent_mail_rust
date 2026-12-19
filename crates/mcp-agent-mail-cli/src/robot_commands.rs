@@ -421,115 +421,6 @@ fn navigate_workspace_root_from(start: &Path) -> Option<PathBuf> {
     None
 }
 
-const NAVIGATE_I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-const NAVIGATE_I64_MAX_F64: f64 = 9_223_372_036_854_775_807.0;
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn navigate_ts_f64_to_rfc3339(timestamp: f64) -> Option<String> {
-    if !timestamp.is_finite() {
-        return None;
-    }
-    let secs_f = timestamp.floor();
-    if !(NAVIGATE_I64_MIN_F64..=NAVIGATE_I64_MAX_F64).contains(&secs_f) {
-        return None;
-    }
-    let secs = secs_f as i64;
-    let nanos = ((timestamp - secs_f) * 1e9).clamp(0.0, 999_999_999.0) as u32;
-    chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
-}
-
-fn build_navigate_tooling_locks_data(lock_info: serde_json::Value) -> serde_json::Value {
-    let raw_locks = lock_info
-        .get("locks")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut locks: Vec<serde_json::Value> = raw_locks
-        .iter()
-        .filter_map(|lock| {
-            let path = lock.get("path").and_then(serde_json::Value::as_str)?;
-            let project_slug = path
-                .split("projects/")
-                .nth(1)
-                .and_then(|value| value.split('/').next())
-                .filter(|value| !value.is_empty())?
-                .to_string();
-            let pid = lock
-                .get("owner")
-                .and_then(|owner| owner.get("pid"))
-                .and_then(serde_json::Value::as_u64)?;
-            let acquired_ts = lock
-                .get("owner")
-                .and_then(|owner| owner.get("created_ts"))
-                .and_then(serde_json::Value::as_f64)
-                .and_then(navigate_ts_f64_to_rfc3339)
-                .unwrap_or_default();
-
-            Some(serde_json::json!({
-                "project_slug": project_slug,
-                "holder": format!("pid:{pid}"),
-                "acquired_ts": acquired_ts,
-            }))
-        })
-        .collect();
-    locks.sort_by(|left, right| {
-        let left_project = left
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_project = right
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let left_holder = left
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_holder = right
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        left_project
-            .cmp(right_project)
-            .then(left_holder.cmp(right_holder))
-    });
-
-    let total = locks.len() as u64;
-    let total_raw = raw_locks.len() as u64;
-    let metadata_missing = total_raw.saturating_sub(total);
-    let stale = locks
-        .iter()
-        .filter(|lock| {
-            lock.get("holder")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|holder| holder.strip_prefix("pid:"))
-                .and_then(|pid| pid.parse::<u32>().ok())
-                .is_some_and(|pid| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        !Path::new(&format!("/proc/{pid}")).exists()
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = pid;
-                        false
-                    }
-                })
-        })
-        .count() as u64;
-
-    serde_json::json!({
-        "locks": locks,
-        "summary": {
-            "total": total,
-            "active": total.saturating_sub(stale),
-            "stale": stale,
-            "metadata_missing": metadata_missing,
-        },
-    })
-}
-
 // ── Output format ────────────────────────────────────────────────────────────
 
 /// Output format for robot commands.
@@ -1363,14 +1254,7 @@ pub struct TimelineEvent {
 }
 
 /// robot overview — per-project summary.
-#[derive(Debug, Clone, Serialize)]
-pub struct OverviewProject {
-    pub slug: String,
-    pub unread: usize,
-    pub urgent: usize,
-    pub ack_overdue: usize,
-    pub reservations: usize,
-}
+pub use mcp_agent_mail_db::overview::OverviewProject;
 
 /// robot thread — single message in thread rendering.
 #[derive(Debug, Serialize)]
@@ -2685,8 +2569,31 @@ struct AtcPrivacyStratumData {
 struct AtcPrivacyRetentionWindow {
     artifact: &'static str,
     sqlite_ttl_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_required_after_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_discoverable_days: Option<u16>,
     git_archive: &'static str,
     enforced_by: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcAgeProgress {
+    last_success_ts_micros: i64,
+    cutoff_ts_micros: i64,
+    more: bool,
+    expired_total: u64,
+    summarized_total: u64,
+    compacted_total: u64,
+    held_in_pass: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcRetentionDebt {
+    stale_open_rows: u64,
+    open_past_terminalization: u64,
+    terminal_past_drop: u64,
+    progress: Option<AtcAgeProgress>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2719,6 +2626,7 @@ struct AtcPrivacyReportData {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     strata: Vec<AtcPrivacyStratumData>,
     retention_windows: Vec<AtcPrivacyRetentionWindow>,
+    retention_debt: Option<AtcRetentionDebt>,
     redaction_options: Vec<AtcPrivacyRedactionOption>,
     schema_classification_summary: Vec<AtcPrivacySchemaClass>,
     safety_notes: Vec<&'static str>,
@@ -3566,6 +3474,7 @@ fn resolve_optional_agent_id(
 
 struct RobotDbHandle {
     conn: DbConn,
+    receipt_state_preserved: bool,
     _snapshot_dir: Option<mcp_agent_mail_db::pool::CanonicalSnapshotTempDir>,
 }
 
@@ -3573,6 +3482,7 @@ impl RobotDbHandle {
     fn open_local() -> Result<Self, CliError> {
         Ok(Self {
             conn: crate::open_db_sync_robot()?,
+            receipt_state_preserved: true,
             _snapshot_dir: None,
         })
     }
@@ -3580,6 +3490,7 @@ impl RobotDbHandle {
     fn open_local_attachments() -> Result<Self, CliError> {
         Ok(Self {
             conn: crate::open_db_sync_robot_attachments()?,
+            receipt_state_preserved: true,
             _snapshot_dir: None,
         })
     }
@@ -3599,21 +3510,34 @@ impl RobotDbHandle {
                     CliError::Other(format!("robot archive snapshot tempdir failed: {e}"))
                 })?;
         let db_path = snapshot_dir.path().join("robot-archive-snapshot.sqlite3");
-        mcp_agent_mail_db::reconstruct_from_archive(&db_path, storage_root).map_err(|e| {
-            CliError::Other(format!("robot archive snapshot reconstruction failed: {e}"))
-        })?;
+        let stats =
+            mcp_agent_mail_db::reconstruct_from_archive(&db_path, storage_root).map_err(|e| {
+                CliError::Other(format!("robot archive snapshot reconstruction failed: {e}"))
+            })?;
         let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
             .map_err(|e| CliError::Other(format!("robot archive snapshot open failed: {e}")))?;
         Ok(Self {
             conn,
+            receipt_state_preserved: stats.has_receipt_state(),
             _snapshot_dir: Some(snapshot_dir),
         })
+    }
+
+    fn require_receipt_state(&self) -> Result<(), CliError> {
+        if !self.receipt_state_preserved {
+            return Err(CliError::Other(
+                "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish read/ack state; unread and overdue-ack inbox reads are unavailable until the mailbox is recovered. Unfiltered history remains available with --all."
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     fn from_conn(conn: DbConn) -> Self {
         Self {
             conn,
+            receipt_state_preserved: true,
             _snapshot_dir: None,
         }
     }
@@ -6670,9 +6594,15 @@ fn try_build_inbox_via_server(
         // Retired agents retain direct-mail history. The ordinary directory
         // lists available recipients, so explicitly include historical
         // identities in both witnesses after negotiating this capability.
+        // Only the requested agent's identity is needed (GH #434): `agent=`
+        // narrows the roster to that name, so a project with thousands of
+        // identities cannot push either witness past the snapshot limit.
+        // A server that predates the filter ignores it and returns the whole
+        // roster, which the resolver below accepts unchanged.
         let project_uri = format!(
-            "{}&include_retired=true",
-            crate::message_read::project_resource_uri(selection)?
+            "{}&include_retired=true&agent={}",
+            crate::message_read::project_resource_uri(selection)?,
+            crate::reservation_read::encode_resource_component(request.agent_name.trim()),
         );
         let (project, descriptor) =
             crate::message_read::read_project_descriptor(&session, &project_uri, selection).await?;
@@ -6729,6 +6659,12 @@ fn render_local_inbox_result(
 ) -> Result<String, CliError> {
     let scope = resolve_robot_scope(project_flag, agent_flag)?;
     phase.mark("scope_resolution");
+    // Urgent robot inbox rows are also restricted to unread mail. Without
+    // --all, the default view is unread/awaiting acknowledgement, so every
+    // filtered lane requires authoritative receipt state before building rows.
+    if urgent || ack_overdue || !all {
+        scope.db.require_receipt_state()?;
+    }
     let (agent_id, agent_name_str) = scope.agent.clone().ok_or_else(|| {
         CliError::InvalidArgument(
             "agent required for inbox — use --agent or set AGENT_MAIL_AGENT/AGENT_NAME".to_string(),
@@ -7372,6 +7308,7 @@ fn build_outbox_entries(
     limit: usize,
     include_bodies: bool,
 ) -> Result<Vec<InboxEntry>, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
     let body_select = if include_bodies {
         "m.body_md"
@@ -7400,6 +7337,7 @@ fn build_outbox_entries(
         )
         .map_err(|e| CliError::Other(format!("outbox query failed: {e}")))?;
 
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i64 = row.get_named("id").unwrap_or(0);
@@ -7410,10 +7348,15 @@ fn build_outbox_entries(
         let importance: String = row.get_named("importance").unwrap_or_default();
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
-        let acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
-        let recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
-
-        let recipient_names = load_recipient_display_names(conn, id, "outbox")?.join(", ");
+        let mut acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
+        let mut recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
+        let mut names = load_recipient_display_names(conn, id, "outbox")?;
+        if let Some(delivery) = shared.get(&id) {
+            delivery.add_address(&mut names);
+            recipient_count += delivery.recipient_count;
+            acked_count += delivery.acked_count;
+        }
+        let recipient_names = names.join(", ");
         let recipient_names = if recipient_names.is_empty() {
             "(no recipients)".to_string()
         } else {
@@ -7454,7 +7397,24 @@ fn build_outbox_entries(
         });
     }
 
+    snapshot.finish()?;
     Ok(entries)
+}
+
+fn shared_context_for_rows(
+    conn: &DbConn,
+    project_id: i64,
+    rows: &[sqlmodel_core::Row],
+) -> Result<HashMap<i64, mcp_agent_mail_db::project_mailbox::SharedRecipientSummary>, CliError> {
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(
+            row.get_named::<i64>("id")
+                .map_err(|error| CliError::Other(error.to_string()))?,
+        );
+    }
+    mcp_agent_mail_db::project_mailbox::shared_recipient_summaries(conn, project_id, &ids)
+        .map_err(|error| CliError::Other(error.to_string()))
 }
 
 // ── Thread command implementation ───────────────────────────────────────────
@@ -7524,6 +7484,7 @@ fn build_thread(
     since: Option<&str>,
     include_bodies: bool,
 ) -> Result<ThreadData, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
     let thread_subject = load_thread_subject(conn, project_id, thread_id, false)?
         .ok_or_else(|| CliError::InvalidArgument(format!("thread not found: {thread_id}")))?;
@@ -7579,6 +7540,7 @@ fn build_thread(
     let mut rows = conn
         .query_sync(&sql, &params)
         .map_err(|e| CliError::Other(format!("thread query failed: {e}")))?;
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
     rows.reverse();
     let omitted = total.saturating_sub(rows.len());
 
@@ -7602,7 +7564,16 @@ fn build_thread(
         }
 
         // Get recipients for this message
-        let to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let mut to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let (recipient_count, acked_count) = if let Some(delivery) = shared.get(&msg_id) {
+            delivery.add_address(&mut to_names);
+            (
+                recipient_count + delivery.recipient_count,
+                acked_count + delivery.acked_count,
+            )
+        } else {
+            (recipient_count, acked_count)
+        };
 
         // Check ack status
         let ack_status = if ack_required == 0 {
@@ -7639,6 +7610,7 @@ fn build_thread(
         "unknown".to_string()
     };
 
+    snapshot.finish()?;
     Ok(ThreadData {
         thread_id: thread_id.to_string(),
         subject: thread_subject,
@@ -7896,6 +7868,7 @@ fn build_message(
     project_id: i64,
     message_id: i64,
 ) -> Result<MessageContext, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
 
     // Fetch the message
@@ -7933,7 +7906,12 @@ fn build_message(
     let thread_ref = canonical_thread_ref(message_id, &thread_id);
 
     // Recipients
-    let to = load_recipient_display_names(conn, message_id, "message")?;
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
+    let shared = shared.get(&message_id);
+    let mut to = load_recipient_display_names(conn, message_id, "message")?;
+    if let Some(delivery) = shared {
+        delivery.add_address(&mut to);
+    }
 
     // Ack status
     let ack_status = if ack_required == 0 {
@@ -7958,6 +7936,8 @@ fn build_message(
             .first()
             .and_then(|r2| r2.get_named::<i64>("cnt").ok())
             .unwrap_or(0);
+        let total_recipients = total_recipients + shared.map_or(0, |d| d.recipient_count);
+        let acked_count = acked_count + shared.map_or(0, |d| d.acked_count);
         if total_recipients > 0 && acked_count >= total_recipients {
             "done".to_string()
         } else if total_recipients > 0 && acked_count > 0 {
@@ -8015,6 +7995,7 @@ fn build_message(
     let age_seconds = age_seconds_from_micros(now_us, created_ts);
     let created_iso = mcp_agent_mail_db::micros_to_iso(created_ts);
 
+    snapshot.finish()?;
     Ok(MessageContext {
         id: message_id,
         from: sender_name,
@@ -8164,19 +8145,29 @@ fn search_hit_age(now_us: i64, created_ts: i64) -> String {
     })
 }
 
-fn validate_robot_search_window(limit: usize, cursor: Option<&str>) -> Result<(), CliError> {
+fn invalid_robot_search_cursor() -> CliError {
+    CliError::InvalidArgument(
+        "invalid search cursor. Use next_cursor from the same project, query, filters, and read route, or start again without --cursor on a current server."
+            .to_string(),
+    )
+}
+
+fn validate_robot_search_limit(limit: usize) -> Result<(), CliError> {
     if !(1..=1000).contains(&limit) {
         return Err(CliError::InvalidArgument(
             "search --limit must be between 1 and 1000".to_string(),
         ));
     }
+    Ok(())
+}
+
+fn validate_robot_search_window(limit: usize, cursor: Option<&str>) -> Result<(), CliError> {
+    use mcp_agent_mail_db::search_planner::MessageSearchCursorScope;
+    validate_robot_search_limit(limit)?;
     if let Some(cursor) = cursor
-        && (cursor.len() > 128
-            || mcp_agent_mail_db::search_planner::SearchCursor::decode(cursor).is_none())
+        && !MessageSearchCursorScope::accepts_syntax(cursor)
     {
-        return Err(CliError::InvalidArgument(
-            "invalid search cursor; use next_cursor from the same query and filters".to_string(),
-        ));
+        return Err(invalid_robot_search_cursor());
     }
     Ok(())
 }
@@ -8215,7 +8206,7 @@ fn search_via_server(
         arguments["importance"] = importance.into();
     }
     if let Some(since) = since.map(str::trim).filter(|value| !value.is_empty()) {
-        // The relative forms the direct path accepts, sent as an instant.
+        // Normalize the absolute timestamp forms accepted by the direct path.
         arguments["since"] =
             mcp_agent_mail_core::timestamps::micros_to_iso(parse_since_micros(since)?).into();
     }
@@ -8225,6 +8216,17 @@ fn search_via_server(
         else {
             return Ok(None);
         };
+        if !session.supports_search_cursor_scope() {
+            if cursor.is_some() {
+                return Err(CliError::InvalidArgument(
+                    "the running server cannot resume this search cursor. Start again without --cursor."
+                        .to_string(),
+                ));
+            }
+            // Older daemons can emit a first-page cursor this client cannot
+            // resume. Start on the private-snapshot route instead.
+            return Ok(None);
+        }
         if !selection.supported_by(&session)
             || (recipient_kind.is_some() && !session.supports_search_recipient_kind())
         {
@@ -8311,6 +8313,43 @@ fn search_data_from_server_response(
     })
 }
 
+/// Parse the request once consistently for snapshot cursor identity and search.
+/// The cursor here is an internal backend position, already scope-checked by
+/// the public command before any search or persistent-index refresh.
+fn robot_search_query(
+    project_id: i64,
+    query: &str,
+    importance_filter: Option<&str>,
+    since: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<mcp_agent_mail_db::search_planner::SearchQuery, CliError> {
+    use mcp_agent_mail_db::search_planner::{Importance, SearchCursor, SearchQuery, TimeRange};
+
+    if cursor.is_some_and(|token| SearchCursor::decode(token).is_none()) {
+        return Err(invalid_robot_search_cursor());
+    }
+    let mut search_query = SearchQuery::messages(query.trim(), project_id);
+    search_query.explain = true;
+    search_query.cursor = cursor.map(str::to_string);
+    if let Some(list) = importance_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        for imp in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(parsed) = Importance::parse(imp) else {
+                return Err(CliError::InvalidArgument(format!(
+                    "invalid importance filter: {imp}"
+                )));
+            };
+            search_query.importance.push(parsed);
+        }
+    }
+    if let Some(since) = since.map(str::trim).filter(|s| !s.is_empty()) {
+        search_query.time_range = TimeRange {
+            min_ts: Some(parse_since_micros(since)?),
+            max_ts: None,
+        };
+    }
+    Ok(search_query)
+}
+
 fn build_search(
     conn: &DbConn,
     pool: &mcp_agent_mail_db::DbPool,
@@ -8322,7 +8361,7 @@ fn build_search(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<SearchData, CliError> {
-    validate_robot_search_window(limit, cursor)?;
+    validate_robot_search_limit(limit)?;
     let raw_query = query.trim();
     if raw_query.is_empty() {
         return Ok(SearchData {
@@ -8352,31 +8391,7 @@ fn build_search(
     }
 
     let now_us = mcp_agent_mail_db::now_micros();
-    let mut search_query =
-        mcp_agent_mail_db::search_planner::SearchQuery::messages(raw_query.to_string(), project_id);
-    search_query.explain = true;
-    search_query.cursor = cursor.map(str::to_string);
-
-    // A comma-separated list, as the server-routed search accepts.
-    if let Some(list) = importance_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        for imp in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let Some(parsed) = mcp_agent_mail_db::search_planner::Importance::parse(imp) else {
-                return Err(CliError::InvalidArgument(format!(
-                    "invalid importance filter: {imp}"
-                )));
-            };
-            search_query.importance.push(parsed);
-        }
-    }
-
-    if let Some(since_str) = since.map(str::trim).filter(|s| !s.is_empty()) {
-        let since_us = parse_since_micros(since_str)?;
-        search_query.time_range = mcp_agent_mail_db::search_planner::TimeRange {
-            min_ts: Some(since_us),
-            max_ts: None,
-        };
-    }
-
+    let search_query = robot_search_query(project_id, raw_query, importance_filter, since, cursor)?;
     let recipient_kind = parse_search_recipient_kind(kind_filter)?;
     let plan_diagnostic =
         mcp_agent_mail_db::query_plan_diagnostics::search_fallback_plan_diagnostic(
@@ -10209,15 +10224,16 @@ fn build_reservations_with_snapshot_cache(
 
 fn resolve_server_reservation_agent(
     read: &crate::reservation_read::ServerReservationRead,
-    explicit_flag: Option<&str>,
+    selected: Option<&str>,
+    explicit: bool,
 ) -> Result<Option<String>, CliError> {
-    let Some(name) = resolved_agent_flag_or_env(explicit_flag) else {
+    let Some(name) = selected else {
         return Ok(None);
     };
     let mut matching = read
         .agent_names
         .iter()
-        .filter(|candidate| candidate.eq_ignore_ascii_case(&name));
+        .filter(|candidate| candidate.eq_ignore_ascii_case(name));
     let first = matching.next();
     if matching.next().is_some() {
         return Err(CliError::InvalidArgument(format!(
@@ -10226,7 +10242,7 @@ fn resolve_server_reservation_agent(
     }
     match first {
         Some(canonical) => Ok(Some(canonical.clone())),
-        None if explicit_flag.is_none() => Ok(None),
+        None if !explicit => Ok(None),
         None => Err(CliError::InvalidArgument(format!(
             "agent not found in server project roster: {name}"
         ))),
@@ -11026,6 +11042,151 @@ fn build_handoff(
 /// Agent names are case-insensitive everywhere else, so the source filter is too.
 fn timeline_source_matches(filter: Option<&str>, source: &str) -> bool {
     filter.is_none_or(|filter| filter.eq_ignore_ascii_case(source))
+}
+
+fn invalid_server_timeline(detail: &str) -> CliError {
+    CliError::Other(format!(
+        "invalid server timeline: {detail}; refusing incomplete or unverified events"
+    ))
+}
+
+fn timeline_events_from_snapshot(
+    payload: serde_json::Value,
+    project: &crate::context::ResolvedProject,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Vec<TimelineEvent>, CliError> {
+    use mcp_agent_mail_db::sync::{
+        PROJECT_TIMELINE_MAX_BYTES, PROJECT_TIMELINE_MAX_EVENTS, ProjectTimelineEventDetail,
+        ProjectTimelineSnapshot,
+    };
+    if payload.to_string().len() > PROJECT_TIMELINE_MAX_BYTES {
+        return Err(invalid_server_timeline("snapshot exceeds its byte bound"));
+    }
+    let snapshot: ProjectTimelineSnapshot = serde_json::from_value(payload)
+        .map_err(|_| invalid_server_timeline("missing or invalid snapshot fields"))?;
+    if snapshot.project.id != project.id
+        || snapshot.project.slug != project.slug
+        || snapshot.project.human_key != project.human_key
+        || snapshot.project.created_at != project.created_at
+    {
+        return Err(invalid_server_timeline("project identity mismatch"));
+    }
+    if snapshot.schema_version != 1
+        || !snapshot.complete
+        || snapshot.captured_ts <= 0
+        || snapshot.since_ts != since_ts
+        || snapshot.kind.as_deref() != kind
+        || snapshot.source.as_deref() != source
+        || snapshot.event_count != snapshot.events.len()
+        || snapshot.event_count > PROJECT_TIMELINE_MAX_EVENTS
+    {
+        return Err(invalid_server_timeline(
+            "request filters, completeness marker, or event count mismatch",
+        ));
+    }
+    let mut identities = HashSet::new();
+    let mut previous_ts = None;
+    let mut events = Vec::with_capacity(snapshot.events.len());
+    for event in snapshot.events {
+        let event_kind = event.detail.kind();
+        let released = matches!(
+            event.detail,
+            ProjectTimelineEventDetail::Reservation { released: true, .. }
+        );
+        if event.id <= 0
+            || event.project_id != project.id
+            || event.timestamp <= since_ts
+            || previous_ts.is_some_and(|previous| previous > event.timestamp)
+            || kind.is_some_and(|kind| kind != event_kind)
+            || !timeline_source_matches(source, &event.source)
+            || !identities.insert((event_kind, event.id, released))
+        {
+            return Err(invalid_server_timeline(
+                "event identity, scope, ordering, or filter mismatch",
+            ));
+        }
+        previous_ts = Some(event.timestamp);
+        let summary = match event.detail {
+            ProjectTimelineEventDetail::Message {
+                subject,
+                importance,
+            } => format!(
+                "#{} [{importance}] {}: {}",
+                event.id,
+                event.source,
+                truncate_str(&subject, 60)
+            ),
+            ProjectTimelineEventDetail::Reservation {
+                path_pattern,
+                released,
+            } => format!(
+                "{} {} {path_pattern}",
+                event.source,
+                if released { "released" } else { "reserved" }
+            ),
+            ProjectTimelineEventDetail::Agent { program } => {
+                format!("{} registered ({program})", event.source)
+            }
+        };
+        events.push(TimelineEvent {
+            seq: events.len() + 1,
+            timestamp: mcp_agent_mail_db::micros_to_iso(event.timestamp),
+            kind: event_kind.to_string(),
+            summary,
+            source: event.source,
+        });
+    }
+    Ok(events)
+}
+
+/// Use the live daemon's admitted read pool when it advertises a complete
+/// timeline contract. Unsupported/unavailable daemons keep the existing local
+/// route; failures after authority selection never trigger a second DB open.
+fn timeline_via_server(
+    config: &mcp_agent_mail_core::Config,
+    selection: &crate::message_read::ProjectSelection,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Option<(crate::context::ResolvedProject, Vec<TimelineEvent>)>, CliError> {
+    let kind = parse_timeline_kind(kind)?;
+    let source = source.map(str::trim).filter(|source| !source.is_empty());
+    if !selection.permits_automatic_read(config) {
+        return Ok(None);
+    }
+    crate::context::run_async(async {
+        let Some(session) =
+            crate::reservation_read::ServerResourceSession::for_local_mailbox(config).await?
+        else {
+            return Ok(None);
+        };
+        if !session.supports_timeline_snapshot() || !selection.supported_by(&session) {
+            return Ok(None);
+        }
+        let (project_uri, project) =
+            crate::message_read::project_before(&session, selection).await?;
+        let encode = crate::reservation_read::encode_resource_component;
+        let mut uri = format!(
+            "resource://project/{}?timeline=true&since_ts={since_ts}",
+            encode(&project.slug)
+        );
+        if let Some(kind) = kind.as_deref() {
+            uri.push_str("&kind=");
+            uri.push_str(&encode(kind));
+        }
+        if let Some(source) = source {
+            uri.push_str("&source=");
+            uri.push_str(&encode(source));
+        }
+        let payload = session.read(&uri).await?;
+        let events =
+            timeline_events_from_snapshot(payload, &project, since_ts, kind.as_deref(), source)?;
+        crate::message_read::project_after(&session, &project_uri, selection, &project).await?;
+        session.verify_local_mailbox(config).await?;
+        Ok(Some((project, events)))
+    })
 }
 
 fn build_timeline(
@@ -13890,6 +14051,7 @@ fn build_navigate_server_reservations(
         &mcp_agent_mail_core::Config::from_env(),
         &project_key,
         active_only,
+        None,
     )?;
     // A URI must not silently override a conflicting explicit/environment
     // project selector. Both slug and canonical human key can name the same
@@ -14675,7 +14837,7 @@ fn build_local_atc_fallback_snapshot(
                 .experiences_open_by_stratum
                 .values()
                 .copied()
-                .sum::<u64>() as usize,
+                .fold(0_u64, u64::saturating_add) as usize,
             experiences_resolved: observability
                 .experiences_resolved_by_outcome
                 .get("resolved")
@@ -14688,6 +14850,27 @@ fn build_local_atc_fallback_snapshot(
         },
         reservation_conflicts,
     ))
+}
+
+// Treat persisted labels as untrusted even when the rollup was produced by
+// an older engine. Decode using the same enum vocabulary as the writer.
+fn atc_rollup_label(raw: &str) -> &str {
+    use mcp_agent_mail_core::{EffectKind, ExperienceSubsystem};
+    use serde::de::value::{Error, StrDeserializer};
+
+    let mut parts = raw.split(':');
+    let (Some(subsystem), Some(effect), Some("0" | "1" | "2"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return "unknown";
+    };
+    if ExperienceSubsystem::deserialize(StrDeserializer::<Error>::new(subsystem)).is_ok()
+        && EffectKind::deserialize(StrDeserializer::<Error>::new(effect)).is_ok()
+    {
+        raw
+    } else {
+        "unknown"
+    }
 }
 
 fn atc_rollup_observability_from_conn(
@@ -14723,7 +14906,10 @@ fn atc_rollup_observability_from_conn(
         let resolved = row.get_named::<i64>("resolved_count").unwrap_or(0).max(0) as u64;
         let censored = row.get_named::<i64>("censored_count").unwrap_or(0).max(0) as u64;
         let expired = row.get_named::<i64>("expired_count").unwrap_or(0).max(0) as u64;
-        let open = total.saturating_sub(resolved + censored + expired);
+        let open = total
+            .saturating_sub(resolved)
+            .saturating_sub(censored)
+            .saturating_sub(expired);
 
         observability.experiences_written_total = observability
             .experiences_written_total
@@ -14732,10 +14918,12 @@ fn atc_rollup_observability_from_conn(
         censored_total = censored_total.saturating_add(censored);
         expired_total = expired_total.saturating_add(expired);
 
-        if open > 0 && !stratum_key.is_empty() {
-            observability
+        if open > 0 {
+            let count = observability
                 .experiences_open_by_stratum
-                .insert(stratum_key, open);
+                .entry(atc_rollup_label(&stratum_key).to_owned())
+                .or_default();
+            *count = count.saturating_add(open);
         }
     }
 
@@ -14777,46 +14965,65 @@ fn atc_privacy_identifier_hash(value: &str) -> String {
 }
 
 fn atc_privacy_retention_windows() -> Vec<AtcPrivacyRetentionWindow> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
     vec![
         AtcPrivacyRetentionWindow {
             artifact: "open_experience_rows",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: Some(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "scheduled_age_sweep",
         },
         AtcPrivacyRetentionWindow {
             artifact: "resolved_experience_rows",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: Some(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            summary_required_after_days: Some(policy::RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "witnessed_age_compaction",
         },
         AtcPrivacyRetentionWindow {
             artifact: "experience_rollups",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ROLLUP_LIVE_DAYS),
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "aggregate_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "evidence_ledger_entries",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: None,
+            summary_required_after_days: Some(policy::EVIDENCE_LEDGER_DROP_AFTER_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "bounded_debug_tail",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "transparency_cards",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: None,
+            summary_required_after_days: policy::retention_rule(
+                policy::LearningArtifactKind::TransparencyCards,
+            )
+            .and_then(|rule| rule.drop_after_days),
+            minimum_discoverable_days: None,
             git_archive: "never_folded",
-            enforced_by: "batched_audit",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "audit_summaries",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ARCHIVE_DISCOVERABILITY_MIN_DAYS),
             git_archive: "archived",
             enforced_by: "aggregated_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "feature_vectors",
             sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
             enforced_by: "parent_denylist",
         },
@@ -14900,6 +15107,7 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
         projects: Vec::new(),
         strata: Vec::new(),
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: None,
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -14911,6 +15119,78 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
 
 fn atc_privacy_count(row: &sqlmodel_core::Row, name: &str) -> u64 {
     row.get_named::<i64>(name).unwrap_or(0).max(0) as u64
+}
+
+// Read the backlog even before the first scheduled pass. A missing cursor
+// means no committed progress, never a successful sweep with zero work.
+fn atc_retention_debt(
+    conn: &mcp_agent_mail_db::CanonicalDbConn,
+    now: i64,
+) -> Result<AtcRetentionDebt, CliError> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
+    let cutoff = |days: u16| Value::BigInt(now.saturating_sub(i64::from(days) * 86_400_000_000));
+    let rows = conn
+        .query_sync(
+            "SELECT
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS stale,
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS overdue,
+             COUNT(CASE WHEN state IN ('resolved','censored','expired')
+                         AND resolved_ts <= ? THEN 1 END) AS past_drop,
+             EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                    AND name='atc_retention_progress') AS has_cursor
+             FROM atc_experiences",
+            &[
+                cutoff(policy::OPEN_EXPERIENCE_STALE_AFTER_DAYS),
+                cutoff(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+                cutoff(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            ],
+        )
+        .map_err(|_| CliError::Other("ATC retention inventory unavailable".into()))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| CliError::Other("ATC retention inventory missing".into()))?;
+    let progress = if atc_privacy_count(row, "has_cursor") == 0 {
+        None
+    } else {
+        let stored = conn
+            .query_sync(
+                "SELECT last_success_ts, cutoff_ts, cursor_ts, expired_total,
+                        summarized_total, compacted_total, held_in_pass
+                 FROM atc_retention_progress WHERE singleton=1",
+                &[],
+            )
+            .map_err(|_| CliError::Other("ATC retention progress unavailable".into()))?;
+        let cursor = stored
+            .first()
+            .ok_or_else(|| CliError::Other("ATC retention cursor missing".into()))?;
+        let number = |key| {
+            cursor
+                .get_named::<i64>(key)
+                .map_err(|_| CliError::Other("Invalid ATC retention cursor".into()))
+        };
+        let count = |key| {
+            u64::try_from(number(key)?)
+                .map_err(|_| CliError::Other("Invalid ATC retention count".into()))
+        };
+        Some(AtcAgeProgress {
+            last_success_ts_micros: number("last_success_ts")?,
+            cutoff_ts_micros: number("cutoff_ts")?,
+            more: number("cursor_ts")? != i64::MIN,
+            expired_total: count("expired_total")?,
+            summarized_total: count("summarized_total")?,
+            compacted_total: count("compacted_total")?,
+            held_in_pass: count("held_in_pass")?,
+        })
+    };
+    Ok(AtcRetentionDebt {
+        stale_open_rows: atc_privacy_count(row, "stale"),
+        open_past_terminalization: atc_privacy_count(row, "overdue"),
+        terminal_past_drop: atc_privacy_count(row, "past_drop"),
+        progress,
+    })
 }
 
 fn atc_privacy_report_from_conn(
@@ -14982,17 +15262,18 @@ fn atc_privacy_report_from_conn(
 
     let classification_rows = conn
         .query_sync(
-            "SELECT privacy_classification, COUNT(*) AS row_count \
+            "SELECT CASE WHEN privacy_classification IN ('legacy_unclassified', 'metadata_only', \
+                'derived_pseudonymous', 'redacted_due_to_secret') THEN privacy_classification \
+                ELSE 'unknown' END AS class, COUNT(*) AS row_count \
              FROM atc_experiences \
-             GROUP BY privacy_classification \
-             ORDER BY privacy_classification",
+             GROUP BY class ORDER BY class",
             &[],
         )
         .map_err(|error| CliError::Other(format!("ATC privacy class query failed: {error}")))?;
     let mut privacy_classifications = std::collections::BTreeMap::new();
     for row in &classification_rows {
         let class: String = row
-            .get_named("privacy_classification")
+            .get_named("class")
             .unwrap_or_else(|_| "unknown".to_string());
         privacy_classifications.insert(class, atc_privacy_count(row, "row_count"));
     }
@@ -15029,9 +15310,12 @@ fn atc_privacy_report_from_conn(
         .query_sync(
             &format!(
                 "SELECT \
-                    COALESCE(subsystem, 'unknown') || ':' || \
-                    COALESCE(effect_kind, 'unknown') || ':' || \
-                    COALESCE(state, 'unknown') AS stratum, \
+                    CASE WHEN subsystem IN ('liveness','conflict','load_routing','synthesis','calibration') \
+                         THEN subsystem ELSE 'unknown' END || ':' || \
+                    CASE WHEN effect_kind IN ('advisory','probe','release','force_reservation', \
+                         'routing_suggestion','backpressure','no_action') THEN effect_kind ELSE 'unknown' END || ':' || \
+                    CASE WHEN state IN ('planned','dispatched','executed','failed','throttled','suppressed', \
+                         'skipped','open','resolved','censored','expired') THEN state ELSE 'unknown' END AS stratum, \
                     COUNT(*) AS total_rows, \
                     SUM(CASE WHEN contained_suspected_secret = 1 THEN 1 ELSE 0 END) AS suspected_secret_rows, \
                     SUM({candidate_sql}) AS redaction_candidate_rows \
@@ -15064,6 +15348,9 @@ fn atc_privacy_report_from_conn(
         projects,
         strata,
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: atc_retention_debt(conn, mcp_agent_mail_db::now_micros())
+            .inspect_err(|_| tracing::warn!("ATC retention inventory unavailable"))
+            .ok(),
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -15337,7 +15624,7 @@ fn atc_open_total_for_filter(snapshot: &AtcRobotSnapshot, stratum_filter: Option
         .iter()
         .filter(|(stratum, _)| atc_stratum_matches(stratum, stratum_filter))
         .map(|(_, count)| *count)
-        .sum()
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn atc_summary_data(
@@ -15742,7 +16029,8 @@ fn build_navigate_tooling(
                         "locks": [],
                     })
                 });
-            let data = build_navigate_tooling_locks_data(lock_info);
+            let data =
+                serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&lock_info));
             ("tooling/locks".to_string(), data)
         }
         ["tooling", "capabilities", agent_name] => (
@@ -16799,7 +17087,11 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             limit,
             cursor,
         } => 'search: {
+            use mcp_agent_mail_db::search_planner::MessageSearchCursorScope;
             validate_robot_search_window(limit, cursor.as_deref())?;
+            if query.trim().is_empty() && cursor.is_some() {
+                return Err(invalid_robot_search_cursor());
+            }
             let config = mcp_agent_mail_core::Config::from_env();
             // br-kp1in.18: a running server answers from its live pool and
             // index in milliseconds; the private snapshot below costs seconds
@@ -16807,6 +17099,9 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             // negotiated before dispatch so older daemons cannot silently
             // ignore it. Implicit CWD keeps nearest-ancestor project selection.
             if !query.trim().is_empty()
+                && !cursor
+                    .as_deref()
+                    .is_some_and(MessageSearchCursorScope::is_snapshot_token)
                 && let Some((project, data)) = search_via_server(
                     &config,
                     &automatic_robot_project_selection(args.project.as_deref())?,
@@ -16836,6 +17131,40 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             })?;
             let (project_id, project_slug) =
                 resolve_project(read_db.conn(), args.project.as_deref())?;
+            let cursor_query = robot_search_query(
+                project_id,
+                &query,
+                importance.as_deref(),
+                since.as_deref(),
+                None,
+            )?;
+            let recipient_kind = parse_search_recipient_kind(kind.as_deref())?;
+            let snapshot_kind = match read_db._source.kind {
+                crate::CanonicalSnapshotSourceKind::LiveSqlite => "live_sqlite",
+                crate::CanonicalSnapshotSourceKind::LiveSnapshot => "live_snapshot",
+                crate::CanonicalSnapshotSourceKind::StagedFamilyCopy => "staged_family_copy",
+                crate::CanonicalSnapshotSourceKind::ArchiveSnapshot => "archive_snapshot",
+            };
+            let cursor_scope = MessageSearchCursorScope::snapshot(
+                project_id,
+                &project_slug,
+                read_db._source.reported_path(),
+                read_db.pool().storage_root(),
+                snapshot_kind,
+                &cursor_query,
+                recipient_kind.as_deref(),
+            );
+            // Bind the original mailbox and authority across snapshot recreation.
+            // A resolved slug prevents a reused legacy numeric ID from accepting
+            // another project's continuation. ID changes require a fresh search.
+            let cursor = cursor
+                .as_deref()
+                .map(|token| {
+                    cursor_scope
+                        .position(token)
+                        .ok_or_else(invalid_robot_search_cursor)
+                })
+                .transpose()?;
             // The search stack is typed to the runtime engine; a family served
             // by canonical SQLite (no namespace pair) is reported, not guessed.
             let search_conn = read_db.conn().as_franken().ok_or_else(|| {
@@ -16865,7 +17194,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 live_refresh_error =
                     mcp_agent_mail_db::search_service::refresh_live_lexical_index(&live_pool).err();
             }
-            let data = build_search(
+            let mut data = build_search(
                 search_conn,
                 read_db.pool(),
                 project_id,
@@ -16874,8 +17203,12 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 importance.as_deref(),
                 since.as_deref(),
                 limit,
-                cursor.as_deref(),
+                cursor,
             )?;
+            data.next_cursor = data
+                .next_cursor
+                .as_deref()
+                .map(|position| cursor_scope.bind(position));
             let search_index = data.search_index.clone();
             let mut env = RobotEnvelope::new(cmd_name, format, data);
             env._meta.project = Some(project_slug);
@@ -16913,6 +17246,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             server,
         } => {
             let agent_flag = agent_override.as_deref().or(args.agent.as_deref());
+            let selected = resolved_agent_flag_or_env(agent_flag);
             let config = mcp_agent_mail_core::Config::from_env();
             let server_read = if server {
                 let project_key = robot_server_project_key(args.project.as_deref())?;
@@ -16920,17 +17254,23 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     &config,
                     &project_key,
                     true,
+                    selected.as_deref(),
                 )?)
             } else {
                 crate::reservation_read::try_read_local_mailbox(
                     &config,
                     &automatic_robot_project_selection(args.project.as_deref())?,
                     true,
+                    selected.as_deref(),
                 )?
             };
             let (data, actions, project_slug, read_attestation) =
                 if let Some(mut read) = server_read {
-                    let agent = resolve_server_reservation_agent(&read, agent_flag)?;
+                    let agent = resolve_server_reservation_agent(
+                        &read,
+                        selected.as_deref(),
+                        agent_flag.is_some(),
+                    )?;
                     let my_reservation_ids: HashSet<i64> = read
                         .reservations
                         .iter()
@@ -17275,6 +17615,21 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 )
             };
 
+            // A stopped daemon (or one predating repair inventories) cannot
+            // report earlier retirements. Check the configured archive even
+            // when SQLite and the active queue look healthy.
+            let repair_warning =
+                mcp_agent_mail_storage::commit_repair_inventory(&config.storage_root)
+                    .warning_detail();
+            if let Some(detail) = &repair_warning {
+                probes.push(HealthProbe {
+                    name: "commit_repair".into(),
+                    status: "degraded".into(),
+                    latency_ms: 0.0,
+                    detail: detail.clone(),
+                });
+            }
+
             // 2. Circuit breaker status
             let circuit_source = if server_circuits.is_some() {
                 "live server"
@@ -17569,6 +17924,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 "unhealthy"
             } else if db_file_sanity_degraded
                 || archive_db_parity_degraded
+                || repair_warning.is_some()
                 || search_index_degraded
                 || !integrity_ok
                 || !circuits_ok
@@ -17787,6 +18143,9 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     None,
                 );
             }
+            if let Some(detail) = repair_warning {
+                env = env.with_alert("warn", detail, None);
+            }
             if search_index_unhealthy {
                 env = env.with_alert(
                     "error",
@@ -17878,14 +18237,38 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             kind,
             source,
         } => {
-            let scope = resolve_robot_project_scope(args.project.as_deref())?;
-            let events = build_timeline(
-                scope.conn(),
-                scope.project_id,
-                since.as_deref(),
+            // Freeze the default 24-hour window before negotiating authority.
+            // --agent remains irrelevant: timeline is always project-scoped.
+            let since_ts = since
+                .as_deref()
+                .map(parse_since_micros)
+                .transpose()?
+                .unwrap_or_else(|| micros_ago(mcp_agent_mail_db::now_micros(), MICROS_PER_DAY));
+            let kind = parse_timeline_kind(kind.as_deref())?;
+            let source = source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty());
+            let selection = automatic_robot_project_selection(args.project.as_deref())?;
+            let (project_slug, events) = if let Some((project, events)) = timeline_via_server(
+                &mcp_agent_mail_core::Config::get(),
+                &selection,
+                since_ts,
                 kind.as_deref(),
-                source.as_deref(),
-            )?;
+                source,
+            )? {
+                (project.slug, events)
+            } else {
+                let scope = resolve_robot_project_scope(args.project.as_deref())?;
+                let events = build_timeline(
+                    scope.conn(),
+                    scope.project_id,
+                    Some(&mcp_agent_mail_db::micros_to_iso(since_ts)),
+                    kind.as_deref(),
+                    source,
+                )?;
+                (scope.project_slug, events)
+            };
 
             #[derive(Serialize)]
             struct TimelineData {
@@ -17895,7 +18278,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
 
             let count = events.len();
             let mut env = RobotEnvelope::new(cmd_name, format, TimelineData { count, events });
-            env._meta.project = Some(scope.project_slug);
+            env._meta.project = Some(project_slug);
             format_output(&env, format)?
         }
         RobotSubcommand::Overview { counts } => {
@@ -20461,6 +20844,8 @@ mod tests {
                 subsystem TEXT,
                 effect_kind TEXT,
                 state TEXT,
+                created_ts INTEGER NOT NULL DEFAULT 1,
+                resolved_ts INTEGER,
                 evidence_summary TEXT,
                 outcome_json TEXT,
                 context_json TEXT,
@@ -20486,6 +20871,81 @@ mod tests {
         )
         .expect("seed atc_experiences");
         (temp_dir, conn)
+    }
+
+    #[test]
+    fn atc_privacy_report_rollup_fallback_counts_unknown_labels_without_echoing_them() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        conn.execute_raw(
+            "CREATE TABLE atc_experience_rollups(
+                stratum_key TEXT PRIMARY KEY, total_count INTEGER, resolved_count INTEGER,
+                censored_count INTEGER, expired_count INTEGER
+             );
+             INSERT INTO atc_experience_rollups VALUES
+             ('liveness:probe:0', 9, 2, 2, 1),
+             ('/private/project:probe:0', 5, 2, 0, 0),
+             ('liveness:private subject:1', 4, 0, 1, 1),
+             ('liveness:probe:0:extra', 2, 0, 0, 0),
+             ('liveness:probe:unknown', 1, 0, 0, 0),
+             ('', 3, 0, 0, 0)",
+        )
+        .unwrap();
+        let report = atc_rollup_observability_from_conn(&conn).unwrap();
+        assert_eq!(report.experiences_written_total, 24);
+        assert_eq!(report.experiences_resolved_total, 9);
+        assert_eq!(
+            report.experiences_open_by_stratum,
+            std::collections::BTreeMap::from([
+                ("liveness:probe:0".to_string(), 4),
+                ("unknown".to_string(), 11),
+            ])
+        );
+    }
+
+    #[test]
+    fn atc_privacy_report_bounds_labels_and_distinguishes_missing_progress() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        let before = atc_privacy_report_from_conn(&conn).unwrap();
+        let debt = before.retention_debt.unwrap();
+        assert_eq!(
+            (debt.stale_open_rows, debt.open_past_terminalization),
+            (1, 1)
+        );
+        assert!(debt.progress.is_none());
+        assert!(
+            conn.query_sync(
+                "SELECT 1 FROM sqlite_master WHERE name = 'atc_retention_progress'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+        );
+        conn.execute_raw(
+            "UPDATE atc_experiences SET subsystem='/private/repo', effect_kind='private text',
+                state='private subject', privacy_classification='private body' WHERE experience_id=1;
+             UPDATE atc_experiences SET resolved_ts=1 WHERE experience_id=2;
+             CREATE TABLE atc_retention_progress AS SELECT 1 AS singleton, 123 AS last_success_ts,
+                83 AS cutoff_ts, 45 AS cursor_ts, 4 AS expired_total, 2 AS summarized_total,
+                1 AS compacted_total, 3 AS held_in_pass;",
+        )
+        .unwrap();
+        let report = atc_privacy_report_from_conn(&conn).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("private"));
+        assert!(json.contains("unknown:unknown:unknown"));
+        assert_eq!(report.privacy_classifications["unknown"], 1);
+        let after = report.retention_debt.unwrap();
+        assert_eq!(after.terminal_past_drop, 1);
+        let progress = after.progress.unwrap();
+        assert_eq!(progress.last_success_ts_micros, 123);
+        assert!(progress.more);
+        assert_eq!(progress.held_in_pass, 3);
+        for window in report.retention_windows {
+            if matches!(window.artifact, "audit_summaries" | "experience_rollups") {
+                assert_eq!(window.minimum_discoverable_days, Some(730));
+                assert_eq!(window.sqlite_ttl_days, None);
+            }
+        }
     }
 
     #[test]
@@ -21191,7 +21651,7 @@ mod tests {
         assert_eq!(
             calls[1]["params"]["uri"],
             format!(
-                "{}&include_retired=true",
+                "{}&include_retired=true&agent=bluelake",
                 crate::message_read::project_resource_uri(&selection).unwrap()
             )
         );
@@ -21258,7 +21718,7 @@ mod tests {
         assert!(calls.iter().all(|call| call["method"] == "resources/read"));
         assert_eq!(
             calls[1]["params"]["uri"],
-            "resource://project/demo?format=json&include_retired=true"
+            "resource://project/demo?format=json&include_retired=true&agent=bluelake"
         );
         assert_eq!(calls[1]["params"]["uri"], calls[3]["params"]["uri"]);
         assert!(
@@ -24306,6 +24766,261 @@ mod tests {
         );
     }
 
+    fn with_timeline_capability(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["timeline_snapshot"] = mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.into();
+        payload
+    }
+
+    fn server_timeline_fixture() -> (serde_json::Value, serde_json::Value) {
+        let project = serde_json::json!({
+            "id":7,"slug":"registered-project","human_key":"/work/demo",
+            "created_at":"1970-01-01T00:00:01.000000Z","agents":[]
+        });
+        let snapshot = serde_json::json!({
+            "schema_version":1,"complete":true,
+            "project":{"id":7,"slug":"registered-project","human_key":"/work/demo","created_at":1_000_000},
+            "captured_ts":2_000_000,"since_ts":1_000_000,"kind":null,"source":null,"event_count":4,
+            "events":[
+                {"id":41,"project_id":7,"timestamp":1_000_010,"source":"BlueLake","detail":{"kind":"message","subject":"Deploy","importance":"high"}},
+                {"id":12,"project_id":7,"timestamp":1_000_020,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":false}},
+                {"id":12,"project_id":7,"timestamp":1_000_030,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":true}},
+                {"id":5,"project_id":7,"timestamp":1_000_040,"source":"GreenPine","detail":{"kind":"agent","program":"codex"}}
+            ]
+        });
+        (project, snapshot)
+    }
+
+    #[test]
+    fn robot_timeline_command_uses_daemon_without_local_files_or_agent_narrowing() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let _lock = ROBOT_COMMAND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (project, snapshot) = server_timeline_fixture();
+        let ((result, output), requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |_| {
+                let capture = ftui_runtime::StdioCapture::install().unwrap();
+                let result = handle_robot(RobotArgs {
+                    format: Some(OutputFormat::Json),
+                    json: true,
+                    project: Some("registered-project".into()),
+                    agent: Some("UnrelatedAgent".into()),
+                    command: RobotSubcommand::Timeline {
+                        since: Some("1970-01-01T00:00:01Z".into()),
+                        kind: None,
+                        source: None,
+                    },
+                });
+                (result, capture.drain_to_string())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let payload: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(payload["count"], 4);
+        let events = payload["events"].as_array().unwrap();
+        assert_eq!(events[0]["summary"], "#41 [high] BlueLake: Deploy");
+        assert_eq!(events[1]["summary"], "RedFox reserved src/lib.rs");
+        assert_eq!(events[2]["summary"], "RedFox released src/lib.rs");
+        assert_eq!(events[3]["summary"], "GreenPine registered (codex)");
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], serde_json::json!(index + 1));
+        }
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000"
+        );
+    }
+
+    #[test]
+    fn robot_timeline_negotiates_capability_before_selecting_authority() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in ["missing", "future", "malformed", "auth"] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    if fault == "auth" {
+                        return vec![TestReply::Raw(401, serde_json::json!({"error":"denied"}))];
+                    }
+                    let mut payload = mailbox_payload(config);
+                    match fault {
+                        "future" => payload["timeline_snapshot"] = "timeline_v2".into(),
+                        "malformed" => payload["timeline_snapshot"] = true.into(),
+                        _ => (),
+                    }
+                    vec![TestReply::Resource(payload)]
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            if matches!(fault, "missing" | "future") {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err(), "{fault} must fail closed");
+            }
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn robot_timeline_rejects_partial_changed_or_unscoped_server_results() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in [
+            "partial",
+            "count",
+            "scope",
+            "source_marker",
+            "order",
+            "duplicate",
+            "cutoff",
+            "project_changed",
+            "mailbox_changed",
+            "capability_changed",
+            "capacity",
+        ] {
+            let (project, mut snapshot) = server_timeline_fixture();
+            match fault {
+                "partial" => snapshot["complete"] = false.into(),
+                "count" => snapshot["event_count"] = 5.into(),
+                "scope" => snapshot["events"][0]["project_id"] = 8.into(),
+                "source_marker" => snapshot["source"] = "RedFox".into(),
+                "order" => snapshot["events"].as_array_mut().unwrap().swap(0, 3),
+                "duplicate" => {
+                    let last = snapshot["events"][3].clone();
+                    snapshot["events"].as_array_mut().unwrap().push(last);
+                    snapshot["event_count"] = 5.into();
+                }
+                "cutoff" => snapshot["events"][0]["timestamp"] = 1_000_000.into(),
+                _ => (),
+            }
+            let after_snapshot = matches!(
+                fault,
+                "project_changed" | "mailbox_changed" | "capability_changed"
+            );
+            let (result, requests) = with_test_server(
+                |config| {
+                    let snapshot_reply = if fault == "capacity" {
+                        TestReply::Raw(
+                            200,
+                            serde_json::json!({
+                                "jsonrpc":"2.0","error":{"code":-32602,
+                                    "message":"complete timeline exceeds its 10000-event or 4 MiB limit"}
+                            }),
+                        )
+                    } else {
+                        TestReply::Resource(snapshot)
+                    };
+                    let mut replies = vec![
+                        TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                        TestReply::Resource(project.clone()),
+                        snapshot_reply,
+                    ];
+                    if after_snapshot {
+                        let mut after = project;
+                        if fault == "project_changed" {
+                            after["human_key"] = "/work/replaced".into();
+                        }
+                        replies.push(TestReply::Resource(after));
+                        if fault != "project_changed" {
+                            let mut mailbox = with_timeline_capability(mailbox_payload(config));
+                            if fault == "mailbox_changed" {
+                                mailbox["storage_root"] = "/different/mailbox".into();
+                            } else {
+                                mailbox.as_object_mut().unwrap().remove("timeline_snapshot");
+                            }
+                            replies.push(TestReply::Resource(mailbox));
+                        }
+                    }
+                    replies
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            assert!(
+                result.is_err(),
+                "{fault} must not silently fall back or return partial data"
+            );
+            assert_eq!(
+                requests.len(),
+                if fault == "project_changed" {
+                    4
+                } else if after_snapshot {
+                    5
+                } else {
+                    3
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn robot_timeline_normalizes_kind_and_source_without_losing_release_events() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let (project, mut snapshot) = server_timeline_fixture();
+        let events =
+            serde_json::json!([snapshot["events"][1].clone(), snapshot["events"][2].clone()]);
+        snapshot["events"] = events;
+        snapshot["event_count"] = 2.into();
+        snapshot["kind"] = "reservation".into();
+        snapshot["source"] = "redfox".into();
+        let (result, requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |config| {
+                timeline_via_server(
+                    config,
+                    &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                    1_000_000,
+                    Some(" ResERVation "),
+                    Some(" redfox "),
+                )
+            },
+        );
+        let (_, events) = result.unwrap().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.source == "RedFox"));
+        assert!(events[1].summary.contains("released"));
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000&kind=reservation&source=redfox"
+        );
+    }
+
+    fn with_search_cursor_scope(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["search_cursor_scope"] =
+            mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.into();
+        payload
+    }
+
     #[test]
     fn robot_search_uses_verified_server_project_and_never_opens_local_files() {
         use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
@@ -24314,7 +25029,7 @@ mod tests {
         let (result, requests) = with_test_server(
             |config| {
                 vec![
-                    TestReply::Resource(mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                     TestReply::Resource(project.clone()),
                     TestReply::Tool(serde_json::json!({"result":[{
                         "id":7,"subject":"Deploy","importance":"high","ack_required":0,
@@ -24322,7 +25037,7 @@ mod tests {
                         "to":[],"cc":[],"body_md":"Ready to deploy","score":1.5
                     }]})),
                     TestReply::Resource(project.clone()),
-                    TestReply::Resource(mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                 ]
             },
             |config| {
@@ -24361,7 +25076,7 @@ mod tests {
             "human_key":"/work/demo","created_at":"2026-10-28T00:00:00Z","agents":[]});
         let ((result, output), requests) = with_test_server(
             |config| {
-                let mut capability = mailbox_payload(config);
+                let mut capability = with_search_cursor_scope(mailbox_payload(config));
                 capability["search_recipient_kind"] = "delivery_v1".into();
                 vec![
                     TestReply::Resource(capability.clone()),
@@ -24415,7 +25130,7 @@ mod tests {
         for fault in ["missing", "future", "malformed", "changed"] {
             let (result, requests) = with_test_server(
                 |config| {
-                    let mut capability = mailbox_payload(config);
+                    let mut capability = with_search_cursor_scope(mailbox_payload(config));
                     match fault {
                         "future" => capability["search_recipient_kind"] = "delivery_v2".into(),
                         "malformed" => capability["search_recipient_kind"] = true.into(),
@@ -24428,7 +25143,7 @@ mod tests {
                             TestReply::Resource(project.clone()),
                             TestReply::Tool(serde_json::json!({"result":[]})),
                             TestReply::Resource(project.clone()),
-                            TestReply::Resource(mailbox_payload(config)),
+                            TestReply::Resource(with_search_cursor_scope(mailbox_payload(config))),
                         ]);
                     }
                     replies
@@ -24459,6 +25174,116 @@ mod tests {
     }
 
     #[test]
+    fn robot_search_first_page_requires_resumable_server_cursors() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+
+        for fault in ["missing", "legacy", "future", "malformed"] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    let mut payload = mailbox_payload(config);
+                    match fault {
+                        "legacy" => payload["search_cursor_scope"] = "scoped_v1".into(),
+                        "future" => payload["search_cursor_scope"] = "scoped_query_v3".into(),
+                        "malformed" => payload["search_cursor_scope"] = true.into(),
+                        _ => (),
+                    }
+                    vec![TestReply::Resource(payload)]
+                },
+                |config| {
+                    search_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        "needle",
+                        None,
+                        None,
+                        None,
+                        2,
+                        None,
+                    )
+                },
+            );
+            if fault == "malformed" {
+                assert!(result.is_err(), "malformed capability must fail closed");
+            } else {
+                assert!(
+                    result.unwrap().is_none(),
+                    "{fault} daemon must use the private-snapshot route"
+                );
+            }
+            assert_eq!(requests.len(), 1, "do not dispatch an unsupported search");
+            assert_eq!(requests[0]["method"], "resources/read");
+        }
+    }
+
+    #[test]
+    fn robot_search_cursor_negotiates_scope_across_server_versions() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
+
+        let project = serde_json::json!({"id":7,"slug":"registered-project",
+            "human_key":"/work/demo","created_at":"2026-10-28T00:00:00Z","agents":[]});
+        let raw = SearchCursor { score: 1.5, id: 7 }.encode();
+        let query = robot_search_query(7, "needle", None, None, None).unwrap();
+        let scoped = MessageSearchCursorScope::live(7, Path::new("mailbox.sqlite3"), &query, None)
+            .bind(&raw);
+        let old = format!("ml1:{}", scoped.split_once(':').unwrap().1);
+        for (cursor, capability_before, capability_after, request_count, succeeds) in [
+            (raw.as_str(), false, false, 0, false),
+            (old.as_str(), false, false, 0, false),
+            (scoped.as_str(), false, false, 1, false),
+            (scoped.as_str(), true, true, 5, true),
+            (scoped.as_str(), true, false, 5, false),
+        ] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    if request_count == 0 {
+                        return Vec::new();
+                    }
+                    let mailbox = |scope| {
+                        let mut payload = mailbox_payload(config);
+                        if scope {
+                            payload["search_cursor_scope"] =
+                                MessageSearchCursorScope::CAPABILITY.into();
+                        }
+                        TestReply::Resource(payload)
+                    };
+                    let mut replies = vec![mailbox(capability_before)];
+                    if request_count == 5 {
+                        replies.extend([
+                            TestReply::Resource(project.clone()),
+                            TestReply::Tool(serde_json::json!({"result":[]})),
+                            TestReply::Resource(project.clone()),
+                            mailbox(capability_after),
+                        ]);
+                    }
+                    replies
+                },
+                |config| {
+                    search_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        "needle",
+                        None,
+                        None,
+                        None,
+                        2,
+                        Some(cursor),
+                    )
+                },
+            );
+            assert_eq!(requests.len(), request_count);
+            if request_count == 5 {
+                assert_eq!(requests[2]["params"]["arguments"]["cursor"], cursor);
+            }
+            if succeeds {
+                assert!(result.unwrap().is_some());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
     fn robot_search_from_nested_directory_uses_negotiated_ancestor_scope() {
         use crate::reservation_read::tests::{
             TestReply, ancestor_mailbox_payload, with_test_server,
@@ -24480,11 +25305,11 @@ mod tests {
         let (result, requests) = with_test_server(
             |config| {
                 vec![
-                    TestReply::Resource(ancestor_mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(ancestor_mailbox_payload(config))),
                     TestReply::Resource(project.clone()),
                     TestReply::Tool(serde_json::json!({"result":[]})),
                     TestReply::Resource(project.clone()),
-                    TestReply::Resource(ancestor_mailbox_payload(config)),
+                    TestReply::Resource(with_search_cursor_scope(ancestor_mailbox_payload(config))),
                 ]
             },
             |config| search_via_server(config, &selection, "deploy", None, None, None, 20, None),
@@ -25985,23 +26810,27 @@ mod tests {
     #[test]
     fn test_build_navigate_tooling_locks_data_matches_resource_shape() {
         let current_pid = u64::from(std::process::id());
-        let data = build_navigate_tooling_locks_data(serde_json::json!({
+        let inventory = serde_json::json!({
+            "archive_root": "/tmp/projects/checkout/archive",
             "locks": [
                 {
-                    "path": "/tmp/archive/projects/proj-a/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-a/index.lock",
                     "owner": {
                         "pid": current_pid,
                         "created_ts": 1_735_689_600.5
                     }
                 },
                 {
-                    "path": "/tmp/archive/projects/proj-b/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-b/index.lock",
                     "owner": {
                         "created_ts": 1_735_689_600.0
                     }
-                }
+                },
+                {"path": "/tmp/projects/checkout/archive/recovery-state/.state.lock"},
+                {"path": "/tmp/projects/checkout/archive/projects/proj-a/build_slots/ci/.slot.lock"}
             ]
-        }));
+        });
+        let data = serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&inventory));
 
         let locks = data["locks"].as_array().expect("locks array");
         assert_eq!(locks.len(), 1);
@@ -26480,6 +27309,74 @@ mod tests {
             err_text.contains("temporarily busy")
                 || err_text.contains("mailbox activity lock is busy"),
             "unexpected error: {err_text}"
+        );
+    }
+
+    #[test]
+    fn robot_inbox_refuses_archive_receipt_filters_but_keeps_all_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("stale-mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                crate::handle_migrate_with_database_url(&db_url).expect("seed empty live mailbox");
+                let message_dir = crate::seed_archive_mailbox_project(&storage_root);
+                crate::write_archive_mailbox_message(
+                    &message_dir,
+                    "msg-0001.md",
+                    1,
+                    "Alice",
+                    "Retained robot history",
+                    "urgent",
+                    "2026-03-22T00:00:00Z",
+                    "History without receipt authority.",
+                );
+
+                for (urgent, ack_overdue, unread) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (false, false, true),
+                ] {
+                    let error = render_local_inbox_result(
+                        "robot inbox",
+                        OutputFormat::Json,
+                        Some("ahead-project"),
+                        Some("Alice"),
+                        urgent,
+                        ack_overdue,
+                        unread,
+                        false,
+                        Some(10),
+                        false,
+                        TailLatencyPhaseRecorder::new("robot_inbox"),
+                    )
+                    .expect_err("filtered robot inbox cannot use archive-only receipts");
+                    assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                }
+
+                let history = render_local_inbox_result(
+                    "robot inbox",
+                    OutputFormat::Json,
+                    Some("ahead-project"),
+                    Some("Alice"),
+                    false,
+                    false,
+                    false,
+                    true,
+                    Some(10),
+                    true,
+                    TailLatencyPhaseRecorder::new("robot_inbox"),
+                )
+                .expect("unfiltered robot history remains readable");
+                assert!(history.contains("Retained robot history"));
+                assert_eq!(crate::sqlite_message_stats(&db_path).0, 0);
+            },
         );
     }
 
@@ -27248,6 +28145,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.original);
         }
+    }
+
+    #[test]
+    fn robot_outbox_thread_and_message_share_delivery_and_ack_state() {
+        let (_dir, conn) = setup_robot_thread_message_test_db();
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,thread_id,ack_required)
+                VALUES(101,1,1,'Shared','',100,'handoff',1),
+                      (102,1,1,'Mixed','',101,'handoff',1);
+             INSERT INTO message_recipients(message_id,agent_id,kind,ack_ts) VALUES(102,2,'to',102);
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts)
+                VALUES(101,1,'to',100),(102,1,'cc',101);
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,ack_ts)
+                VALUES(101,2,110),(101,3,111),(102,2,112);
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let outbox = build_outbox_entries(&conn, 1, 1, 10, false).unwrap();
+        assert_eq!(
+            (&outbox[0].from[..], &outbox[0].ack_status[..]),
+            ("Bob, cc: project:proj", "partial (1/2)")
+        );
+        assert_eq!(
+            (&outbox[1].from[..], &outbox[1].ack_status[..]),
+            ("project:proj", "done")
+        );
+        let thread = build_thread(&conn, 1, "handoff", None, None, false).unwrap();
+        assert_eq!(thread.messages[0].to, outbox[1].from);
+        assert_eq!(thread.messages[1].ack, outbox[0].ack_status);
+        let message = build_message(&conn, 1, 102).unwrap();
+        assert_eq!(message.to, ["Bob", "cc: project:proj"]);
+        assert_eq!(message.ack_status, "partial (1/2)");
     }
 
     #[test]
@@ -31161,7 +32089,7 @@ mod tests {
 
     #[test]
     fn robot_search_rejects_invalid_windows_before_opening_a_mailbox() {
-        use mcp_agent_mail_db::search_planner::SearchCursor;
+        use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
         for limit in [0, 1001, usize::MAX] {
             assert!(validate_robot_search_window(limit, None).is_err());
         }
@@ -31170,6 +32098,7 @@ mod tests {
             "not-a-cursor",
             "s7ff0000000000000:i1",
             "s7ff8000000000000:i1",
+            "s0000000000000000:i42",
         ] {
             assert!(validate_robot_search_window(20, Some(cursor)).is_err());
         }
@@ -31179,7 +32108,120 @@ mod tests {
                 id: 42,
             }
             .encode();
+            let query = robot_search_query(7, "needle", None, None, None).unwrap();
+            let cursor =
+                MessageSearchCursorScope::live(7, Path::new("storage.sqlite3"), &query, None)
+                    .bind(&cursor);
             assert!(validate_robot_search_window(limit, Some(&cursor)).is_ok());
+        }
+    }
+
+    #[test]
+    fn robot_snapshot_cursor_binds_normalized_request_and_original_source() {
+        use mcp_agent_mail_db::search_planner::{MessageSearchCursorScope, SearchCursor};
+
+        let source = Path::new("/mailbox/storage.sqlite3");
+        let archive = Path::new("/mailbox/archive");
+        let query = robot_search_query(
+            7,
+            "needle",
+            Some("normal,HIGH"),
+            Some("2026-01-01T00:00:00Z"),
+            None,
+        )
+        .unwrap();
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let scope = MessageSearchCursorScope::snapshot(
+            7,
+            "mail-project",
+            source,
+            archive,
+            "archive_snapshot",
+            &query,
+            Some("cc"),
+        );
+        let token = scope.bind(&position);
+        let equivalent = robot_search_query(
+            7,
+            "  needle  ",
+            Some("high,normal,high"),
+            Some("2026-01-01T01:00:00+01:00"),
+            Some(&position),
+        )
+        .unwrap();
+        assert_eq!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "mail-project",
+                source,
+                archive,
+                "archive_snapshot",
+                &equivalent,
+                Some("cc"),
+            )
+            .position(&token),
+            Some(position.as_str()),
+            "recreating a snapshot must retain its original source and request"
+        );
+        for (text, importance, since, kind) in [
+            ("different", "normal,high", "2026-01-01T00:00:00Z", "cc"),
+            ("needle", "high", "2026-01-01T00:00:00Z", "cc"),
+            ("needle", "normal,high", "2026-01-02T00:00:00Z", "cc"),
+            ("needle", "normal,high", "2026-01-01T00:00:00Z", "to"),
+        ] {
+            let changed = robot_search_query(7, text, Some(importance), Some(since), None).unwrap();
+            assert!(
+                MessageSearchCursorScope::snapshot(
+                    7,
+                    "mail-project",
+                    source,
+                    archive,
+                    "archive_snapshot",
+                    &changed,
+                    Some(kind),
+                )
+                .position(&token)
+                .is_none()
+            );
+        }
+        assert!(
+            MessageSearchCursorScope::snapshot(
+                7,
+                "mail-project",
+                Path::new("/other-mailbox/storage.sqlite3"),
+                archive,
+                "archive_snapshot",
+                &query,
+                Some("cc"),
+            )
+            .position(&token)
+            .is_none()
+        );
+        for (project_slug, storage_root, source_kind) in [
+            ("another-project", archive, "archive_snapshot"),
+            (
+                "mail-project",
+                Path::new("/another-archive"),
+                "archive_snapshot",
+            ),
+            ("mail-project", archive, "live_snapshot"),
+            ("mail-project", archive, "staged_family_copy"),
+            ("mail-project", archive, "live_sqlite"),
+        ] {
+            assert!(
+                MessageSearchCursorScope::snapshot(
+                    7,
+                    project_slug,
+                    source,
+                    storage_root,
+                    source_kind,
+                    &query,
+                    Some("cc"),
+                )
+                .position(&token)
+                .is_none(),
+                "a reused numeric ID must not hide a changed project or read authority"
+            );
         }
     }
 

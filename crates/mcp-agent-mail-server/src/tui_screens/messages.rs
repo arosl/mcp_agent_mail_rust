@@ -55,7 +55,8 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SearchDebounce, SelectionState, operator_result, operator_task,
+    operator_tool_context,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -65,9 +66,6 @@ use crate::tui_screens::{
 /// Number of results per page.
 const PAGE_SIZE: usize = 50;
 const MESSAGES_PRESET_SCREEN_ID: &str = "messages";
-
-/// Debounce delay in ticks. Zero means immediate search-as-you-type.
-const DEBOUNCE_TICKS: u8 = 0;
 
 /// Max results to cache.
 const MAX_RESULTS: usize = 1000;
@@ -380,6 +378,10 @@ impl RenderItem for MessageEntry {
 }
 
 impl MessageEntry {
+    fn conversation_key(&self) -> String {
+        mcp_agent_mail_db::queries::canonical_thread_id(self.id, Some(&self.thread_id))
+    }
+
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn render_row(
         &self,
@@ -615,8 +617,9 @@ struct MessageRenderRow<'a> {
 
 #[derive(Clone, Copy)]
 struct MessageDropVisual<'a> {
-    source_thread_id: &'a str,
+    source_project_slug: &'a str,
     hovered_thread_id: Option<&'a str>,
+    hovered_project_slug: Option<&'a str>,
     invalid_hover: bool,
 }
 
@@ -740,6 +743,7 @@ struct ActiveMessageDrag {
     cursor_x: u16,
     cursor_y: u16,
     hovered_thread_id: Option<String>,
+    hovered_project_slug: Option<String>,
     hovered_is_valid: bool,
     invalid_hover: bool,
 }
@@ -1241,8 +1245,8 @@ pub struct MessageBrowserScreen {
     last_search: String,
     /// Preset filter the current `results` were fetched under.
     last_filter: MessageFilter,
-    /// Ticks remaining before executing a search after input changes.
-    debounce_remaining: u8,
+    /// Monotonic deadline for coalescing search input.
+    search_debounce: SearchDebounce,
     /// Whether we need to re-query.
     search_dirty: bool,
     /// Lazy-opened DB connection for message queries.
@@ -1271,8 +1275,6 @@ pub struct MessageBrowserScreen {
     last_local_project: Option<String>,
     /// Reduced-motion mode forces static urgency badges.
     reduced_motion: bool,
-    /// Small animation phase for header/status flourish.
-    ui_phase: u8,
     /// Resizable results/detail layout.
     dock: DockLayout,
     /// Current drag state while resizing dock split.
@@ -1349,7 +1351,7 @@ impl MessageBrowserScreen {
             selected_message_ids: SelectionState::new(),
             last_search: String::new(),
             last_filter: MessageFilter::NONE,
-            debounce_remaining: 0,
+            search_debounce: SearchDebounce::default(),
             search_dirty: true, // Initial load
             db_conn: None,
             mailbox_source: None,
@@ -1363,7 +1365,6 @@ impl MessageBrowserScreen {
             inbox_mode: InboxMode::Global,
             last_local_project: None,
             reduced_motion: reduced_motion_enabled(),
-            ui_phase: 0,
             dock: DockLayout::right_40(),
             dock_drag: DockDragState::Idle,
             message_drag: MessageDragState::Idle,
@@ -2273,7 +2274,7 @@ impl MessageBrowserScreen {
         if changed {
             // Trigger a re-query with the new mode.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -2316,7 +2317,7 @@ impl MessageBrowserScreen {
         let preset = &QUERY_PRESETS[idx];
         self.search_input.set_value(preset.query);
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn preset_names(&self) -> Vec<String> {
@@ -2428,7 +2429,7 @@ impl MessageBrowserScreen {
         }
 
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn apply_named_preset(&mut self, name: &str) -> bool {
@@ -2585,23 +2586,16 @@ impl MessageBrowserScreen {
         (idx < self.results.len()).then_some(idx)
     }
 
-    fn thread_id_for_result_index(&self, idx: usize) -> Option<String> {
-        self.results.get(idx).and_then(|entry| {
-            if entry.thread_id.is_empty() {
-                None
-            } else {
-                Some(entry.thread_id.clone())
-            }
-        })
-    }
-
     fn begin_pending_message_drag_for_result(&mut self, idx: usize, mouse_x: u16, mouse_y: u16) {
         let Some(entry) = self.results.get(idx) else {
             return;
         };
+        if entry.id <= 0 || entry.project_slug.is_empty() {
+            return;
+        }
         self.message_drag = MessageDragState::Pending(PendingMessageDrag {
             message_id: entry.id,
-            source_thread_id: entry.thread_id.clone(),
+            source_thread_id: entry.conversation_key(),
             source_project_slug: entry.project_slug.clone(),
             subject: entry.subject.clone(),
             started_at: Instant::now(),
@@ -2625,6 +2619,7 @@ impl MessageBrowserScreen {
             cursor_x: pending.cursor_x,
             cursor_y: pending.cursor_y,
             hovered_thread_id: None,
+            hovered_project_slug: None,
             hovered_is_valid: false,
             invalid_hover: true,
         });
@@ -2649,19 +2644,22 @@ impl MessageBrowserScreen {
 
     fn update_active_message_drag(&mut self, state: &TuiSharedState, cursor_x: u16, cursor_y: u16) {
         self.promote_pending_message_drag_if_due(state);
-        let hovered_thread_id = if point_in_rect(self.last_results_area.get(), cursor_x, cursor_y) {
+        let hovered = if point_in_rect(self.last_results_area.get(), cursor_x, cursor_y) {
             self.result_index_at_y(cursor_y)
-                .and_then(|idx| self.thread_id_for_result_index(idx))
+                .and_then(|idx| self.results.get(idx))
+                .filter(|entry| entry.id > 0)
+                .map(|entry| (entry.conversation_key(), entry.project_slug.clone()))
         } else {
             None
         };
         if let MessageDragState::Active(active) = &mut self.message_drag {
             active.cursor_x = cursor_x;
             active.cursor_y = cursor_y;
-            active.hovered_thread_id.clone_from(&hovered_thread_id);
-            active.hovered_is_valid = hovered_thread_id
-                .as_deref()
-                .is_some_and(|tid| tid != active.source_thread_id);
+            active.hovered_thread_id = hovered.as_ref().map(|(thread, _)| thread.clone());
+            active.hovered_project_slug = hovered.as_ref().map(|(_, project)| project.clone());
+            active.hovered_is_valid = hovered.as_ref().is_some_and(|(_, project)| {
+                !project.is_empty() && project == &active.source_project_slug
+            });
             active.invalid_hover = !active.hovered_is_valid;
             self.publish_active_drag_snapshot(state);
         }
@@ -2678,19 +2676,21 @@ impl MessageBrowserScreen {
                 active.hovered_thread_id.as_deref().map_or_else(
                     || Cmd::None,
                     |target_thread_id| {
-                        if !target_thread_id.is_empty()
-                            && target_thread_id != active.source_thread_id
-                        {
-                            let op = format!(
-                                "rethread_message:{}:{target_thread_id}",
-                                active.message_id
-                            );
-                            Cmd::msg(MailScreenMsg::ActionExecute(
-                                op,
-                                active.source_thread_id.clone(),
-                            ))
-                        } else {
+                        if target_thread_id.is_empty() {
                             Cmd::None
+                        } else {
+                            Cmd::msg(MailScreenMsg::RethreadMessage(
+                                mcp_agent_mail_db::sync::MessageThreadMove {
+                                    message_id: active.message_id,
+                                    source_project_slug: active.source_project_slug.clone(),
+                                    source_thread_id: active.source_thread_id.clone(),
+                                    target_project_slug: active
+                                        .hovered_project_slug
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    target_thread_id: target_thread_id.to_string(),
+                                },
+                            ))
                         }
                     },
                 )
@@ -2749,13 +2749,13 @@ impl MessageBrowserScreen {
         let Some(entry) = self.selected_result_entry() else {
             return;
         };
-        if entry.thread_id.is_empty() {
+        if entry.id <= 0 || entry.project_slug.is_empty() {
             return;
         }
         state.set_keyboard_move_snapshot(Some(KeyboardMoveSnapshot {
             message_id: entry.id,
             subject: entry.subject.clone(),
-            source_thread_id: entry.thread_id.clone(),
+            source_thread_id: entry.conversation_key(),
             source_project_slug: entry.project_slug.clone(),
         }));
     }
@@ -2767,20 +2767,24 @@ impl MessageBrowserScreen {
         let Some(marker) = state.keyboard_move_snapshot() else {
             return Cmd::None;
         };
-        let Some(target_thread_id) = self
-            .selected_result_entry()
-            .map(|entry| entry.thread_id.as_str())
-            .filter(|thread_id| !thread_id.is_empty())
-        else {
+        let Some(target) = self.selected_result_entry().filter(|entry| entry.id > 0) else {
             return Cmd::None;
         };
-        if target_thread_id == marker.source_thread_id {
+        let target_thread_id = target.conversation_key();
+        if target.project_slug.is_empty() || target.project_slug != marker.source_project_slug {
             return Cmd::None;
         }
 
-        let op = format!("rethread_message:{}:{target_thread_id}", marker.message_id);
         state.clear_keyboard_move_snapshot();
-        Cmd::msg(MailScreenMsg::ActionExecute(op, marker.source_thread_id))
+        Cmd::msg(MailScreenMsg::RethreadMessage(
+            mcp_agent_mail_db::sync::MessageThreadMove {
+                message_id: marker.message_id,
+                source_project_slug: marker.source_project_slug,
+                source_thread_id: marker.source_thread_id,
+                target_project_slug: target.project_slug.clone(),
+                target_thread_id,
+            },
+        ))
     }
 
     const fn detail_visible(&self) -> bool {
@@ -3526,7 +3530,7 @@ impl MailScreen for MessageBrowserScreen {
                     KeyCode::Enter => {
                         // Execute search immediately and switch to results
                         self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.search_debounce.clear();
                         self.focus = Focus::ResultList;
                         self.search_input.set_focused(false);
                         return Cmd::None;
@@ -3541,7 +3545,7 @@ impl MailScreen for MessageBrowserScreen {
                         self.search_input.handle_event(event);
                         if self.search_input.value() != before {
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                         return Cmd::None;
                     }
@@ -3593,7 +3597,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('s') if !key.modifiers.contains(Modifiers::CTRL) => {
                             self.show_system_messages = !self.show_system_messages;
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             return Cmd::None;
                         }
                         // Page navigation
@@ -3695,7 +3699,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('X') => {
                             self.search_input.clear();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             self.preset_index = 0;
                         }
                         _ => {}
@@ -3709,41 +3713,40 @@ impl MailScreen for MessageBrowserScreen {
 
     fn tick(&mut self, tick_count: u64, state: &TuiSharedState) {
         self.update_urgent_pulse(tick_count);
-        self.ui_phase = (tick_count % 16) as u8;
         self.promote_pending_message_drag_if_due(state);
         // Debounce search execution
-        if self.search_dirty {
-            if self.debounce_remaining > 0 {
-                self.debounce_remaining -= 1;
-            } else {
-                self.execute_search(state);
-            }
+        if self.search_dirty && self.search_debounce.is_ready() {
+            self.execute_search(state);
         }
 
-        if self.search_method == SearchMethod::Live {
+        if !self.search_dirty && self.search_method == SearchMethod::Live {
             let should_retry_db = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_retry_db {
                 self.db_conn_attempted = false;
                 self.search_dirty = true;
-                self.debounce_remaining = 0;
+                self.search_debounce.clear();
             }
         }
 
         // Periodic refresh for empty-query mode (every 5 seconds),
         // but only when underlying data has actually changed.
-        if self.search_input.value().is_empty() {
+        if !self.search_dirty && self.search_input.value().is_empty() {
             let should_refresh = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_refresh {
                 let current_gen = state.data_generation();
                 let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
                 if dirty.any() {
                     self.search_dirty = true;
-                    self.debounce_remaining = 0;
+                    self.search_debounce.clear();
                 }
                 self.last_data_gen = current_gen;
             }
         }
         self.sync_focused_event();
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.search_dirty && self.search_debounce.prefers_fast_tick()
     }
 
     fn handle_action(&mut self, operation: &str, _context: &str) -> Cmd<MailScreenMsg> {
@@ -3766,13 +3769,19 @@ impl MailScreen for MessageBrowserScreen {
         operation: &str,
         result: &Result<OperatorTaskResult, String>,
     ) {
+        if operation.starts_with("rethread_message:") {
+            // A publication error can follow a committed database move.
+            self.search_dirty = true;
+            self.search_debounce.clear();
+            return;
+        }
         if let Some((kind @ ("compose" | "quick_reply"), request_id)) = operation.split_once(':')
             && let Ok(request_id) = request_id.parse::<u64>()
         {
             // A failed send can still have committed mailbox state. Refresh
             // results on either outcome, even if its original form was closed.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
             if kind == "compose" {
                 let Some(form) = self.compose_form.as_mut().filter(|form| {
                     form.pending
@@ -3815,7 +3824,7 @@ impl MailScreen for MessageBrowserScreen {
             // A failed later recipient does not undo earlier writes. Refresh
             // on either outcome, including when this screen is inactive.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -3938,7 +3947,7 @@ impl MailScreen for MessageBrowserScreen {
                 self.hidden_system_count
             );
         }
-        let telemetry = runtime_telemetry_line(state, self.ui_phase);
+        let telemetry = runtime_telemetry_line(state);
         render_search_bar(
             frame,
             search_area,
@@ -3949,8 +3958,6 @@ impl MailScreen for MessageBrowserScreen {
             preset_label,
             &mode_label,
             &layout_label,
-            self.ui_phase,
-            MESSAGE_URGENT_PULSE_ON.load(Ordering::Relaxed),
             &telemetry,
         );
 
@@ -4031,8 +4038,9 @@ impl MailScreen for MessageBrowserScreen {
         let results_focused = matches!(self.focus, Focus::ResultList);
         let drop_visual = match &self.message_drag {
             MessageDragState::Active(active) => Some(MessageDropVisual {
-                source_thread_id: active.source_thread_id.as_str(),
+                source_project_slug: active.source_project_slug.as_str(),
                 hovered_thread_id: active.hovered_thread_id.as_deref(),
+                hovered_project_slug: active.hovered_project_slug.as_deref(),
                 invalid_hover: active.invalid_hover,
             }),
             _ => None,
@@ -5047,15 +5055,12 @@ fn render_search_bar(
     preset_label: &str,
     mode_label: &str,
     layout_label: &str,
-    ui_phase: u8,
-    pulse_on: bool,
     telemetry: &str,
 ) {
-    let spinner = spinner_glyph(ui_phase);
     let mut title = if focused {
-        format!("{spinner} Search ({total_results} results) [EDITING]")
+        format!("Search ({total_results} results) [EDITING]")
     } else {
-        format!("{spinner} Search ({total_results} results)")
+        format!("Search ({total_results} results)")
     };
     // Append search method for explainability
     if !method_label.is_empty() {
@@ -5108,13 +5113,9 @@ fn render_search_bar(
         let input_area = Rect::new(content_inner.x, content_inner.y, content_inner.width, 1);
         input.render(input_area, frame);
         if content_inner.height > 1 {
-            let pulse = if pulse_on { "\u{25cf}" } else { "\u{25cb}" };
-            let meter = pulse_meter(ui_phase, 10);
-            let hint = format!(
-                "{pulse} {meter}  Mouse: click/select, wheel preset/scroll, drag split border   Ops: / j k J(toggle tree) K"
-            );
+            let hint = "Mouse: click/select, wheel preset/scroll, drag split border   Ops: / j k J(toggle tree) K";
             let hint_area = Rect::new(content_inner.x, content_inner.y + 1, content_inner.width, 1);
-            Paragraph::new(truncate_str(&hint, content_inner.width as usize))
+            Paragraph::new(truncate_str(hint, content_inner.width as usize))
                 .style(crate::tui_theme::text_hint(&tp))
                 .render(hint_area, frame);
         }
@@ -5151,10 +5152,8 @@ fn render_results_list(
         format!("Results ({})", results.len())
     };
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let hovered_valid_drop = drop_visual.is_some_and(|drag| {
-        drag.hovered_thread_id
-            .is_some_and(|tid| tid != drag.source_thread_id)
-    });
+    let hovered_valid_drop =
+        drop_visual.is_some_and(|drag| !drag.invalid_hover && drag.hovered_thread_id.is_some());
     let border_color = if drop_visual.is_some_and(|drag| drag.invalid_hover) {
         tp.severity_warn
     } else if hovered_valid_drop {
@@ -5197,9 +5196,12 @@ fn render_results_list(
             entry,
             shimmer_progress: shimmer_progresses[idx],
             drop_zone: drop_visual.map_or(MessageDropZoneState::None, |drag| {
-                let thread_id = (!entry.thread_id.is_empty()).then_some(entry.thread_id.as_str());
-                let hovered_here = drag.hovered_thread_id == thread_id;
-                let valid = thread_id.is_some_and(|tid| tid != drag.source_thread_id);
+                let thread_id = entry.conversation_key();
+                let hovered_here = drag.hovered_thread_id == Some(thread_id.as_str())
+                    && drag.hovered_project_slug == Some(entry.project_slug.as_str());
+                let valid = entry.id > 0
+                    && !entry.project_slug.is_empty()
+                    && entry.project_slug == drag.source_project_slug;
                 if hovered_here {
                     if valid {
                         MessageDropZoneState::HoveredValid
@@ -6471,43 +6473,19 @@ fn render_quick_reply_modal(frame: &mut Frame<'_>, area: Rect, form: &QuickReply
         .render(Rect::new(inner.x, footer_y, inner.width, 1), frame);
 }
 
-const fn spinner_glyph(phase: u8) -> &'static str {
-    match phase % 8 {
-        0 | 4 => "\u{25d0}",
-        1 | 5 => "\u{25d3}",
-        2 | 6 => "\u{25d1}",
-        _ => "\u{25d2}",
-    }
-}
-
-fn pulse_meter(phase: u8, width: usize) -> String {
-    const BARS: [char; 8] = [
-        '\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}',
-        '\u{2588}',
-    ];
-    let w = width.max(4);
-    let mut out = String::with_capacity(w);
-    for idx in 0..w {
-        let pos = (usize::from(phase) + idx) % BARS.len();
-        out.push(BARS[pos]);
-    }
-    out
-}
-
-fn runtime_telemetry_line(state: &TuiSharedState, ui_phase: u8) -> String {
+fn runtime_telemetry_line(state: &TuiSharedState) -> String {
     let counters = state.request_counters();
     // Server faults only (5xx), matching the dashboard "Error %" tile.
     let err = counters.status_5xx;
     let spark_raw = state.sparkline_snapshot();
     let spark = crate::tui_screens::dashboard::render_sparkline(&spark_raw, 12);
-    let meter = pulse_meter(ui_phase, 6);
     let sparkline = if spark.is_empty() {
         "......".to_string()
     } else {
         spark
     };
     format!(
-        "{meter} req:{} ok:{} err:{} avg:{}ms spark:{}",
+        "req:{} ok:{} err:{} avg:{}ms spark:{}",
         counters.total,
         counters.status_2xx,
         err,
@@ -7018,16 +6996,17 @@ first body
             "compose sender should be created in the live configured db, not only the archive snapshot"
         );
 
-        let profile_path = storage_root
-            .join("projects")
-            .join("ahead-project")
-            .join("agents")
-            .join(COMPOSE_SENDER_NAME)
-            .join("profile.json");
-        assert!(
-            profile_path.exists(),
-            "compose sender profile should be mirrored into the archive"
-        );
+        mcp_agent_mail_storage::flush_async_commits();
+        let relative = Path::new("projects/ahead-project/agents/HumanOverseer/profile.json");
+        let bytes = std::fs::read(storage_root.join(relative)).expect("mirrored profile");
+        let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(profile["name"], COMPOSE_SENDER_NAME);
+        assert_eq!(profile["program"], "am-tui");
+        assert!(profile.get("registration_token").is_none());
+        let repo = git2::Repository::open(&storage_root).expect("restored archive repository");
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        let oid = head.get_path(relative).expect("committed profile").id();
+        assert_eq!(repo.find_blob(oid).unwrap().content(), bytes);
     }
 
     #[test]
@@ -7069,6 +7048,7 @@ first body
         )
         .expect("ensure compose sender");
 
+        mcp_agent_mail_storage::flush_async_commits();
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
             .query_sync(
@@ -8189,18 +8169,21 @@ first body
         let cmd = screen.update(&up, &state);
 
         match cmd {
-            Cmd::Msg(MailScreenMsg::ActionExecute(op, ctx)) => {
-                assert_eq!(op, "rethread_message:10:thread-b");
-                assert_eq!(ctx, "thread-a");
+            Cmd::Msg(MailScreenMsg::RethreadMessage(request)) => {
+                assert_eq!(request.message_id, 10);
+                assert_eq!(request.source_thread_id, "thread-a");
+                assert_eq!(request.target_thread_id, "thread-b");
+                assert_eq!(request.source_project_slug, "proj");
+                assert_eq!(request.target_project_slug, "proj");
             }
-            _ => panic!("expected ActionExecute command"),
+            _ => panic!("expected scoped rethread command"),
         }
         assert!(state.message_drag_snapshot().is_none());
         assert!(matches!(screen.message_drag, MessageDragState::Idle));
     }
 
     #[test]
-    fn mouse_drop_on_same_thread_is_noop() {
+    fn mouse_drop_on_same_thread_dispatches_idempotent_publication_retry() {
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
@@ -8220,7 +8203,10 @@ first body
         let _ = screen.update(&drag, &state);
         let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 5);
         let cmd = screen.update(&up, &state);
-        assert!(matches!(cmd, Cmd::None));
+        assert!(
+            matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
+            if request.message_id == 10 && request.source_thread_id == request.target_thread_id)
+        );
         assert!(state.message_drag_snapshot().is_none());
         assert!(matches!(screen.message_drag, MessageDragState::Idle));
     }
@@ -8295,17 +8281,20 @@ first body
 
         let cmd = screen.update(&ctrl_key(KeyCode::Char('v')), &state);
         match cmd {
-            Cmd::Msg(MailScreenMsg::ActionExecute(op, ctx)) => {
-                assert_eq!(op, "rethread_message:10:thread-b");
-                assert_eq!(ctx, "thread-a");
+            Cmd::Msg(MailScreenMsg::RethreadMessage(request)) => {
+                assert_eq!(request.message_id, 10);
+                assert_eq!(request.source_thread_id, "thread-a");
+                assert_eq!(request.target_thread_id, "thread-b");
+                assert_eq!(request.source_project_slug, "proj");
+                assert_eq!(request.target_project_slug, "proj");
             }
-            _ => panic!("expected ActionExecute command"),
+            _ => panic!("expected scoped rethread command"),
         }
         assert!(state.keyboard_move_snapshot().is_none());
     }
 
     #[test]
-    fn ctrl_v_same_thread_is_noop_and_preserves_marker() {
+    fn ctrl_v_same_thread_dispatches_idempotent_publication_retry() {
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
@@ -8319,12 +8308,79 @@ first body
         }));
 
         let cmd = screen.update(&ctrl_key(KeyCode::Char('v')), &state);
-        assert!(matches!(cmd, Cmd::None));
-        let marker = state
-            .keyboard_move_snapshot()
-            .expect("keyboard move marker should remain");
-        assert_eq!(marker.message_id, 10);
-        assert_eq!(marker.source_thread_id, "thread-a");
+        assert!(
+            matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
+            if request.message_id == 10 && request.source_thread_id == request.target_thread_id)
+        );
+        assert!(state.keyboard_move_snapshot().is_none());
+    }
+
+    #[test]
+    fn ctrl_v_other_project_is_noop_and_preserves_marker() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        let mut target = test_message_entry(11, "thread-b", "Subject B");
+        target.project_slug = "other-project".to_string();
+        screen.results = vec![target];
+        state.set_keyboard_move_snapshot(Some(KeyboardMoveSnapshot {
+            message_id: 10,
+            subject: "Subject A".to_string(),
+            source_thread_id: "thread-a".to_string(),
+            source_project_slug: "proj".to_string(),
+        }));
+        assert!(matches!(
+            screen.update(&ctrl_key(KeyCode::Char('v')), &state),
+            Cmd::None
+        ));
+        assert_eq!(state.keyboard_move_snapshot().unwrap().message_id, 10);
+    }
+
+    #[test]
+    fn keyboard_move_uses_canonical_root_and_preserves_exact_destination_key() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        screen.results = vec![
+            test_message_entry(10, "", "Standalone message"),
+            test_message_entry(11, "  target:007  ", "Destination"),
+        ];
+        screen.update(&ctrl_key(KeyCode::Char('x')), &state);
+        assert_eq!(
+            state.keyboard_move_snapshot().unwrap().source_thread_id,
+            "10"
+        );
+        screen.cursor = 1;
+        let Cmd::Msg(MailScreenMsg::RethreadMessage(request)) =
+            screen.update(&ctrl_key(KeyCode::Char('v')), &state)
+        else {
+            panic!("standalone messages must be movable");
+        };
+        assert_eq!(request.source_thread_id, "10");
+        assert_eq!(request.target_thread_id, "  target:007  ");
+    }
+
+    #[test]
+    fn mouse_drop_other_project_is_invalid_even_with_different_thread_key() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.search_dirty = false;
+        let mut target = test_message_entry(11, "thread-b", "Subject B");
+        target.project_slug = "other-project".to_string();
+        screen.results = vec![test_message_entry(10, "thread-a", "Subject A"), target];
+        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.begin_pending_message_drag_for_result(0, 2, 5);
+        if let MessageDragState::Pending(pending) = &mut screen.message_drag {
+            pending.started_at = Instant::now()
+                .checked_sub(MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1))
+                .unwrap();
+        }
+        screen.update_active_message_drag(&state, 2, 6);
+        let snapshot = state.message_drag_snapshot().unwrap();
+        assert!(snapshot.invalid_hover);
+        assert!(!snapshot.hovered_is_valid);
+        assert!(matches!(screen.finish_message_drag(&state), Cmd::None));
+        assert!(state.message_drag_snapshot().is_none());
     }
 
     #[test]
@@ -8568,8 +8624,6 @@ first body
             "",
             "", // mode_label
             "",
-            0,
-            false,
             "",
         );
     }
@@ -8945,7 +8999,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.focus = Focus::SearchBar;
         screen.search_input.set_focused(true);
-        screen.debounce_remaining = 5;
+        screen.search_debounce.defer_for(Duration::from_secs(5));
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
 
         let enter = Event::Key(ftui::KeyEvent::new(KeyCode::Enter));
@@ -8953,7 +9007,70 @@ first body
 
         assert!(matches!(screen.focus, Focus::ResultList));
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
+    }
+
+    #[test]
+    fn typed_message_search_coalesces_input_and_returns_to_idle_after_results() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        assert!(state.push_event(MailEvent::message_received(
+            101,
+            "BlueLake",
+            vec!["RedFox".to_string()],
+            "needle in the inbox",
+            "thread-1",
+            "project",
+            "body",
+        )));
+        let mut screen = MessageBrowserScreen::new();
+        screen.focus = Focus::SearchBar;
+        screen.search_input.set_focused(true);
+        screen.search_dirty = false;
+        // Exercise the actual live-event search, with no database admission.
+        screen.db_conn_attempted = true;
+        assert!(!screen.prefers_fast_tick(&state));
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('n'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
+        screen.tick(100_000, &state);
+        assert!(screen.results.is_empty());
+        assert_eq!(screen.last_search, "");
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('e'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now());
+        screen.tick(100_001, &state);
+        assert_eq!(screen.last_search, "ne");
+        assert_eq!(screen.results.len(), 1);
+        assert_eq!(screen.results[0].id, 101);
+        assert!(!screen.search_dirty);
+        assert!(!screen.prefers_fast_tick(&state));
+        let generation = screen.results_generation;
+        screen.tick(100_002, &state);
+        assert_eq!(screen.results_generation, generation);
+    }
+
+    #[test]
+    fn background_message_refresh_preserves_pending_input_deadline() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (query, method) in [("needle", SearchMethod::Live), ("", SearchMethod::None)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_input.set_value(query);
+            screen.search_method = method;
+            screen.search_dirty = true;
+            screen.db_conn_attempted = true;
+            screen.last_refresh = None;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            screen.search_debounce.deadline = Some(deadline);
+
+            screen.tick(1, &state);
+
+            assert!(screen.search_dirty);
+            assert!(screen.db_conn_attempted);
+            assert_eq!(screen.search_debounce.deadline, Some(deadline));
+            assert!(screen.results.is_empty());
+        }
     }
 
     // ── Deep-link routing ───────────────────────────────────────────
@@ -9582,6 +9699,71 @@ first body
         .unwrap()
     }
 
+    fn assert_no_compose_sender(conn: &DbConn) {
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM agents WHERE name = ? COLLATE NOCASE",
+                &[Value::Text(COMPOSE_SENDER_NAME.to_string())],
+            )
+            .unwrap();
+        assert!(rows.is_empty(), "failed publication left an active sender");
+    }
+
+    #[test]
+    fn ensure_compose_sender_refuses_invalid_git_metadata_before_insert() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let git = config.storage_root.join(".git");
+        std::fs::write(&git, b"invalid metadata\n").unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("prepare compose sender archive"), "{error}");
+        assert_eq!(std::fs::read(git).unwrap(), b"invalid metadata\n");
+        assert_no_compose_sender(&conn);
+    }
+
+    #[test]
+    fn ensure_compose_sender_cannot_bypass_archived_deregistration_on_retry() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let repo = git2::Repository::init(&config.storage_root).unwrap();
+        let relative = Path::new("projects/proj/agents/HumanOverseer/profile.json");
+        let bytes = br#"{"name":"HumanOverseer","deregistered_at":"2026-01-01T00:00:00Z"}"#;
+        commit_compose_profile_fixture(&repo, relative, bytes);
+        for _ in 0..2 {
+            let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+            assert!(error.contains("permanent deregistration"), "{error}");
+            assert_no_compose_sender(&conn);
+            assert_eq!(
+                std::fs::read(config.storage_root.join(relative)).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_compose_sender_rolls_back_busy_publication_and_retries_cleanly() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let archive = mcp_agent_mail_storage::ensure_archive(&config, "proj").unwrap();
+        let mut lock = mcp_agent_mail_storage::FileLock::new(archive.lock_path);
+        lock.acquire().unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("Cannot publish compose sender"), "{error}");
+        assert_no_compose_sender(&conn);
+        lock.release().unwrap();
+        MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap();
+        mcp_agent_mail_storage::flush_async_commits();
+        assert!(
+            archive
+                .root
+                .join("agents/HumanOverseer/profile.json")
+                .is_file()
+        );
+        assert_eq!(
+            conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn compose_sender_heartbeat_preserves_committed_profile_and_refuses_inactive_identity() {
         let (_dir, config, conn) = compose_lifecycle_fixture();
@@ -9939,7 +10121,7 @@ first body
         assert_eq!(screen.preset_index, 4);
         assert_eq!(screen.search_input.value(), "error");
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
     }
 
     #[test]
@@ -10113,7 +10295,7 @@ first body
         assert_eq!(screen.search_input.value(), "urgent ack");
         assert_eq!(screen.preset_index, 3);
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         match &screen.inbox_mode {
             InboxMode::Local(project) => assert_eq!(project, "proj-alpha"),
             InboxMode::Global => panic!("expected local mode from preset"),
@@ -10335,8 +10517,6 @@ first body
             "Urgent",
             "", // mode_label
             "Right 40%",
-            3,
-            true,
             "req:1 ok:1 err:0 avg:1ms spark:......",
         );
     }
@@ -10356,8 +10536,6 @@ first body
             "",
             "",
             "",
-            0,
-            false,
             "",
         );
     }
@@ -10774,7 +10952,7 @@ first body
         screen.tick(1, &state);
 
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         assert!(!screen.db_conn_attempted);
     }
 

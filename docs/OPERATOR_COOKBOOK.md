@@ -14,6 +14,97 @@ background and TUI-specific troubleshooting.
 > Use targeted messaging only. `am mail send` requires explicit `--to`
 > recipients; broadcast messaging is intentionally unsupported.
 
+### Check the connected build before registering
+
+Treat credentials as private even when both executables say 0.3.41.
+After MCP initialization, request `tools/list` and follow each `nextCursor`.
+Inspect the entry for the exact operation you intend to call.
+
+| Intended action | Check before sending any credentials or registering |
+|---|---|
+| Register or update an agent | Inspect `register_agent` → `inputSchema.properties` for `return_registration_token`. Only request suppression if advertised. |
+| Allocate a new identity | Check `create_agent_identity` independently. It cannot update an existing agent. |
+| Start a session or prepare a thread | Check `macro_start_session` or `macro_prepare_thread` directly. The omission marker lives under `agent`. |
+| Rotate or revoke a token | Look up `rotate_agent_token` and `revoke_agent_token` separately. Both require the current credential. Use a private channel. |
+
+Require a boolean option that accepts `false` for the exact operation.
+When available, send `return_registration_token: false`. Before displaying
+anything, verify that `registration_token_returned` is false and the result
+contains no `registration_token`. Allowlist the fields you display. A successful
+call can silently ignore an unknown option. If the option is absent, use a
+trusted private response channel or decline the call. Disable raw RPC logging.
+Check `am agents register --help`, `am agents create --help`,
+`am macros start-session --help` and `am macros prepare-thread --help`
+separately for `--show-token` before relying on private output defaults.
+
+Probe `resource://agents/<project-slug>?unread=false&format=json` on a populated
+roster. A server returning `unread_count` ignored the option. Check
+`am inbox-events --help` for `--timeout-seconds` before using it and persist
+`next_cursor` only after processing the page. The signed Linux x86-64 GNU
+v0.3.41 release ignored `unread=false` and lacked the timeout flag.
+
+Run these checks from the repository against a trusted pair on your PATH.
+Each command creates isolated synthetic mailboxes and keeps its raw responses
+private. The reports identify the executable by SHA-256. To test a particular
+artifact, set `AM_EXPECT_BINARY_SHA256` to the verified digest of that
+executable for its invocation. An unsupported operation fails the check.
+
+```bash
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v mcp-agent-mail)"
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v mcp-agent-mail)" serve
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v am)" serve-stdio
+```
+
+### Verify notification privacy and background work
+
+On Linux, run the following against the same trusted CLI build. Each run
+uses private SQLite and Git stores. The HTTP run binds an authenticated
+loopback listener and shuts it down through its own terminal.
+
+```bash
+AM_EXPECT_BINARY_SHA256="$am_sha256" python3 -B scripts/check_stdio_mailbox.py --signals "$(command -v am)" serve-stdio
+AM_EXPECT_BINARY_SHA256="$am_sha256" python3 -B scripts/check_stdio_mailbox.py --signals "$(command -v am)" serve-http
+```
+
+The first five cases check default-off notifications, optional metadata,
+debounce and a change of settings on restart. Only To and CC may appear
+in public receipts and signal files. Previewing an inbox or reading a
+limited page must leave its signal intact. A complete drain clears that
+agent's signal without erasing earlier delivery receipts. The existing
+`--full` transport checks also run the debounce and receipt privacy case.
+
+The worker case enables the ACK scanner, metrics emitter and reservation
+cleanup in private child processes. These workers default to off on both
+transports. The probe checks thread counts, actual overdue grants,
+conflicting leases, persisted send counts and restart behavior. For stdio,
+the escalation case checks quota warnings and uses recorded ACK cutoffs
+to verify two complete scans before release and another after recovery.
+The HTTP console suppresses tracing, so that case checks persisted effects
+only. The final case stages a synthetic pending ACK and omits lease files from a private
+copy. It waits through the 30-second grant grace period for idle repair
+with destructive retention disabled and ATC in shadow mode. Inspect each
+JSON line's `status` and `reason`. Any failed case returns a nonzero exit.
+
+### Preserve a recoverable mailbox
+
+Use a consistent SQLite snapshot of the database resolved from `DATABASE_URL`
+and keep the whole archive, including the shared `$STORAGE_ROOT/.git/`.
+A project directory alone omits the history shared with other projects.
+After pending writes have drained, record the Git commit and inspect its tree.
+
+```bash
+# Set STORAGE_ROOT to the archive you intend to inspect.
+git -C "${STORAGE_ROOT:?set the archive path}" rev-parse --show-toplevel
+git -C "$STORAGE_ROOT" rev-parse HEAD
+git -C "$STORAGE_ROOT" ls-tree --name-only HEAD:projects
+```
+
+Check that the first result is the intended root. Compare the committed
+message IDs against the snapshot. Git can lag successful deliveries, and the
+database can live outside this directory. An exact retry against the original
+database can reuse a retained idempotency receipt. An archive-only reconstruction
+does not recover those receipts. Inspect deliveries and leases before resending.
+
 ## 1. Bootstrap a local checkout and inspect setup [read-only]
 
 **Goal:** See what `am setup` would configure before writing any local config.
@@ -88,6 +179,32 @@ backup rotation, individual probes and archive preflight; `duration_us` records
 elapsed work. A finish event means the call returned; use the probe report to
 determine success. A start with no finish identifies an interrupted or still
 running phase. Work deferred during listener handoff has no phase events.
+
+With the TUI enabled, HTTP discovery can succeed while the database is still
+starting. If the first `fetch_inbox` fails, inspect `error.data.error` in the
+JSON-RPC response. A recoverable `RESOURCE_BUSY` with
+`data.reason = "database_initializing"` means the request stopped before
+opening the mailbox. Retry the read with a short backoff within the client's
+deadline. Keep the last known inbox until a read succeeds. An empty inbox
+and a failed read have different meanings.
+
+For `DATABASE_POOL_EXHAUSTED`, check `error_detail` before changing the pool
+size. The phrase `connection setup started after` means a slot was available.
+The first duration measures the wait before setup. Later durations cover
+completed stages such as file initialization or the in-memory schema. If
+setup consumed most of the deadline, inspect startup logs and run
+`am doctor health` against the same mailbox.
+
+If a live CLI operation holds a mailbox activity lock, server startup waits
+for its release. The `startup_mailbox_activity_lock_waiting` log names the
+startup phase, elapsed wait, and available owner details. A systemd
+`Type=notify` service remains activating: periodic `STATUS` and timeout
+extensions keep the wait alive without advertising readiness. Startup resumes
+when the lock is available; `SIGINT` and `SIGTERM` still stop a standalone
+server that is waiting. Inspect a prolonged wait with the read-only
+`am doctor locks --json`; do not remove lock files. Invalid lock paths and
+filesystem permission failures still fail startup. Skipping the integrity
+probe does not bypass the runtime mailbox ownership locks.
 
 For a slow boot-time integrity probe, `INTEGRITY_CHECK_ON_STARTUP=false` skips
 only that startup probe. The background guard remains enabled and starts its
@@ -204,6 +321,10 @@ the WAL.
 
 **Goal:** Create or refresh an explicit agent identity for a project.
 
+Before running the example, [check the installed CLI](#check-the-connected-build-before-registering).
+If you cannot confirm that it suppresses tokens, run only in a trusted private
+terminal with logging disabled or stop. Re-registration can rotate a credential.
+
 ```bash
 PROJECT=/abs/path/project
 AGENT=BlueLake
@@ -307,10 +428,15 @@ AGENT=BlueLake
 am robot status --project "$PROJECT" --agent "$AGENT" --format toon
 am robot inbox --project "$PROJECT" --agent "$AGENT" --urgent --format toon
 am robot inbox --project "$PROJECT" --agent "$AGENT" --ack-overdue --format toon
+am list-acks --project "$PROJECT" --agent "$AGENT" --limit 20
 ```
 
 **Expected output:** A compact status summary, then the urgent inbox, then a
-focused list of ack-overdue items. (`--format md` is only accepted by
+focused list of ack-overdue items. `am list-acks` then shows both `pending` and
+`acked` acknowledgement-required messages across direct deliveries and the
+project's shared mailbox, newest first. Reading a message leaves it pending
+until that agent acknowledges it. The limit applies to acknowledgement-required
+messages; ordinary mail cannot displace them. (`--format md` is only accepted by
 `am robot thread` and `am robot message`.)
 
 **Troubleshooting:** If the inbox comes back empty unexpectedly, confirm the
@@ -338,6 +464,67 @@ thread transcript, and then a deep view of the selected message.
 **Troubleshooting:** If `MESSAGE_ID` is wrong, rerun the thread view first and
 pick a valid message ID from the recent messages. If the bead has no thread yet,
 search by subject text instead of the bead ID.
+
+### Search messages and continue a result page
+
+Portable release binaries default to `lexical`, which searches the local Tantivy
+index. Use `AM_SEARCH_ENGINE` to select the server default and
+`AM_SEARCH_ENGINE_FOR_SEARCH_MESSAGES` to override the MCP message-search tool.
+The old `legacy` and `fts5` settings select lexical search. Semantic retrieval
+requires a build with `hybrid` and `AM_SEARCH_SEMANTIC_ENABLED=true`. With the
+switch off, `semantic`, `hybrid`, and `auto` use lexical search. In a portable
+build with the switch on, `hybrid` and `auto` have only lexical candidates, and
+an eligible `semantic` request returns `DATABASE_ERROR` with the detail
+`semantic search unavailable: build without hybrid feature`.
+
+Set `project_key` on `search_messages`. Lexical text supports quoted phrases
+such as `"build plan"`, prefixes such as `migrat*`, and Boolean operators such
+as `deployment AND NOT checklist`. Use explicit parameters for `sender`,
+`thread_id`, comma-separated `importance`, inclusive dates, and
+`recipient_kind` (`to`, `cc`, or `bcc`). The `bcc` filter never exposes BCC
+identities. Invalid filters such as an unrecognized importance return an
+`INVALID_ARGUMENT` tool error.
+
+The default relevance order uses the selected backend. `ranking="recency"`,
+filter-only search, and filters the index cannot enforce before truncation
+use the deterministic SQL planner. A literally blank MCP query returns an
+empty result. Searchable relevance queries surface index errors instead of
+silently retrying on SQLite FTS5. Use `explain=true` and read `explain.method`,
+`normalized_query`, and `facets_applied` to see the executed route and filters.
+The `used_like_fallback` flag describes the SQL planner; the explicit shadow
+route reports `shadow_v3` with that flag false even though it scans with `LIKE`.
+
+MCP `limit` defaults to 20 and caps at 1,000. Without a cursor, `offset` plus
+the effective limit may total at most 5,000. Pass the returned `next_cursor`
+to continue, keeping the project, query, ranking, filters, and read route fixed.
+A cursor overrides `offset`. Keep paging when an empty recipient-kind page
+carries a cursor and partial-page diagnostics. `am robot search` marks the live
+route with `served_by: "server"`. If it switches to a private snapshot, start
+from page one. The corpus can change between reads on either route.
+
+Pass the entire cursor back unchanged. Current builds check the saved position,
+mailbox, project, query, filters, ranking and read route. Product searches also
+check which projects are linked. If a project joins between pages, one of its
+messages could sort before the saved position. Restart without `cursor` to
+include those results. You can change the page size.
+
+MCP reports `INVALID_ARGUMENT` with `data.field` set to `cursor` for malformed
+or mismatched cursors. For `am robot search`, omit `--cursor` to restart.
+After an upgrade, discard old cursors. If the running server lacks scoped
+pagination, robot search starts on a private snapshot and refuses to resume
+an old live cursor.
+
+In v0.3.41, robot search rejects malformed cursors before opening a mailbox.
+MCP can treat malformed cursors as absent and can accept a cursor from a
+different project while only returning rows from the requested project. Start
+again from page one if you lose the original query or cursor. The deprecated
+`AM_SEARCH_ENGINE=shadow` route uses up to five distinct positive keywords and
+rejects more than five distinct exclusions. Its keyword continuation can skip
+matches in v0.3.41 (`br-kp1in.107`), and robot search refuses live shadow hits
+without relevance scores. Use the lexical route for routine pagination.
+
+See the [Search V3 quality gates](SPEC-search-v3-quality-gates.md) for separate
+relevance and performance acceptance criteria.
 
 ## 6. Review one agent's last 24 hours [read-only]
 
@@ -469,14 +656,25 @@ row count, project and holder IDs, timestamps, and requested active/history
 scope. A snapshot is bounded to 10,000 reservations and holder identities and
 4 MiB of JSON; exceeding a bound is an error, never a truncated success.
 
-**Large reservation histories (GH#377):** `am file_reservations list <project>
---all` now handles that specific capacity refusal by requesting a materialized
-paged snapshot from the same authenticated endpoint. This also applies when
+In both complete and paged snapshots, `agents` contains only the distinct
+holders of the returned reservation set. Active-only reads exclude identities
+whose holds are all expired or released, and both modes exclude identities with
+no returned reservation. Retired agents that still hold a returned reservation
+remain included. These identity and byte limits therefore apply to reservation
+holders, independently of the total project roster size (GH#423). An empty
+reservation set has an empty `agents` list; use the project or agent directory
+to discover registered identities without holds.
+
+**Large reservation sets (GH#377, GH#423):** The CLI handles that specific
+capacity refusal by requesting a materialized paged snapshot from the same
+authenticated endpoint, preserving the requested active-only or historical
+scope. This covers both `am file_reservations list <project> --active-only`
+and `--all`, as well as other complete reservation reads. It also applies when
 the matching local daemon is selected automatically. The running server must
 contain the paged-snapshot implementation; upgrade and restart older servers.
 The CLI never substitutes an unverified local database after a server refusal.
 
-The server captures the entire bounded history in one database read scope and
+The server captures the entire requested set in one database read scope and
 releases that connection before serving cached pages. Concurrent inserts,
 deletes, releases, and renewals cannot move page boundaries or change an
 already-captured row. The result is complete **as of that capture**, not as of
@@ -497,10 +695,12 @@ The CLI also bounds the read to 1,024 page requests and a 300-second deadline.
 
 For a raw MCP client, start with
 `resource://file_reservations/<slug>?snapshot_pages=true&active_only=false&format=json`.
+Use `active_only=true` for current holds, keeping that value unchanged on every
+continuation and release request.
 Validate `schema_version: 1` and `consistency: "materialized_snapshot"`, then
 continue with the same URI plus `snapshot_token=<returned-token>` and
-`offset=<next_offset>`. The token, captured timestamp, project, full holder
-roster, history scope, and total count remain identical across every page.
+`offset=<next_offset>`. The token, captured timestamp, project, complete holder
+set, requested active/history scope, and total count remain identical across every page.
 Check contiguous offsets, exact counts, and ascending `(created_ts, id)` order;
 do not publish a complete result until the terminal page accounts for the
 entire `total_count`. Each continuation passes normal server authentication.
@@ -515,7 +715,7 @@ Repeating release is safe; a known token with the wrong project or mailbox
 scope is rejected without removing it. Normal page reads remain repeatable
 until release or expiry. The CLI automatically attempts this cleanup with a
 two-second request timeout, without replacing a successful result or the
-original read error if cleanup fails. This allows repeated large-history reads
+original read error if cleanup fails. This allows repeated large reservation reads
 to reuse the cache immediately. Process termination, lost authorization, and
 older paged servers without the capability still rely on the 300-second expiry.
 
@@ -716,6 +916,81 @@ confirmed. Keep the staged evidence and review `failures` before retrying.
 operation to finish and retry. Run repair commands only after reading the doctor
 output; diagnosis should come before mutation.
 
+### Recover from an archive with incomplete mailbox state [stateful]
+
+An archive can contain every message and still be an incomplete recovery
+source (GH#404). Reconstruction checks the completed candidate before
+promotion. Automatic startup/runtime recovery, `doctor repair`, and ordinary
+`am doctor reconstruct --yes` require complete readable salvage or a validated
+recovery-state checkpoint with evidence that delivery cursors can be reset
+safely. `--yes` confirms the operation; it does not authorize state loss.
+Creating a private archive-derived snapshot for inspection does not authorize
+replacing the live database.
+
+Current builds checkpoint project/agent identities, direct and shared-mailbox
+read/ack receipts, and contact decisions in `STORAGE_ROOT/recovery-state/`.
+Subsequent receipt and contact changes publish per-key records. Keep that
+directory and the delivery-cursor evidence with the message archive. A
+validated checkpoint can restore receipt/contact state without a readable
+database. Archive recovery still cannot reproduce the original delivery
+ledger: it advances beyond the recorded cursor ceiling and explicitly expires
+old cursors so consumers can resynchronize. See the
+[recovery runbook](RECOVERY_RUNBOOK.md#archive-only-coordination-recovery-gh404).
+
+Legacy archives without a completed checkpoint cannot recover read/ack
+receipts or contact decisions that were never saved. Matching message counts
+do not prove those survived. Missing identity evidence can also renumber
+project/agent IDs or leave unknown sender placeholders; conflicting or
+ambiguous identity evidence cannot safely be guessed. These losses can replay
+unread history, require new contact handshakes, and invalidate consumers'
+saved delivery cursors. A validated checkpoint that establishes complete
+product state can restore product identities and project associations. If the
+reconstruction report says it cannot establish those associations, use
+readable salvage or a suitable database backup to recover them.
+
+During degraded reads, `fetch_inbox` rejects `unread_only=true` or
+`ack_overdue_only=true` with `RECOVERY_STATE_UNAVAILABLE` when its archive
+snapshot cannot establish receipt continuity. The same safeguard applies to
+CLI `check-inbox`, pending-ack commands, and filtered `robot inbox` views
+(including its default unread view). An archive-only candidate with a validated
+checkpoint permits those reads even when it still lacks other evidence
+required for live promotion. Incomplete salvage remains refused. Unfiltered
+history remains available, including `robot inbox --all`;
+without validated receipt evidence, receipt-derived counts, priorities, and
+missing read/ack timestamps in historical or diagnostic views are unknown
+state, not proof that a message is unread or unacknowledged.
+
+On refusal, retain the original database family and any preserved reconstruction
+candidate or quarantine artifacts. Inspect the diagnostic and available
+backups before choosing recovery. A valid database backup can contain state
+the message archive lacks. Use the service's exact `DATABASE_URL` and
+`STORAGE_ROOT`, stop it gracefully through its supervisor, prevent automatic
+restarts, and confirm `safe_to_mutate` in the drain report:
+
+```bash
+am doctor locks --json
+am doctor drain --json
+am doctor backups --json
+am doctor reconstruct --dry-run --json
+```
+
+The dry run builds and checks a private candidate without promoting it.
+Inspect `salvage_outcome`, `candidate_validation.would_refuse`,
+`requires_lossy_recovery`, and `state_loss_risks`. The existing `salvage` field
+describes the source and does not prove that a merge completed. If a suitable
+backup cannot restore the mailbox and you explicitly accept the reported
+state loss, run:
+
+```bash
+am doctor reconstruct --allow-state-loss --yes
+```
+
+This override applies only to that manual reconstruction. Ownership, integrity,
+and recovery-promotion checks still apply. Preserve the recovery evidence,
+review the resulting warnings, and reconcile consumer read/ack tracking and
+delivery cursors before resuming polling or notifications. The override does
+not recover missing state or establish ambiguous cross-project identities.
+
 ### Interpreting descriptor growth
 
 The daemon's MCP `health_check` includes a `descriptors` health contributor
@@ -735,6 +1010,43 @@ actual times at which the window minima were observed. This is a linear
 projection, not proof of a leak or a guaranteed deadline; a workload change
 can change it. Unknown or unlimited headroom produces no estimate. The
 existing pressure thresholds remain yellow at 70% and red at 90% utilization.
+
+### Inspect parked archive commits
+
+When `health_check` reports a nonzero `queues.commit_coalescer.retired_requests_total`,
+that many requests exhausted their retry budget and reached the repair journal
+during this server process. The counter restarts at zero with the daemon.
+
+Check `queues.commit_coalescer.repair_inventory` for evidence from earlier
+runs. `record_files` counts regular files with completed record names, including
+any written by this process. Never add it to the retirement counter. The scan
+examines up to 64 entries without reading their contents. If `complete` is false,
+the count is a lower bound, even when it is zero. Older servers may omit the
+inventory entirely.
+
+`am robot health --json` can report a degraded `commit_repair` probe even
+with the daemon stopped. Both retained files and an incomplete scan trigger
+the warning. A repaired archive can still have these records, so a healthy
+`am doctor check` and a repair warning can coexist.
+
+Run these read-only commands from the affected archive, including a linked worktree.
+
+```bash
+repair_dir=$(git rev-parse --git-path agent-mail-commit-repair) &&
+  find "$repair_dir" -maxdepth 1 -type f -name '*.json' -print
+```
+
+Each JSON record identifies the enqueue time, requested paths, and failure counts.
+A private staging file ending in `.pending` marks an interrupted handoff. The worker
+can resume writing it while the request remains active. Only a completed record
+allows the worker to remove the request from its pending count. The queue can
+therefore reach zero with publications still requiring repair.
+
+Use the listed paths as diagnostic input. Validate them against the archive root
+before opening any artifact. Compare the authoritative database and working-tree
+state with the current Git tree, correct the cause, and reconcile the affected
+artifacts. A record preserves the references needed for repair. Reconstructing
+the exact historical commit or message requires other evidence.
 
 ### Controlling background archive repair
 
@@ -1012,6 +1324,68 @@ attempt, stop the server and remove old `storage.sqlite3.bak.<timestamp>`
 files by hand, keeping `storage.sqlite3.bak` and the newest few. Generations
 that retention cannot tie to this mailbox also stay where they are; if
 `backup_images` stops falling, remove them the same way.
+
+### Check recovery against known history in a disposable mailbox
+
+Use this check to qualify a Linux CLI build. It creates two synthetic
+projects under a fresh private directory, starts its own stdio servers and
+accepts no existing mailbox path. From the repository root, put the trusted
+directory containing `am` first on PATH and supply the executable's SHA-256
+from the build receipt. Use Python 3.11 or newer and Git.
+
+```bash
+python3 -B -m unittest scripts.tests.test_check_recovery_history
+python3 -B -m scripts.check_recovery_history \
+    --am "$(command -v am)" --sha256 "$am_sha256"
+```
+
+The first six messages include a shared delivery, two replies and an
+acknowledgment. A seventh arrives after the first verified backup while
+publication to Git is pending. The check restarts from that captured
+state and waits up to 75 seconds for the exact canonical, inbox and outbox
+objects to appear in a commit. An empty queue, a new commit ID or a
+successful health probe alone cannot establish that the message survived.
+
+Inspect `report.json` under the printed evidence path. A backup may match
+its earlier cutoff and still be behind the latest delivery. The stale
+backup case advances the inspector clock by two days. The retention check
+uses six real backup files and the actual `am doctor health` exit code.
+Missing generation evidence makes a comparison indeterminate and fails the
+run. Retry keys are checked in SQLite and its backup only. Keep the private
+fixture directories local. They contain synthetic message bodies and
+identity state. This experiment makes no diagnosis of a live mailbox.
+
+### Join client and reader evidence from a private E2E run
+
+Use this offline check for a synthetic run with a backup taken before the
+first consuming read. Keep the entire E2E directory private. Only the
+checker's JSON output is intended for sharing.
+
+```bash
+python3 -B -m scripts.check_recovery_history --join "$private_bundle" \
+    --sha256 "$bundle_sha256" --intent-sha256 "$client_pin"
+```
+
+Before dispatch, call `write_intent` in `scripts/check_recovery_history.py`
+with the run's `RunReport.evidence`, suite, timestamp, incident fixture
+fingerprint, candidate hash, ordered cases, reader plan and backup prefix
+length. Keep the returned SHA-256 outside the bundle. Register the fixture
+fingerprint with `add_fixture_id` or `E2E_FIXTURE_IDS`. Keep case labels on
+the client and resolve parents through the actual delivery responses.
+
+Write the independent captures to `history-observations.json` before the
+E2E writer finalizes `bundle.json`. The version 1 example in
+`scripts/tests/test_check_recovery_history.py` uses four deliveries, a
+three-message SQLite backup, a Git commit and four ordered reader visits.
+Every visit records its identity, time interval and whether it consumes
+state. Include explicit negative results for hidden cases. A missing case
+cannot prove invisibility. Git has no retry-key evidence.
+
+The command takes the final manifest digest from the producer receipt.
+Exit 0 means the joined fields match, 1 identifies a mismatch by layer,
+field and ordinal, and 2 means the evidence is insufficient. The synthetic
+fixture tests the join. A production claim also requires independent
+evidence for each real interface and the executed candidate.
 
 ## 14. Plan archive pack maintenance [read-only]
 

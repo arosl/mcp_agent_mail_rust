@@ -6,7 +6,16 @@
 //! The canonical DB-layer query remains the oracle and the dense/schema fallback.
 //! No virtual recipient or receipt is ever written by this observation.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    OVERVIEW_PAGE_ROWS, OverviewProject, ScanWork, bounded_query, full_index_with_prefix, integer,
+    lookup_ids, project, quoted_identifier,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 // Strategy limits, never result limits. Abandon the strategy BEFORE adding a
 // page's counters when either bound is exceeded, then use the canonical query.
@@ -95,13 +104,13 @@ struct Delta {
     unacked: usize,
 }
 
-fn failed(message: &str) -> CliError {
-    CliError::Other(format!("overview shared population {message}"))
+fn failed(message: &str) -> DbError {
+    DbError::Internal(format!("overview shared population {message}"))
 }
 
 /// A full UNIQUE two-column index proves pair identity, unlike an index that
 /// merely starts with the pair or is unique only with an additional column.
-fn pair_index(conn: &DbConn, table: &str) -> Result<Option<String>, CliError> {
+fn pair_index(conn: &impl SyncQuery, table: &str) -> Result<Option<String>, DbError> {
     let indexes = conn
         .query_sync(
             &format!("PRAGMA index_list({})", quoted_identifier(table)),
@@ -140,7 +149,7 @@ fn pair_index(conn: &DbConn, table: &str) -> Result<Option<String>, CliError> {
 }
 
 impl Population {
-    fn load(conn: &DbConn, work: &mut ScanWork) -> Result<PopulationLoad, CliError> {
+    fn load(conn: &impl SyncQuery, work: &mut ScanWork) -> Result<PopulationLoad, DbError> {
         let Some(direct_index) = pair_index(conn, "message_recipients")? else {
             return Ok(PopulationLoad::Unavailable);
         };
@@ -215,19 +224,20 @@ impl Population {
     }
 
     fn eligible(&self, agent_id: i64, delta: &Delta) -> bool {
+        let sent_at = delta.created_ts;
         agent_id != delta.sender_id
             && self.viewers.get(&agent_id).is_some_and(|viewer| {
-                viewer.project_id == delta.project_id && viewer.inception_ts <= delta.created_ts
+                viewer.project_id == delta.project_id && viewer.inception_ts <= sent_at
             })
     }
 
     fn page(
         &self,
-        conn: &DbConn,
+        conn: &impl SyncQuery,
         deliveries: &[Row],
         threshold: i64,
         work: &mut ScanWork,
-    ) -> Result<Option<Vec<Delta>>, CliError> {
+    ) -> Result<Option<Vec<Delta>>, DbError> {
         let mut delivery_projects = HashMap::with_capacity(deliveries.len());
         let mut ids = Vec::with_capacity(deliveries.len());
         for row in deliveries {
@@ -359,10 +369,10 @@ impl Population {
 impl ScopedPopulation {
     fn for_page(
         &mut self,
-        conn: &DbConn,
+        conn: &impl SyncQuery,
         deliveries: &[Row],
         work: &mut ScanWork,
-    ) -> Result<Option<&Population>, CliError> {
+    ) -> Result<Option<&Population>, DbError> {
         if deliveries.is_empty() || deliveries.len() > OVERVIEW_PAGE_ROWS {
             return Err(failed("received an invalid scoped delivery page"));
         }
@@ -392,10 +402,10 @@ impl ScopedPopulation {
 
     fn load_scope(
         &self,
-        conn: &DbConn,
+        conn: &impl SyncQuery,
         scope: &HashSet<i64>,
         work: &mut ScanWork,
-    ) -> Result<Option<Population>, CliError> {
+    ) -> Result<Option<Population>, DbError> {
         if full_index_with_prefix(conn, "agents", &["project_id"])?.as_deref()
             != Some(self.agent_index.as_str())
         {
@@ -464,7 +474,7 @@ impl ScopedPopulation {
     }
 }
 
-fn subtract(total: &mut usize, settled: bool) -> Result<(), CliError> {
+fn subtract(total: &mut usize, settled: bool) -> Result<(), DbError> {
     if settled {
         *total = total
             .checked_sub(1)
@@ -474,7 +484,7 @@ fn subtract(total: &mut usize, settled: bool) -> Result<(), CliError> {
 }
 
 impl Collector {
-    fn prepare(conn: &DbConn, work: &mut ScanWork) -> Result<State, CliError> {
+    fn prepare(conn: &impl SyncQuery, work: &mut ScanWork) -> Result<State, DbError> {
         match Population::load(conn, work)? {
             PopulationLoad::Ready(population) => Ok(State::Ready(population)),
             PopulationLoad::Unavailable => Ok(State::Disabled),
@@ -505,12 +515,12 @@ impl Collector {
     /// not pay another sentinel probe. The caller then uses the canonical query.
     pub(super) fn try_page(
         &mut self,
-        conn: &DbConn,
+        conn: &impl SyncQuery,
         deliveries: &[Row],
         threshold: i64,
         projects: &mut HashMap<i64, OverviewProject>,
         work: &mut ScanWork,
-    ) -> Result<bool, CliError> {
+    ) -> Result<bool, DbError> {
         if matches!(self.state, State::Unprepared) {
             self.state = Self::prepare(conn, work)?;
         }
@@ -535,7 +545,7 @@ impl Collector {
             if delta.unread == 0 && overdue == 0 {
                 continue;
             }
-            let counts = project(projects, delta.project_id);
+            let counts = project(projects, delta.project_id, work.bounds)?;
             for (total, add) in [
                 (&mut counts.unread, delta.unread),
                 (&mut counts.urgent, urgent),
@@ -552,8 +562,14 @@ impl Collector {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{
+        ACK_OVERDUE_THRESHOLD_US, build_at, collect_project_mailboxes, counts_snapshot_from_conn,
+        micros_ago,
+    };
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
     const SENT: i64 = NOW - ACK_OVERDUE_THRESHOLD_US - 1;
@@ -640,13 +656,14 @@ mod tests {
             if page.is_empty() {
                 break;
             }
-            let (sql, params) = mcp_agent_mail_db::project_mailbox::overview_counts_query(
+            let (sql, params) = crate::project_mailbox::overview_counts_query(
                 &page,
                 micros_ago(NOW, ACK_OVERDUE_THRESHOLD_US),
             )
             .unwrap();
             for row in conn.query_sync(&sql, &params).unwrap() {
-                let count = project(&mut projects, integer(&row, "project_id").unwrap());
+                let count =
+                    project(&mut projects, integer(&row, "project_id").unwrap(), None).unwrap();
                 count.unread += usize::try_from(integer(&row, "unread").unwrap()).unwrap();
                 count.urgent += usize::try_from(integer(&row, "urgent").unwrap()).unwrap();
                 count.ack_overdue +=
@@ -731,9 +748,8 @@ mod tests {
         );
         assert_eq!(optimized(&conn).0, canonical(&conn));
         let (full, _) = build_at(&conn, NOW).unwrap();
-        let counts: serde_json::Value =
-            serde_json::from_str(&build_counts_output(&conn, OutputFormat::Json).unwrap()).unwrap();
-        assert_eq!(counts["project_count"], full.len());
+        let counts = counts_snapshot_from_conn(&conn).unwrap().counts;
+        assert_eq!(counts.project_count, full.len());
         let alpha = full.iter().find(|row| row.slug == "alpha").unwrap();
         // The direct unread row is counted once by the direct phase, not again
         // by the virtual delivery despite an independent shared receipt.
@@ -959,7 +975,7 @@ mod tests {
         );
         assert!(build_at(&conn, NOW).is_err());
         assert!(
-            conn.execute_sync("RELEASE robot_overview_read", &[])
+            conn.execute_sync("RELEASE SAVEPOINT am_inbox_read", &[])
                 .is_err()
         );
         execute(
@@ -976,7 +992,7 @@ mod tests {
             execute(&conn, &format!("DROP TABLE {absent}"));
             assert!(build_at(&conn, NOW).is_err());
             assert!(
-                conn.execute_sync("RELEASE robot_overview_read", &[])
+                conn.execute_sync("RELEASE SAVEPOINT am_inbox_read", &[])
                     .is_err()
             );
         }
@@ -1073,7 +1089,9 @@ mod tests {
                 times[usize::from(optimized_first)].push(elapsed);
             }
         }
-        times.iter_mut().for_each(|values| values.sort_unstable());
+        for values in &mut times {
+            values.sort_unstable();
+        }
         eprintln!(
             "native shared phase, 1024 deliveries, 200 agents: canonical={:?}, population={:?}",
             times[0][3], times[1][3]
@@ -1550,10 +1568,10 @@ mod tests {
             {
                 let ids: Vec<_> = rows.iter().map(|row| integer(row, "id").unwrap()).collect();
                 let (sql, params) =
-                    mcp_agent_mail_db::project_mailbox::overview_counts_query(&ids, SENT + 1)
-                        .unwrap();
+                    crate::project_mailbox::overview_counts_query(&ids, SENT + 1).unwrap();
                 for row in bounded_query(conn, &sql, &params, &mut work).unwrap() {
-                    let count = project(&mut counts, integer(&row, "project_id").unwrap());
+                    let count =
+                        project(&mut counts, integer(&row, "project_id").unwrap(), None).unwrap();
                     count.unread += usize::try_from(integer(&row, "unread").unwrap()).unwrap();
                     count.urgent += usize::try_from(integer(&row, "urgent").unwrap()).unwrap();
                     count.ack_overdue +=
@@ -1605,7 +1623,9 @@ mod tests {
                     times[usize::from(recover)].push(elapsed);
                 }
             }
-            times.iter_mut().for_each(|values| values.sort_unstable());
+            for values in &mut times {
+                values.sort_unstable();
+            }
             eprintln!(
                 "native shared phase {name}: incumbent={:?}, scoped={:?}",
                 times[0][3], times[1][3]

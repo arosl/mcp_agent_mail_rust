@@ -10,14 +10,21 @@
 //! - **Messages** — from `messages/{YYYY}/{MM}/*.md` files (JSON frontmatter)
 //! - **Message recipients** — from the `to`, `cc`, `bcc` arrays in frontmatter
 //!
-//! Archive-only reconstruction will be missing:
-//! - `read_ts` / `ack_ts` on `message_recipients` (no archive artifact for these)
-//! - `agent_links` / contacts (handshake state not archived)
-//! - `products` / `product_project_links` (not archived)
+//! A versioned recovery-state checkpoint and subsequent per-key records restore
+//! direct/shared read/ack receipts, contact decisions and numeric identities.
+//! A durable issued-cursor ceiling makes an archive-only ledger reset explicit
+//! to watchers instead of reusing their old delivery sequence numbers (GH#404).
+//! Legacy archives without that state report the loss prominently. Products
+//! and product-project links are preserved by product-aware checkpoints; older
+//! checkpoints still need a readable salvage database for product-bus state.
 //!
 //! Recovery flows that have a readable salvage database merge those DB-only rows
 //! back into the reconstructed mailbox so contact and product-bus state is
 //! preserved alongside the canonical archive-backed data.
+//! Building a valid candidate is not permission to replace a mailbox: promotion
+//! callers must check [`ReconstructStats::require_recovery_state`]. A validated
+//! archive checkpoint also needs a durable cursor witness before promotion;
+//! otherwise an explicit operator decision must accept the unprotected state.
 
 use crate::error::{DbError, DbResult};
 use crate::schema;
@@ -59,7 +66,7 @@ fn open_read_only_salvage_db(path: &Path) -> DbResult<DbConn> {
 /// oversized file (a multi-GB message body, a crafted `profile.json`, …) OOMs
 /// the reconstruct path — which auto-runs on server-startup self-heal. The cap
 /// is generous relative to any legitimate mailbox artifact.
-const MAX_ARCHIVE_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Keyset batch size for salvaging `messages` rows (br-5mnkl).
 ///
@@ -88,6 +95,14 @@ const DB_MESSAGE_ID_BATCH_ROWS: usize = 4096;
 /// counted in [`ReconstructStats::suppressed_warnings`] instead of itemized;
 /// all numeric counters remain exact.
 const MAX_ITEMIZED_WARNINGS: usize = 10_000;
+
+const LEGACY_RECOVERY_STATE_WARNING: &str = "Archive has no completed recovery-state checkpoint: historical read/ack receipts and contact links cannot be recovered from these files. Restore a healthy backup to retain that state; old delivery cursors may also require resynchronization.";
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Read an archive text artifact with a bounded-memory cap (see
 /// [`MAX_ARCHIVE_ARTIFACT_BYTES`]). Returns an `InvalidData` error if the file
@@ -287,6 +302,12 @@ fn reconstruct_migration_preflight_already_satisfied(
     conn: &DbConn,
     migration: &Migration,
 ) -> DbResult<bool> {
+    // An existing first column cannot establish that every step of an
+    // authored batch is complete. Keep the full checked batch and its ledger
+    // entry inside the reconstruction savepoint.
+    if schema::migration_sql_statements(migration).len() > 1 {
+        return Ok(false);
+    }
     let Some((table, column)) = parse_alter_table_add_column(&migration.up) else {
         return Ok(false);
     };
@@ -561,9 +582,37 @@ fn apply_atc_sidecar_schema(sidecar_path: &str) -> DbResult<()> {
     )
 }
 
+/// Provenance of readable database salvage in a completed candidate (GH#404).
+///
+/// A successful archive replay or a supplied salvage path is not evidence that
+/// receipts, contacts or issued delivery cursors survived. `Merged` records a
+/// committed merge from a recognized mailbox schema; it does not promise that
+/// numeric project/agent IDs are unchanged. Validated archive checkpoints are
+/// a separate source of authority for their supported coordination state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconstructionSalvage {
+    /// No source was merged, including a corruption-triggered fallback.
+    #[default]
+    ArchiveOnly,
+    /// The recognized source's merge transaction committed without row skips.
+    Merged,
+    /// Some source state was merged, but required schema or identities were missing.
+    Incomplete,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum ProductRecoveryState {
+    #[default]
+    Unverified,
+    Complete,
+}
+
 /// Statistics returned after a reconstruction attempt.
 #[derive(Debug, Clone, Default)]
 pub struct ReconstructStats {
+    /// Actual salvage outcome, assessed after the merge transaction completes.
+    pub salvage: ReconstructionSalvage,
     /// Number of projects discovered and inserted.
     pub projects: usize,
     /// Number of agents discovered and inserted.
@@ -577,6 +626,25 @@ pub struct ReconstructStats {
     /// Number of shared-mailbox read/ack receipts restored from a salvaged
     /// database (GH#282).
     pub salvaged_project_mailbox_receipts: usize,
+    /// Read/ack records restored from the durable recovery archive.
+    pub archived_receipts: usize,
+    /// Contact records restored from the durable recovery archive.
+    pub archived_contacts: usize,
+    /// Products restored from the durable recovery archive.
+    pub archived_products: usize,
+    /// Product-project associations restored from the durable recovery archive.
+    pub archived_product_project_links: usize,
+    /// Whether completed archive publication includes product-bus state.
+    product_recovery_state: ProductRecoveryState,
+    /// Whether a complete coordination-state baseline was validated.
+    pub recovery_checkpoint_present: bool,
+    /// Whether the baseline and incremental records were replayed under one
+    /// unchanged, completed publication witness.
+    pub recovery_checkpoint_complete: bool,
+    /// Whether a readable database supplied the authoritative mutable state.
+    pub recovery_state_from_salvage: bool,
+    /// Archive-only recovery expires prior issued cursors below this floor.
+    pub delivery_cursor_reset_floor: Option<i64>,
     /// Number of duplicate canonical archive files skipped because their
     /// positive frontmatter `id` had already been recovered within the same
     /// project.
@@ -636,6 +704,10 @@ pub struct ReconstructStats {
     // evidence that an original parent retained its ID.
     generated_archive_message_ids: HashSet<i64>,
     ambiguous_canonical_parent_ids: HashSet<(i64, i64)>,
+    // Only archived profiles can authorize a cross-project name lookup. A
+    // placeholder inferred from an earlier message must never become evidence
+    // that another project's same-named sender or recipient was that agent.
+    archived_profile_agent_ids: HashSet<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -718,7 +790,20 @@ pub struct ArchiveMessageInventory {
 }
 
 impl ArchiveMessageInventory {
-    fn record_message_id(&mut self, message_id: i64, seen_ids: &mut BTreeSet<i64>) {
+    pub(crate) fn record_project(&mut self, path: &Path) {
+        self.projects += 1;
+        if let Some(identity) = scan_archive_project_identity(path) {
+            self.project_identities.insert(identity);
+        }
+        self.agents += count_project_archive_agents(path, &mut self.parse_errors);
+    }
+
+    pub(crate) fn record_message_id(
+        &mut self,
+        message_id: i64,
+        seen_ids: &mut BTreeSet<i64>,
+        duplicate_ids: &mut BTreeSet<i64>,
+    ) {
         self.latest_message_id = Some(
             self.latest_message_id
                 .map_or(message_id, |current| current.max(message_id)),
@@ -727,11 +812,122 @@ impl ArchiveMessageInventory {
             self.unique_message_ids += 1;
         } else {
             self.duplicate_canonical_message_files += 1;
+            if duplicate_ids.insert(message_id) {
+                self.duplicate_canonical_message_ids += 1;
+            }
         }
     }
 }
 
 impl ReconstructStats {
+    /// Whether promotion needs explicit acceptance of unprotected coordination
+    /// state. Checkpoint admission covers its recorded mail state, not every
+    /// database table; see [`Self::recovery_state_limitations`].
+    #[must_use]
+    pub const fn requires_lossy_recovery(&self) -> bool {
+        if self.parse_errors != 0
+            || self.salvaged_rows_skipped_unmapped != 0
+            || self.salvaged_placeholder_senders != 0
+        {
+            return true;
+        }
+        match self.salvage {
+            ReconstructionSalvage::Merged => false,
+            ReconstructionSalvage::ArchiveOnly => {
+                !self.recovery_checkpoint_present
+                    || !self.recovery_checkpoint_complete
+                    || self.delivery_cursor_reset_floor.is_none()
+            }
+            ReconstructionSalvage::Incomplete => true,
+        }
+    }
+
+    /// Whether receipt-filtered snapshots have validated receipt authority.
+    /// They do not issue delivery cursors, so a completed archive publication can
+    /// support these reads even when promotion lacks a cursor witness.
+    #[must_use]
+    pub const fn has_receipt_state(&self) -> bool {
+        if self.parse_errors != 0
+            || self.salvaged_rows_skipped_unmapped != 0
+            || self.salvaged_placeholder_senders != 0
+        {
+            return false;
+        }
+        matches!(self.salvage, ReconstructionSalvage::Merged)
+            || (matches!(self.salvage, ReconstructionSalvage::ArchiveOnly)
+                && self.recovery_checkpoint_present
+                && self.recovery_checkpoint_complete)
+    }
+
+    /// State whose continuity cannot be established from the completed result.
+    /// These are risks, not counts: an unreadable source cannot prove zero loss.
+    #[must_use]
+    pub fn recovery_state_loss_risks(&self) -> Vec<&'static str> {
+        if !self.requires_lossy_recovery() {
+            return Vec::new();
+        }
+        let mut risks = Vec::new();
+        if self.parse_errors != 0 {
+            risks.push("canonical archive messages or identities skipped after parse failures");
+        }
+        if self.salvaged_rows_skipped_unmapped == 0 && self.salvaged_placeholder_senders == 0 {
+            if matches!(self.salvage, ReconstructionSalvage::Merged) {
+                return risks;
+            }
+            if matches!(self.salvage, ReconstructionSalvage::ArchiveOnly)
+                && self.recovery_checkpoint_present
+                && self.recovery_checkpoint_complete
+            {
+                if self.delivery_cursor_reset_floor.is_none() {
+                    risks.push("issued inbox delivery cursors and sequence continuity (no archived cursor ceiling)");
+                }
+                return risks;
+            }
+        }
+        risks.extend([
+            "recipient and shared-mailbox read/ack state",
+            "contact links and product associations",
+            "issued inbox delivery cursors and sequence continuity",
+            "project and agent numeric identities",
+            "cross-project sender identities (unknown placeholder agents may be created)",
+        ]);
+        risks
+    }
+
+    /// Nonblocking limits of checkpoint-based mail-state recovery. A valid
+    /// checkpoint is not a complete database backup.
+    #[must_use]
+    pub const fn recovery_state_limitations(&self) -> &'static [&'static str] {
+        if !matches!(self.salvage, ReconstructionSalvage::Merged)
+            && self.recovery_checkpoint_present
+        {
+            if matches!(self.product_recovery_state, ProductRecoveryState::Complete) {
+                return &["archive checkpoints do not cover other unarchived database-only state"];
+            }
+            return &[
+                "this archive checkpoint does not establish complete product/project associations or other unarchived database-only state",
+            ];
+        }
+        &[]
+    }
+
+    /// Refuse promotion without complete salvage or supported checkpoint authority.
+    /// Raw builders remain usable for read-only inspection and explicit manual
+    /// recovery; `--yes` is not authorization to discard this state.
+    pub fn require_recovery_state(&self) -> DbResult<()> {
+        if self.requires_lossy_recovery() {
+            return Err(DbError::Sqlite(format!(
+                "archive recovery requires explicit state-loss acceptance: {:?} salvage (checkpoint={}, publication_complete={}, cursor_reset_floor={:?}) cannot establish continuity of {}; refusing to promote this candidate. Restore a verified backup or inspect `am doctor reconstruct --dry-run`; only an operator may accept these losses with `am doctor reconstruct --allow-state-loss --yes`",
+                self.salvage,
+                self.recovery_checkpoint_present,
+                self.recovery_checkpoint_complete,
+                self.delivery_cursor_reset_floor,
+                self.recovery_state_loss_risks().join("; ")
+            )));
+        }
+        Ok(())
+    }
+
     /// Push an itemized warning, or count it as suppressed once the
     /// [`MAX_ITEMIZED_WARNINGS`] cap is reached (br-5mnkl). Every unbounded
     /// per-artifact/per-row warning site must route through this so the
@@ -839,6 +1035,17 @@ impl std::fmt::Display for ReconstructStats {
             "reconstructed {} projects, {} agents, {} messages ({} recipients), {} parse errors",
             self.projects, self.agents, self.messages, self.recipients, self.parse_errors
         )?;
+        if self.requires_lossy_recovery() {
+            write!(
+                f,
+                "; {:?} salvage requires explicit state-loss acceptance ({})",
+                self.salvage,
+                self.recovery_state_loss_risks().join("; ")
+            )?;
+        }
+        for limitation in self.recovery_state_limitations() {
+            write!(f, "; {limitation}")?;
+        }
         if self.duplicate_canonical_message_files > 0 {
             write!(
                 f,
@@ -865,6 +1072,27 @@ impl std::fmt::Display for ReconstructStats {
                 f,
                 "; restored {} project mailbox deliveries ({} salvaged receipts)",
                 self.project_mailbox_deliveries, self.salvaged_project_mailbox_receipts
+            )?;
+        }
+        if self.recovery_checkpoint_present {
+            write!(
+                f,
+                "; restored {} archived receipt records, {} contact records, {} products and {} product/project associations (publication {})",
+                self.archived_receipts,
+                self.archived_contacts,
+                self.archived_products,
+                self.archived_product_project_links,
+                if self.recovery_checkpoint_complete {
+                    "complete"
+                } else {
+                    "incomplete"
+                }
+            )?;
+        }
+        if let Some(floor) = self.delivery_cursor_reset_floor {
+            write!(
+                f,
+                "; delivery cursors below {floor} explicitly expired after archive-only recovery"
             )?;
         }
         if self.suppressed_warnings > 0 {
@@ -1450,11 +1678,7 @@ pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInve
         if !file_type.is_dir() || file_type.is_symlink() {
             continue;
         }
-        inventory.projects += 1;
-        if let Some(identity) = scan_archive_project_identity(&path) {
-            inventory.project_identities.insert(identity);
-        }
-        inventory.agents += count_project_archive_agents(&path, &mut inventory.parse_errors);
+        inventory.record_project(&path);
         scan_project_archive_message_inventory(
             &path.join("messages"),
             &mut inventory,
@@ -1463,7 +1687,6 @@ pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInve
         );
     }
 
-    inventory.duplicate_canonical_message_ids = duplicate_ids.len();
     inventory
 }
 
@@ -1584,11 +1807,7 @@ fn scan_project_archive_message_inventory(
                 inventory.canonical_message_files += 1;
                 match scan_archive_message_id(&file_path) {
                     Ok(Some(message_id)) => {
-                        let existed = seen_ids.contains(&message_id);
-                        inventory.record_message_id(message_id, seen_ids);
-                        if existed {
-                            duplicate_ids.insert(message_id);
-                        }
+                        inventory.record_message_id(message_id, seen_ids, duplicate_ids);
                     }
                     Ok(None) => {}
                     Err(_) => inventory.parse_errors += 1,
@@ -1632,7 +1851,9 @@ pub fn reconstruct_from_archive(db_path: &Path, storage_root: &Path) -> DbResult
         db_path,
         storage_root,
         false,
+        true,
         &mut ReservationReplayProvenance::default(),
+        &mut None,
     )
 }
 
@@ -1699,7 +1920,9 @@ fn reconstruct_from_archive_impl(
     db_path: &Path,
     storage_root: &Path,
     create_empty_target: bool,
+    replay_recovery_state: bool,
     reservation_provenance: &mut ReservationReplayProvenance,
+    checkpoint_manifest: &mut Option<crate::recovery_state::Manifest>,
 ) -> DbResult<ReconstructStats> {
     let mut stats = ReconstructStats::default();
     crate::pool::validate_sqlite_target_path(db_path, "reconstruct sqlite target")
@@ -1874,17 +2097,50 @@ fn reconstruct_from_archive_impl(
         // phantom fresh-id rows that collide after live-DB salvage.
         let mut seen_reservation_identities: HashMap<ReservationIdentity, i64> = HashMap::new();
 
-        // Phase 1: Replay projects discovered before opening the target DB.
+        // Reserve recorded IDs before allocating any legacy ID-less identity.
+        // Otherwise a lexically earlier legacy project/profile could consume
+        // the explicit ID of a later artifact (GH#404).
+        let identity_ids = ArchivedIdentityIds::read(storage_root)?;
+        checkpoint_manifest.clone_from(&identity_ids.checkpoint_manifest);
+        #[cfg(test)]
+        {
+            let hook = AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let recorded_project_ids =
+            reserve_archived_identity_ids(&conn, &project_dirs, &identity_ids)?;
+
+        // Phase 1: Replay every project's identity and profiles before any
+        // message. Cross-project senders may sort after their delivery project.
         for (slug, project_path) in &project_dirs {
-            let now = crate::now_micros();
-            let human_key = read_project_human_key(project_path, slug, &mut stats);
+            let mut human_key = read_project_human_key(project_path, slug, &mut stats);
+            let metadata = read_optional_identity_metadata(&project_path.join("project.json"));
+            let mut archived_id = recorded_project_ids.get(slug).copied();
+            if let Some(identity) = identity_ids.projects.get(slug) {
+                if !is_synthetic_project_placeholder(slug, &human_key)
+                    && human_key != identity.human_key
+                {
+                    return Err(DbError::Sqlite(format!(
+                        "reconstruct: project {slug} conflicts with its recovery identity"
+                    )));
+                }
+                human_key.clone_from(&identity.human_key);
+                archived_id = reconcile_archived_identity_id(archived_id, identity.id, "project")?;
+            }
+            let created_at = metadata
+                .as_ref()
+                .and_then(|metadata| parse_ts_from_json(metadata, "created_at"))
+                .unwrap_or_else(crate::now_micros);
 
             conn.execute_sync(
-                "INSERT OR IGNORE INTO projects (slug, human_key, created_at) VALUES (?, ?, ?)",
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
                 &[
+                    archived_id.map_or(Value::Null, Value::BigInt),
                     Value::Text(slug.clone()),
                     Value::Text(human_key.clone()),
-                    Value::BigInt(now),
+                    Value::BigInt(created_at),
                 ],
             )
             .map_err(|e| DbError::Sqlite(format!("reconstruct: insert project {slug}: {e}")))?;
@@ -1892,13 +2148,24 @@ fn reconstruct_from_archive_impl(
             let pid = query_last_insert_or_existing_id(&conn, "projects", "slug", slug)?;
             stats.projects += 1;
 
-            // Phase 2: Discover agents for this project
+            // Profiles carry the only reliable legacy cross-project identity
+            // evidence. Discover them globally before creating placeholders.
             let agents_dir = project_path.join("agents");
             if is_real_directory(&agents_dir) {
-                discover_agents(&conn, &agents_dir, pid, &mut agent_ids, &mut stats)?;
+                discover_agents(
+                    &conn,
+                    &agents_dir,
+                    pid,
+                    Some(&identity_ids),
+                    &mut agent_ids,
+                    &mut stats,
+                )?;
             }
+        }
 
-            // Phase 2b: Recover archived file reservations so robot/status reads can
+        for (slug, project_path) in &project_dirs {
+            let pid = query_last_insert_or_existing_id(&conn, "projects", "slug", slug)?;
+            // Phase 2: Recover archived file reservations so robot/status reads can
             // rebuild the same project-scoped lease view from the archive alone.
             let reservations_dir = project_path.join("file_reservations");
             if is_real_directory(&reservations_dir) {
@@ -1963,6 +2230,16 @@ fn reconstruct_from_archive_impl(
         // before any reconstructed metadata becomes durable authority.
         invalidate_unresolved_archive_reply_parents(&conn, &mut stats)?;
 
+        if replay_recovery_state {
+            restore_archived_coordination_state(
+                &conn,
+                storage_root,
+                true,
+                checkpoint_manifest.as_ref(),
+                &mut stats,
+            )?;
+        }
+
         // ATC telemetry now lives in a dedicated sidecar DB (atc.sqlite3) that
         // is NOT part of the Git archive (br-bvq1x.11.7). Reconstruct rebuilds
         // the primary mailbox DB from the archive and intentionally materializes
@@ -1994,6 +2271,51 @@ fn reconstruct_from_archive_impl(
     Ok(stats)
 }
 
+fn restore_archived_coordination_state(
+    conn: &DbConn,
+    storage_root: &Path,
+    reset_cursors: bool,
+    expected_manifest: Option<&crate::recovery_state::Manifest>,
+    stats: &mut ReconstructStats,
+) -> DbResult<()> {
+    let recovered_state =
+        crate::reconstruct_state::restore(conn, storage_root, reset_cursors, expected_manifest)?;
+    // Recovery candidates intentionally omit the legacy receipt triggers.
+    // Recount after both salvage and archive receipts so direct readers of the
+    // reconstructed file see the restored unread/ACK state before pool startup.
+    conn.execute_raw(
+        "DELETE FROM inbox_stats; \
+         INSERT INTO inbox_stats(agent_id,total_count,unread_count,ack_pending_count,last_message_ts) \
+         SELECT r.agent_id, COUNT(*), \
+                SUM(CASE WHEN r.read_ts IS NULL THEN 1 ELSE 0 END), \
+                SUM(CASE WHEN m.ack_required = 1 AND r.ack_ts IS NULL THEN 1 ELSE 0 END), \
+                MAX(m.created_ts) \
+         FROM message_recipients r JOIN messages m ON m.id = r.message_id GROUP BY r.agent_id",
+    )
+    .map_err(|error| DbError::Sqlite(format!("reconstruct recovery inbox counts: {error}")))?;
+    stats.archived_receipts = recovered_state.receipts;
+    stats.archived_contacts = recovered_state.contacts;
+    stats.archived_products = recovered_state.products;
+    stats.archived_product_project_links = recovered_state.product_links;
+    stats.product_recovery_state = if recovered_state.product_state_complete {
+        ProductRecoveryState::Complete
+    } else {
+        ProductRecoveryState::Unverified
+    };
+    stats.recovery_checkpoint_present = recovered_state.checkpoint_present;
+    stats.recovery_checkpoint_complete = recovered_state.checkpoint_complete;
+    stats.delivery_cursor_reset_floor = recovered_state.cursor_reset_floor;
+    if !recovered_state.checkpoint_present && !stats.recovery_state_from_salvage {
+        stats.push_warning(LEGACY_RECOVERY_STATE_WARNING.to_string());
+    } else if !recovered_state.checkpoint_complete && !stats.recovery_state_from_salvage {
+        stats.push_warning(
+            "Archive recovery baseline is present, but receipt/contact publication is incomplete, unavailable, or changed during replay; receipt-filtered reads and automatic promotion remain unavailable."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Compact only the privately owned candidate, after its writes have committed
 /// and before callers can fingerprint it for promotion. Rebuilding the file
 /// reclaims both freelist pages and unreachable pages left by an index rebuild;
@@ -2012,17 +2334,18 @@ fn finalize_reconstruction_candidate(conn: DbConn, db_path: &Path, context: &str
 }
 
 struct MaterializedLiveSalvage {
-    _directory: crate::pool::CanonicalSnapshotTempDir,
+    _directory: crate::pool::EphemeralSnapshotTempDir,
     path: PathBuf,
 }
 
 fn materialize_live_salvage(path: &Path) -> DbResult<MaterializedLiveSalvage> {
-    let directory = crate::pool::CanonicalSnapshotTempDir::new("reconstruct-live-salvage-")
-        .map_err(|error| {
-            DbError::Sqlite(format!(
-                "reconstruct live salvage: cannot allocate private snapshot directory: {error}"
-            ))
-        })?;
+    let directory =
+        crate::pool::EphemeralSnapshotTempDir::new(crate::pool::EphemeralSnapshotKind::LiveSalvage)
+            .map_err(|error| {
+                DbError::Sqlite(format!(
+                    "reconstruct live salvage: cannot allocate private snapshot directory: {error}"
+                ))
+            })?;
     let snapshot_path = directory.path().join("salvage.sqlite3");
     let snapshot_text = snapshot_path.to_str().ok_or_else(|| {
         DbError::Sqlite(format!(
@@ -2182,6 +2505,30 @@ pub fn reconstruct_from_archive_with_private_salvage(
     storage_root: &Path,
     private_salvage_db_path: &Path,
 ) -> DbResult<ReconstructStats> {
+    reconstruct_private(db_path, storage_root, private_salvage_db_path, None)
+}
+
+/// Recover a private embedded database using its host timeline for retry
+/// retention. Keep the source offline and pass the clock used by its writers.
+///
+/// # Errors
+/// Refuses unavailable time or the same unsafe sources and inconsistent
+/// evidence as [`reconstruct_from_archive_with_private_salvage`].
+pub fn reconstruct_from_archive_with_private_salvage_and_clock(
+    db_path: &Path,
+    storage_root: &Path,
+    private_salvage_db_path: &Path,
+    clock: &crate::timestamps::MailboxClock,
+) -> DbResult<ReconstructStats> {
+    reconstruct_private(db_path, storage_root, private_salvage_db_path, Some(clock))
+}
+
+fn reconstruct_private(
+    db_path: &Path,
+    storage_root: &Path,
+    private_salvage_db_path: &Path,
+    clock: Option<&crate::timestamps::MailboxClock>,
+) -> DbResult<ReconstructStats> {
     let metadata = std::fs::symlink_metadata(private_salvage_db_path).map_err(|error| {
         DbError::Sqlite(format!(
             "reconstruct private salvage: cannot inspect source {}: {error}",
@@ -2205,7 +2552,7 @@ pub fn reconstruct_from_archive_with_private_salvage(
             )));
         }
     }
-    reconstruct_from_archive_with_salvage(db_path, storage_root, Some(private_salvage_db_path))
+    reconstruct_with_clock(db_path, storage_root, Some(private_salvage_db_path), clock)
 }
 
 /// Reconstruct from the Git archive while salvaging the live primary without
@@ -2239,7 +2586,9 @@ pub fn reconstruct_from_archive_with_live_salvage(
                     db_path,
                     storage_root,
                     true,
+                    true,
                     &mut ReservationReplayProvenance::default(),
+                    &mut None,
                 )?;
                 stats.push_warning(format!(
                     "live salvage source {} could not be materialized because it is corrupt ({message}); rebuilt archive-only candidate",
@@ -2268,7 +2617,9 @@ pub fn reconstruct_from_archive_with_live_salvage(
 /// - missing, symlink, lock, and other non-corruption probe failures still
 ///   refuse so we cannot silently drop DB-only coordination state
 /// - a present file that is not readable SQLite, or that fails full
-///   `integrity_check`, degrades to archive-only (warned, still promotable)
+///   `integrity_check`, produces an archive-only candidate for inspection;
+///   promotion requires validated checkpoint authority or explicit acceptance
+///   of unprotected state
 /// - a merge that fails with a corruption-class error also degrades; the
 ///   merge transaction is rolled back first
 /// - candidate compaction/checkpoint failures always refuse promotion, including
@@ -2277,16 +2628,28 @@ pub fn reconstruct_from_archive_with_live_salvage(
 /// Private implementation shared by the explicit public source-kind entry
 /// points and the module's focused salvage tests. Production callers must use
 /// one of the named live/private APIs above.
+#[cfg(test)]
 fn reconstruct_from_archive_with_salvage(
     db_path: &Path,
     storage_root: &Path,
     salvage_db_path: Option<&Path>,
 ) -> DbResult<ReconstructStats> {
+    reconstruct_with_clock(db_path, storage_root, salvage_db_path, None)
+}
+
+fn reconstruct_with_clock(
+    db_path: &Path,
+    storage_root: &Path,
+    salvage_db_path: Option<&Path>,
+    clock: Option<&crate::timestamps::MailboxClock>,
+) -> DbResult<ReconstructStats> {
     // Salvage is mandatory when the source is a *healthy* readable SQLite
     // file: missing/symlink/lock failures still refuse so we cannot silently
     // drop DB-only coordination state. A source that is present but not a
-    // readable SQLite image — or that fails full integrity_check — must not
-    // block the archive rebuild. Merging a btree-desynced live mailbox is
+    // readable SQLite image — or that fails full integrity_check — can still
+    // produce a candidate for inspection. A skipped source cannot authorize
+    // promotion; that needs independent checkpoint authority or explicit consent.
+    // Merging a btree-desynced live mailbox is
     // how reconstruct injected phantom identities and then refused
     // promotion (br-r6awv / br-eudur).
     let mut salvage_for_merge: Option<&Path> = None;
@@ -2302,16 +2665,19 @@ fn reconstruct_from_archive_with_salvage(
     }
 
     let mut reservation_provenance = ReservationReplayProvenance::default();
+    let mut checkpoint_manifest = None;
     let mut stats = reconstruct_from_archive_impl(
         db_path,
         storage_root,
         salvage_db_path.is_some(),
+        salvage_for_merge.is_none(),
         &mut reservation_provenance,
+        &mut checkpoint_manifest,
     )?;
     if let Some(message) = unreadable_salvage {
         stats.push_warning(format!(
             "salvage source skipped ({message}); \
-             rebuilt archive-only candidate so doctor can promote a heal"
+             rebuilt archive-only candidate whose checkpoint authority must be checked before promotion"
         ));
     }
     if let Some(salvage_db_path) = salvage_for_merge {
@@ -2320,24 +2686,72 @@ fn reconstruct_from_archive_with_salvage(
             salvage_db_path,
             &reservation_provenance,
             &mut stats,
+            clock,
         ) {
             Ok(conn) => {
                 // The merge is committed. A finalization failure must never be
                 // treated as source corruption with a rolled-back transaction:
                 // this candidate already carries DB-only coordination state.
+                stats.recovery_state_from_salvage = true;
+                conn.execute_raw("BEGIN IMMEDIATE").map_err(|error| {
+                    DbError::Sqlite(format!("reconstruct salvage recovery state: {error}"))
+                })?;
+                if let Err(error) = restore_archived_coordination_state(
+                    &conn,
+                    storage_root,
+                    false,
+                    checkpoint_manifest.as_ref(),
+                    &mut stats,
+                ) {
+                    let _ = conn.execute_raw("ROLLBACK");
+                    return Err(error);
+                }
+                conn.execute_raw("COMMIT").map_err(|error| {
+                    DbError::Sqlite(format!(
+                        "reconstruct salvage recovery state commit: {error}"
+                    ))
+                })?;
                 finalize_reconstruction_candidate(conn, db_path, "reconstruct salvage")?;
             }
             Err(error) => {
                 let message = error.to_string();
-                if crate::pool::is_corruption_error_message(&message) {
-                    // Merge rolled back. Keep the archive-only candidate so
-                    // `am doctor reconstruct` can promote a heal instead of
-                    // leaving the mailbox wedged on a corrupt-but-openable source.
+                if !crate::reconstruct_idempotency::is_refusal(&error)
+                    && !crate::recovery_state::is_pending_state_recovery_refusal(&error)
+                    && crate::pool::is_corruption_error_message(&message)
+                {
+                    // Merge rolled back, including the salvage provenance.
+                    // Keep the candidate for inspection, then evaluate its
+                    // restored checkpoint authority before any promotion.
                     stats.push_warning(format!(
                         "salvage merge from {} failed with corruption ({message}); \
-                         keeping archive-only candidate so doctor can promote a heal",
+                         keeping archive-only candidate whose checkpoint authority must be checked before promotion",
                         salvage_db_path.display()
                     ));
+                    let conn = DbConn::open_file(db_path.to_str().ok_or_else(|| {
+                        DbError::Sqlite("reconstruct candidate path is not UTF-8".to_string())
+                    })?)
+                    .map_err(|error| {
+                        DbError::Sqlite(format!("reconstruct candidate recovery state: {error}"))
+                    })?;
+                    conn.execute_raw("BEGIN IMMEDIATE")
+                        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                    if let Err(error) = restore_archived_coordination_state(
+                        &conn,
+                        storage_root,
+                        true,
+                        checkpoint_manifest.as_ref(),
+                        &mut stats,
+                    ) {
+                        let _ = conn.execute_raw("ROLLBACK");
+                        return Err(error);
+                    }
+                    conn.execute_raw("COMMIT")
+                        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                    finalize_reconstruction_candidate(
+                        conn,
+                        db_path,
+                        "reconstruct archive-only recovery state",
+                    )?;
                 } else {
                     return Err(DbError::Sqlite(format!(
                         "reconstruct salvage merge from {} failed; refusing to promote the archive-only candidate because DB-only coordination state could be lost: {error}",
@@ -2360,7 +2774,8 @@ pub enum SalvageSourceVerdict {
     /// The source validates; its DB-only rows will be merged into the rebuild.
     Mergeable,
     /// The source is unreadable or corrupt. The rebuild proceeds archive-only
-    /// and records this reason as a warning on the promotable candidate.
+    /// and records this reason as a warning; promotion needs validated
+    /// checkpoint authority or explicit acceptance of unprotected state.
     DegradesToArchiveOnly(String),
     /// The source could not be validated for a non-corruption reason, so the
     /// rebuild refuses rather than silently dropping DB-only coordination
@@ -2440,6 +2855,7 @@ fn discover_agents(
     conn: &DbConn,
     agents_dir: &Path,
     project_id: i64,
+    identity_ids: Option<&ArchivedIdentityIds>,
     agent_ids: &mut HashMap<(i64, String), i64>,
     stats: &mut ReconstructStats,
 ) -> DbResult<()> {
@@ -2582,11 +2998,51 @@ fn discover_agents(
         )
         .or(legacy_deregistered_at);
 
+        let archived_id = if let Some(identity_ids) = identity_ids {
+            if archived_identity_field(Some(&profile), "project_id", "agent project")?
+                .is_some_and(|id| id != project_id)
+            {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived agent {agent_name} belongs to a conflicting project id"
+                )));
+            }
+            let archived_id = archived_identity_id(Some(&profile), "agent")?;
+            identity_ids
+                .agents
+                .get(&(project_id, agent_name.to_ascii_lowercase()))
+                .map_or(Ok(archived_id), |id| {
+                    reconcile_archived_identity_id(archived_id, *id, "agent")
+                })?
+        } else {
+            None
+        };
+        // A duplicate recorded ID is contradictory evidence, not permission to
+        // collapse unrelated profiles through INSERT OR IGNORE. The normal
+        // name deduplication remains for legacy case aliases.
+        if let Some(id) = archived_id {
+            let occupied = conn
+                .query_sync(
+                    "SELECT project_id, name FROM agents WHERE id = ?",
+                    &[Value::BigInt(id)],
+                )
+                .map_err(|error| DbError::Sqlite(format!("inspect archived agent id: {error}")))?;
+            if let Some(row) = occupied.first()
+                && (row.get_named::<i64>("project_id").ok() != Some(project_id)
+                    || row
+                        .get_named::<String>("name")
+                        .is_ok_and(|name| !name.eq_ignore_ascii_case(&agent_name)))
+            {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived agent id {id} is claimed by conflicting identities"
+                )));
+            }
+        }
         conn.execute_sync(
             "INSERT OR IGNORE INTO agents \
-             (project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy, retired_at, reaper_exempt) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy, retired_at, reaper_exempt) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
+                archived_id.map_or(Value::Null, Value::BigInt),
                 Value::BigInt(project_id),
                 Value::Text(agent_name.clone()),
                 Value::Text(program),
@@ -2610,6 +3066,11 @@ fn discover_agents(
             "name",
             &agent_name,
         )?;
+        if archived_id.is_some_and(|id| id != aid) {
+            return Err(DbError::Sqlite(format!(
+                "reconstruct: archived agent {agent_name} has conflicting numeric ids"
+            )));
+        }
         if let Some(deregistered_at) = deregistered_at {
             conn.execute_sync(
                 "INSERT OR IGNORE INTO agent_deregistrations (agent_id, deregistered_at) \
@@ -2623,6 +3084,7 @@ fn discover_agents(
             })?;
         }
         agent_ids.insert((project_id, agent_name), aid);
+        stats.archived_profile_agent_ids.insert(aid);
         stats.agents += 1;
     }
 
@@ -2793,8 +3255,19 @@ fn parse_and_insert_message(
         stats,
     );
 
-    // Ensure sender agent exists
-    let sender_id = ensure_agent_exists(conn, project_id, &sender_name, agent_ids)?;
+    let sender_id = resolve_archive_message_agent(
+        conn,
+        project_id,
+        &sender_name,
+        json_str(&msg, "sender_project").or_else(|| json_str(&msg, "sender_project_slug")),
+        agent_ids,
+        stats,
+    )?;
+
+    // Current archives retain both the sender's project key and slug. They
+    // are reproduced from the resolved sender row during DB-only repair, so
+    // attest reply metadata only when that identity preserves both fields.
+    let sender_provenance_matches = reconstructed_sender_provenance_matches(conn, sender_id, &msg)?;
 
     let (recipients_json, to_names, cc_names, bcc_names) =
         normalize_archive_recipients_json(&msg, &file_path.display().to_string(), stats);
@@ -2850,12 +3323,17 @@ fn parse_and_insert_message(
                         &msg,
                         Some(cid),
                         duplicate_thread.as_deref(),
+                        sender_provenance_matches,
                     );
                     conn.execute_sync(
                         "UPDATE messages SET archive_metadata_json = NULL \
                          WHERE id = ? AND archive_metadata_json IS NOT NULL \
-                           AND archive_metadata_json IS NOT ?",
-                        &[Value::BigInt(cid), duplicate_metadata],
+                           AND (archive_metadata_json IS NOT ? OR sender_id != ?)",
+                        &[
+                            Value::BigInt(cid),
+                            duplicate_metadata,
+                            Value::BigInt(sender_id),
+                        ],
                     )
                     .map_err(|error| {
                         DbError::Sqlite(format!(
@@ -2914,8 +3392,13 @@ fn parse_and_insert_message(
         .as_deref()
         .map_or_else(|| Value::Null, |t| Value::Text(t.to_string()));
     let topic_val = topic.map_or_else(|| Value::Null, |value| Value::Text(value.to_string()));
-    let archive_metadata =
-        reconstructed_archive_metadata(frontmatter, &msg, canonical_id, thread_id.as_deref());
+    let archive_metadata = reconstructed_archive_metadata(
+        frontmatter,
+        &msg,
+        canonical_id,
+        thread_id.as_deref(),
+        sender_provenance_matches,
+    );
 
     let message_id = if let Some(cid) = canonical_id {
         // Plain INSERT: the id was verified free above. A conflict here means
@@ -2990,7 +3473,8 @@ fn parse_and_insert_message(
             )? {
                 continue;
             }
-            let aid = ensure_agent_exists(conn, project_id, name, agent_ids)?;
+            let aid =
+                resolve_archive_message_agent(conn, project_id, name, None, agent_ids, stats)?;
             insert_recipient(conn, message_id, aid, kind)?;
             stats.recipients += 1;
         }
@@ -3000,8 +3484,8 @@ fn parse_and_insert_message(
 }
 
 /// Remove only the metadata authority of replies whose original parent no
-/// longer has one unambiguous canonical identity in the same project. Message
-/// bodies, archive artifacts and delivery rows are retained unchanged.
+/// longer has one unambiguous canonical identity in the delivery or sender's
+/// home project. Message bodies, archive artifacts and deliveries stay intact.
 fn invalidate_unresolved_archive_reply_parents(
     conn: &DbConn,
     stats: &mut ReconstructStats,
@@ -3017,10 +3501,12 @@ fn invalidate_unresolved_archive_reply_parents(
         let rows = conn
             .query_sync(
                 &format!(
-                    "SELECT id, project_id, thread_id, archive_metadata_json FROM messages \
-                     WHERE id > ? AND archive_metadata_json IS NOT NULL \
-                       AND archive_metadata_json != '{{}}' \
-                     ORDER BY id LIMIT {SALVAGE_MESSAGE_BATCH_ROWS}"
+                    "SELECT m.id, m.project_id, m.thread_id, m.archive_metadata_json, \
+                            sender.project_id AS sender_project_id \
+                     FROM messages m LEFT JOIN agents sender ON sender.id = m.sender_id \
+                     WHERE m.id > ? AND m.archive_metadata_json IS NOT NULL \
+                       AND m.archive_metadata_json != '{{}}' \
+                     ORDER BY m.id LIMIT {SALVAGE_MESSAGE_BATCH_ROWS}"
                 ),
                 &[Value::BigInt(floor)],
             )
@@ -3037,6 +3523,13 @@ fn invalidate_unresolved_archive_reply_parents(
             let project_id = row.get_named::<i64>("project_id").map_err(|error| {
                 DbError::Sqlite(format!("reconstruct: decode reply project: {error}"))
             })?;
+            let sender_project_id =
+                row.get_named::<Option<i64>>("sender_project_id")
+                    .map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "reconstruct: decode reply sender project: {error}"
+                        ))
+                    })?;
             let thread_id = row
                 .get_named::<Option<String>>("thread_id")
                 .map_err(|error| {
@@ -3051,7 +3544,6 @@ fn invalidate_unresolved_archive_reply_parents(
                 .and_then(|metadata| metadata.get("reply_to").and_then(serde_json::Value::as_i64));
             if let Some(parent) = parent
                 && !generated_ids.contains(&parent)
-                && !ambiguous_parents.contains(&(project_id, parent))
             {
                 let parent_rows = conn
                     .query_sync(
@@ -3070,7 +3562,20 @@ fn invalidate_unresolved_archive_reply_parents(
                                 "reconstruct: decode original parent project: {error}"
                             ))
                         })?;
-                    if parent_project == project_id {
+                    // Qualified replies live in the recipient's project, but
+                    // their immediate parent belongs to the replying sender's
+                    // home project. Sender provenance was validated before
+                    // archive metadata was admitted; use that resolved FK.
+                    let parent_is_scoped =
+                        parent_project == project_id || Some(parent_project) == sender_project_id;
+                    // A sender-home parent can lose its numeric ID to a row
+                    // in the delivery project. Neither that unrelated winner
+                    // nor traversal order may retarget the reply to it.
+                    let parent_is_ambiguous = ambiguous_parents.contains(&(parent_project, parent))
+                        || sender_project_id.is_some_and(|sender_project| {
+                            ambiguous_parents.contains(&(sender_project, parent))
+                        });
+                    if parent_is_scoped && !parent_is_ambiguous {
                         continue;
                     }
                 }
@@ -3093,10 +3598,58 @@ fn invalidate_unresolved_archive_reply_parents(
     if invalidated > 0 {
         stats.push_warning(format!(
             "Retained {invalidated} reconstructed reply message(s) with unknown archive metadata \
-             because their original parent identity was missing, remapped, cross-project or ambiguous"
+             because their original parent identity was missing, remapped, outside its project scope or ambiguous"
         ));
     }
     Ok(())
+}
+
+/// Sender project fields are ordinary current-envelope fields, not opaque
+/// extensions. They can be reconstructed from the sender foreign key only
+/// when every provided field agrees with that resolved project's identity.
+fn reconstructed_sender_provenance_matches(
+    conn: &DbConn,
+    sender_id: i64,
+    message: &serde_json::Value,
+) -> DbResult<bool> {
+    let project = message.get("sender_project");
+    let slug = message.get("sender_project_slug");
+    if project.is_none() && slug.is_none() {
+        return Ok(true);
+    }
+    if [project, slug].into_iter().flatten().any(|value| {
+        value
+            .as_str()
+            .is_none_or(|identity| identity.trim().is_empty())
+    }) {
+        return Ok(false);
+    }
+    let rows = conn
+        .query_sync(
+            "SELECT p.human_key, p.slug FROM agents a \
+             JOIN projects p ON p.id = a.project_id WHERE a.id = ?",
+            &[Value::BigInt(sender_id)],
+        )
+        .map_err(|error| {
+            DbError::Sqlite(format!(
+                "reconstruct: inspect sender project provenance: {error}"
+            ))
+        })?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    let human_key = row.get_named::<String>("human_key").map_err(|error| {
+        DbError::Sqlite(format!("reconstruct: decode sender project key: {error}"))
+    })?;
+    let project_slug = row.get_named::<String>("slug").map_err(|error| {
+        DbError::Sqlite(format!("reconstruct: decode sender project slug: {error}"))
+    })?;
+    Ok(project
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|value| value == human_key.as_str())
+        && slug
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|value| value == project_slug.as_str()))
 }
 
 /// Retain only complete, understood archive metadata. Unknown extensions and
@@ -3107,27 +3660,53 @@ fn reconstructed_archive_metadata(
     message: &serde_json::Value,
     canonical_id: Option<i64>,
     thread_id: Option<&str>,
+    sender_provenance_matches: bool,
 ) -> Value {
     #[derive(serde::Deserialize)]
     struct ReplyProjection {
         #[serde(default, deserialize_with = "deserialize_recovered_reply_parent")]
         reply_to: Option<i64>,
+        #[serde(default)]
+        sender_project: Option<String>,
+        #[serde(default)]
+        sender_project_slug: Option<String>,
     }
-    let Some(id) = canonical_id else {
+    let Some(id) = canonical_id.filter(|_| sender_provenance_matches) else {
         return Value::Null;
     };
     // Decode from the original JSON too: Value has already collapsed any
-    // duplicate keys, while the typed parent projection rejects ambiguity.
+    // duplicate keys, while the typed projection rejects ambiguous reply
+    // parents and sender project fields.
     let Ok(parent_projection) = serde_json::from_str::<ReplyProjection>(raw) else {
         return Value::Null;
     };
     let Some(object) = message.as_object() else {
         return Value::Null;
     };
+    // Absence is the legacy format. An explicit null or empty identity is
+    // not absence and cannot be reproduced from the resolved sender row.
+    if [
+        (
+            "sender_project",
+            parent_projection.sender_project.as_deref(),
+        ),
+        (
+            "sender_project_slug",
+            parent_projection.sender_project_slug.as_deref(),
+        ),
+    ]
+    .into_iter()
+    .any(|(key, value)| {
+        object.contains_key(key) && value.is_none_or(|identity| identity.trim().is_empty())
+    }) {
+        return Value::Null;
+    }
     if object.keys().any(|key| {
         !matches!(
             key.as_str(),
             "id" | "from"
+                | "sender_project"
+                | "sender_project_slug"
                 | "to"
                 | "cc"
                 | "bcc"
@@ -3189,7 +3768,83 @@ fn validated_recovered_archive_metadata(
     )
 }
 
+/// Resolve an archived message participant using project-qualified evidence,
+/// then local identity, then one unambiguous archived profile elsewhere.
+/// Legacy envelopes omit sender project information, but a global profile pass
+/// still recovers the common cross-project case without inventing an agent.
+fn resolve_archive_message_agent(
+    conn: &DbConn,
+    project_id: i64,
+    raw_name: &str,
+    explicit_project: Option<&str>,
+    agent_ids: &mut HashMap<(i64, String), i64>,
+    stats: &mut ReconstructStats,
+) -> DbResult<i64> {
+    let qualified = raw_name
+        .strip_prefix("project:")
+        .and_then(|rest| rest.rsplit_once('#').map(|(project, name)| (name, project)))
+        .or_else(|| raw_name.split_once('@'));
+    let (name, qualified_project) = qualified.map_or((raw_name, None), |(name, project)| {
+        (name.trim(), Some(project.trim()))
+    });
+    let explicit_project = explicit_project.or(qualified_project);
+    if name.is_empty() || explicit_project.is_some_and(|project| project.trim().is_empty()) {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: empty project-qualified agent identity {raw_name:?}"
+        )));
+    }
+    if let Some(project) = explicit_project {
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM projects WHERE slug = ? OR human_key = ?",
+                &[
+                    Value::Text(project.to_string()),
+                    Value::Text(project.to_string()),
+                ],
+            )
+            .map_err(|error| DbError::Sqlite(format!("resolve archived agent project: {error}")))?;
+        let [row] = rows.as_slice() else {
+            return Err(DbError::Sqlite(format!(
+                "reconstruct: agent {name:?} names missing or ambiguous project {project:?}"
+            )));
+        };
+        let explicit_id = row
+            .get_named::<i64>("id")
+            .map_err(|error| DbError::Sqlite(format!("decode archived agent project: {error}")))?;
+        return ensure_agent_exists(conn, explicit_id, name, agent_ids);
+    }
+
+    if let Some((_, id)) = agent_ids
+        .iter()
+        .find(|((pid, candidate), _)| *pid == project_id && candidate.eq_ignore_ascii_case(name))
+    {
+        return Ok(*id);
+    }
+    let candidates: BTreeSet<i64> = agent_ids
+        .iter()
+        .filter(|((_, candidate), id)| {
+            candidate.eq_ignore_ascii_case(name) && stats.archived_profile_agent_ids.contains(*id)
+        })
+        .map(|(_, id)| *id)
+        .collect();
+    if candidates.len() == 1 {
+        return Ok(*candidates.first().expect("one archived profile"));
+    }
+    if candidates.len() > 1 {
+        stats.push_warning(format!(
+            "Archive participant {name:?} is ambiguous across {} other projects; \
+             retained a local placeholder instead of assigning another agent's identity",
+            candidates.len()
+        ));
+    }
+    ensure_agent_exists(conn, project_id, name, agent_ids)
+}
+
 /// Ensure an agent row exists, creating a placeholder if needed.
+///
+/// Reservations are project-local and use this directly. Message identities
+/// must first use `resolve_archive_message_agent` because a real cross-project
+/// participant must never be replaced by a same-named local placeholder.
 fn ensure_agent_exists(
     conn: &DbConn,
     project_id: i64,
@@ -4055,7 +4710,7 @@ fn discover_file_reservations(
     Ok(())
 }
 
-fn sanitize_reconstructed_thread_id(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_reconstructed_thread_id(raw: &str) -> Option<String> {
     let sanitized: String = raw
         .trim()
         .chars()
@@ -4111,6 +4766,12 @@ fn message_row_identity(conn: &DbConn, message_id: i64) -> DbResult<Option<(i64,
     Ok(Some((pid, created_ts, subject)))
 }
 
+// Every archive and salvage insertion binds created_ts as an integer in
+// this newly constructed candidate. Comparing the column directly lets the
+// (project_id, created_ts) index seek to one timestamp, including on misses.
+const MESSAGE_IDENTITY_LOOKUP_SQL: &str = "SELECT id FROM messages \
+    WHERE project_id = ? AND created_ts = ? AND subject = ? LIMIT 1";
+
 /// Find a message in `project_id` matching the stable identity fields
 /// (`created_ts`, `subject`), regardless of its numeric id. Used by salvage
 /// to recognize content the candidate already carries under a different id
@@ -4123,8 +4784,7 @@ fn message_identity_existing_id(
 ) -> DbResult<Option<i64>> {
     let rows = conn
         .query_sync(
-            "SELECT id FROM messages \
-             WHERE project_id = ? AND CAST(created_ts AS INTEGER) = ? AND subject = ? LIMIT 1",
+            MESSAGE_IDENTITY_LOOKUP_SQL,
             &[
                 Value::BigInt(project_id),
                 Value::BigInt(created_ts),
@@ -4147,6 +4807,24 @@ fn message_identity_already_present(
     subject: &str,
 ) -> DbResult<bool> {
     Ok(message_identity_existing_id(conn, project_id, created_ts, subject)?.is_some())
+}
+
+fn restore_salvaged_sender_identity(
+    conn: &DbConn,
+    message_id: i64,
+    mapped_sender: Option<i64>,
+) -> DbResult<()> {
+    // A matching message's readable source can disambiguate legacy envelopes
+    // that stored only a bare sender name. Missing source identities still
+    // leave the archive sender untouched; never fabricate a dedup placeholder.
+    if let Some(sender_id) = mapped_sender {
+        conn.execute_sync(
+            "UPDATE messages SET sender_id = ? WHERE id = ?",
+            &[Value::BigInt(sender_id), Value::BigInt(message_id)],
+        )
+        .map_err(|error| DbError::Sqlite(format!("restore salvaged sender: {error}")))?;
+    }
+    Ok(())
 }
 
 fn message_project_id(conn: &DbConn, message_id: i64) -> DbResult<Option<i64>> {
@@ -4322,6 +5000,36 @@ fn merge_salvaged_created_at(current_created_at: i64, salvaged_created_at: i64) 
 /// identity on every recovery and refused promotion (br-r6awv).
 fn salvage_ts_or_zero<E>(value: Result<i64, E>) -> i64 {
     value.unwrap_or(0)
+}
+
+/// A non-NULL receipt or expiry must never silently become NULL on a decode
+/// failure. Missing legacy columns are disclosed by the schema provenance gate;
+/// present values must be integers or unambiguous legacy timestamp text.
+fn salvage_optional_timestamp(
+    row: &sqlmodel_core::Row,
+    column: &str,
+    present: bool,
+) -> DbResult<Option<i64>> {
+    if !present {
+        return Ok(None);
+    }
+    match row.get_named::<Option<i64>>(column) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let parsed = row.get_named::<String>(column).ok().and_then(|value| {
+                let value = value.trim();
+                value
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| crate::iso_to_micros(&value.replacen(' ', "T", 1)))
+            });
+            parsed.map(Some).ok_or_else(|| {
+                DbError::Sqlite(format!(
+                    "reconstruct salvage: cannot decode non-null {column}; refusing to erase receipt/contact state: {error}"
+                ))
+            })
+        }
+    }
 }
 
 fn merge_salvaged_inception_ts(current_inception_ts: i64, salvaged_inception_ts: i64) -> i64 {
@@ -4717,10 +5425,103 @@ fn enrich_existing_agent_from_salvage(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+/// Missing tables and optional-column defaults are useful for inspecting old or
+/// damaged images, but cannot prove that database-only state was recovered.
+/// Keep that distinction separate from SQLite integrity and merge success.
+fn salvage_has_required_state_schema(
+    conn: &DbConn,
+    source: &Path,
+    stats: &mut ReconstructStats,
+) -> DbResult<bool> {
+    let required: &[(&str, &[&str])] = &[
+        ("projects", &["id", "slug", "human_key"]),
+        ("agents", &["id", "project_id", "name"]),
+        ("messages", &["id", "project_id", "sender_id"]),
+        (
+            "message_recipients",
+            &["message_id", "agent_id", "kind", "read_ts", "ack_ts"],
+        ),
+        (
+            "project_mailbox_receipts",
+            &["message_id", "agent_id", "read_ts", "ack_ts"],
+        ),
+        ("agent_links", &["status", "expires_ts"]),
+        ("products", &["id", "product_uid", "name"]),
+        ("product_project_links", &["product_id", "project_id"]),
+    ];
+    let mut complete = true;
+    for (table, required_columns) in required {
+        if !table_exists(conn, table)? {
+            complete = false;
+            stats.push_warning(format!(
+                "salvage source {} lacks required state table {table}; candidate inspection is allowed but promotion requires explicit state-loss acceptance",
+                source.display()
+            ));
+            continue;
+        }
+        let columns = table_columns(conn, table)?;
+        let missing = required_columns
+            .iter()
+            .copied()
+            .filter(|column| !columns.contains(*column))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            complete = false;
+            stats.push_warning(format!(
+                "salvage source {} lacks required state schema {table}.{{{}}}; candidate inspection is allowed but promotion requires explicit state-loss acceptance",
+                source.display(),
+                missing.join(", ")
+            ));
+        }
+    }
+    // The delivery-history merger separately checks migration, trigger and
+    // sequence authority, including legacy sources predating delivery cursors.
+    Ok(complete)
+}
+
 fn merge_salvaged_database(
     target_db_path: &Path,
     salvage_db_path: &Path,
+    reservation_provenance: &ReservationReplayProvenance,
+    stats: &mut ReconstructStats,
+    clock: Option<&crate::timestamps::MailboxClock>,
+) -> DbResult<DbConn> {
+    // An admitted readable source may carry committed retry protection that
+    // the archive cannot reconstruct. Inspect it before any merge error can
+    // be mistaken for permission to publish an archive-only candidate. Keep
+    // this read transaction open through the merge so its authority and rows
+    // come from the same source snapshot.
+    let salvage_conn = open_read_only_salvage_db(salvage_db_path)
+        .map_err(crate::reconstruct_idempotency::protect_error)?;
+    salvage_conn
+        .execute_raw("BEGIN DEFERRED;")
+        .map_err(|error| {
+            crate::reconstruct_idempotency::protect_error(DbError::Sqlite(error.to_string()))
+        })?;
+    let cutoff = match clock {
+        Some(clock) => clock.now_micros()?,
+        None => crate::now_micros(),
+    };
+    let send_recovery = crate::reconstruct_idempotency::inspect_source_at(&salvage_conn, cutoff)?;
+    let pending_recovery = crate::recovery_state::inspect_pending_state_source(&salvage_conn)?;
+    pending_recovery.protect_merge(send_recovery.protect_merge(merge_salvaged_database_inner(
+        target_db_path,
+        salvage_db_path,
+        salvage_conn,
+        &send_recovery,
+        &pending_recovery,
+        reservation_provenance,
+        stats,
+    )))
+}
+
+#[allow(clippy::too_many_lines)]
+fn merge_salvaged_database_inner(
+    target_db_path: &Path,
+    salvage_db_path: &Path,
+    salvage_conn: DbConn,
+    send_recovery: &crate::reconstruct_idempotency::SendClaimRecovery,
+    pending_recovery: &crate::recovery_state::PendingStateRecovery,
     reservation_provenance: &ReservationReplayProvenance,
     stats: &mut ReconstructStats,
 ) -> DbResult<DbConn> {
@@ -4736,8 +5537,6 @@ fn merge_salvaged_database(
             target_db_path.display()
         ))
     })?;
-    let salvage_conn = open_read_only_salvage_db(salvage_db_path)?;
-
     let has_projects = table_exists(&salvage_conn, "projects")?;
     let has_agents = table_exists(&salvage_conn, "agents")?;
     let has_agent_deregistrations = table_exists(&salvage_conn, "agent_deregistrations")?;
@@ -4784,9 +5583,12 @@ fn merge_salvaged_database(
             "Salvage database {} contained none of the expected mail/product tables",
             salvage_db_path.display()
         ));
+        stats.salvage = ReconstructionSalvage::Incomplete;
         return Ok(target_conn);
     }
 
+    let complete_state_schema =
+        salvage_has_required_state_schema(&salvage_conn, salvage_db_path, stats)?;
     target_conn
         .execute_raw("BEGIN IMMEDIATE;")
         .map_err(|e| DbError::Sqlite(format!("reconstruct salvage: begin transaction: {e}")))?;
@@ -5719,9 +6521,9 @@ fn merge_salvaged_database(
                     DbError::Sqlite(format!("reconstruct salvage: query agent_links: {e}"))
                 })?;
             // #219: without identity maps every link is unmappable by
-            // definition. The per-row skip logic below handles each one
-            // (regenerable handshake state must never refuse a recovery);
-            // this blanket note just makes the cause obvious in the log.
+            // definition. The per-row skip logic below keeps an inspectable
+            // candidate; those skips require explicit state-loss acceptance
+            // before promotion. This note makes the cause obvious in the log.
             if !agent_link_rows.is_empty() && (project_id_map.is_empty() || agent_id_map.is_empty())
             {
                 stats.push_warning(format!(
@@ -5757,9 +6559,8 @@ fn merge_salvaged_database(
                 // dangling cross-generation artifact (a write that raced a
                 // recovery promotion referenced identities the salvage
                 // source never held). Auto-handshake links regenerate on the
-                // next send; skipping one row is strictly better than
-                // refusing the entire recovery with "unmapped origin agent"
-                // forever. Skips are itemized and counted.
+                // next send. Skips are itemized and counted so an operator
+                // can inspect the candidate and explicitly accept the loss.
                 let link_label = format!(
                     "{source_origin_project_id}/{source_origin_agent_id}->{source_peer_project_id}/{source_peer_agent_id}"
                 );
@@ -5794,9 +6595,15 @@ fn merge_salvaged_database(
                     continue;
                 }
 
-                let link_status = row
-                    .get_named::<String>("status")
-                    .unwrap_or_else(|_| "pending".to_string());
+                let link_status = if agent_link_columns.contains("status") {
+                    row.get_named::<String>("status").map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "reconstruct salvage: cannot decode contact status for {link_label}; refusing to replace it with pending: {error}"
+                        ))
+                    })?
+                } else {
+                    "pending".to_string()
+                };
                 let reason = row.get_named::<String>("reason").unwrap_or_default();
                 // created_ts is optional on legacy agent_links. A missing
                 // column must stay deterministic (0), not `now_micros()`, but
@@ -5805,13 +6612,26 @@ fn merge_salvaged_database(
                 let decoded_created_ts = row.get_named::<i64>("created_ts").ok();
                 let created_ts = decoded_created_ts.unwrap_or(0);
                 let updated_ts = row.get_named::<i64>("updated_ts").unwrap_or(created_ts);
-                let expires_ts = row.get_named::<i64>("expires_ts").ok();
-                if decoded_created_ts.is_some_and(|ts| ts <= 0) || updated_ts < created_ts {
+                let expires_ts = salvage_optional_timestamp(
+                    row,
+                    "expires_ts",
+                    agent_link_columns.contains("expires_ts"),
+                )?;
+                if decoded_created_ts.is_some_and(|ts| ts <= 0) {
                     stats.push_warning(format!(
-                        "skipped salvaged agent_link {link_label}: invalid timestamp ordering ({created_ts}, {updated_ts})"
+                        "skipped salvaged agent_link {link_label}: invalid creation timestamp {created_ts}"
                     ));
                     stats.salvaged_rows_skipped_unmapped += 1;
                     continue;
+                }
+                if updated_ts < created_ts {
+                    // Contact decisions come from the readable source, not
+                    // wall-clock ordering. A clock correction can put a later
+                    // block before its creation timestamp; dropping it would
+                    // let an older archived approval replace that decision.
+                    stats.push_warning(format!(
+                        "salvaged agent_link {link_label} update timestamp {updated_ts} precedes creation timestamp {created_ts}; preserving the readable source contact decision and exact timestamps"
+                    ));
                 }
 
                 let existing_links = target_conn
@@ -6341,12 +7161,22 @@ fn merge_salvaged_database(
                     // same salvage row a new identity on every recovery and
                     // prevent matching the archive copy (br-r6awv).
                     let source_created_ts = row.get_named::<i64>("created_ts").unwrap_or(0);
+                    let source_sender_id = row.get_named::<i64>("sender_id").map_err(|e| {
+                        DbError::Sqlite(format!(
+                            "reconstruct salvage: decode sender_id for message {source_message_id}: {e}"
+                        ))
+                    })?;
                     if let Some((existing_pid, existing_created_ts, existing_subject)) =
                         message_row_identity(&target_conn, source_message_id)?
                         && existing_pid == target_project_id
                         && existing_created_ts == source_created_ts
                         && existing_subject == source_subject
                     {
+                        restore_salvaged_sender_identity(
+                            &target_conn,
+                            source_message_id,
+                            agent_id_map.get(&source_sender_id).copied(),
+                        )?;
                         message_id_map.insert(source_message_id, source_message_id);
                         continue;
                     }
@@ -6362,15 +7192,15 @@ fn merge_salvaged_database(
                         source_created_ts,
                         &source_subject,
                     )? {
+                        restore_salvaged_sender_identity(
+                            &target_conn,
+                            existing_id,
+                            agent_id_map.get(&source_sender_id).copied(),
+                        )?;
                         message_id_map.insert(source_message_id, existing_id);
                         continue;
                     }
 
-                    let source_sender_id = row.get_named::<i64>("sender_id").map_err(|e| {
-                    DbError::Sqlite(format!(
-                        "reconstruct salvage: decode sender_id for message {source_message_id}: {e}"
-                    ))
-                })?;
                     // #219: a sender identity missing from the salvage source
                     // must not drop the message (that is real content) and
                     // must not wedge the recovery. Substitute a placeholder
@@ -6379,13 +7209,9 @@ fn merge_salvaged_database(
                     let target_sender_id = if let Some(mapped) =
                         agent_id_map.get(&source_sender_id).copied()
                     {
-                        if agent_project_id(&target_conn, mapped)? != Some(target_project_id) {
-                            stats.push_warning(format!(
-                                "skipped salvaged message {source_message_id}: sender {source_sender_id} maps outside project {source_project_id} (cross-generation artifact); the canonical archive copy is authoritative"
-                            ));
-                            stats.salvaged_rows_skipped_unmapped += 1;
-                            continue;
-                        }
+                        // Cross-project sends retain the sender's real home
+                        // project. Its presence in agent_id_map, not equality
+                        // with the delivery project, establishes identity.
                         mapped
                     } else {
                         let placeholder_name = format!("unknown-agent-{source_sender_id}");
@@ -6557,6 +7383,28 @@ fn merge_salvaged_database(
             }
         }
 
+        if table_exists(&salvage_conn, "message_thread_assignments")? {
+            // The readable source can contain a newer committed move whose
+            // journal publication was interrupted. Import it before archive
+            // overlays; replay's revision check prevents an older checkpoint
+            // from rolling it back. Retained ledger rows resolve by full stable
+            // identity even when their live message was already pruned.
+            crate::recovery_state::visit_current_thread_assignments(
+                &salvage_conn,
+                &mut |record| {
+                    if let crate::recovery_state::RecoveryRecord::ThreadAssignment(assignment) =
+                        record
+                    {
+                        crate::reconstruct_state::restore_thread_assignment(
+                            &target_conn,
+                            assignment,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
         if has_recipients {
             let recipient_columns = table_columns(&salvage_conn, "message_recipients")?;
             let recipient_select = build_salvage_select(
@@ -6619,8 +7467,9 @@ fn merge_salvaged_database(
                 })?;
                     // #219: recipient rows carry per-recipient read/ack
                     // state. A dangling agent or message reference is a
-                    // cross-generation artifact; losing one recipient's read
-                    // state is trivial next to refusing the whole recovery.
+                    // cross-generation artifact. Preserve the remaining rows
+                    // for inspection, but the skip makes promotion require
+                    // explicit state-loss acceptance (GH#404).
                     let Some(target_agent_id) = agent_id_map.get(&source_agent_id).copied() else {
                         stats.push_warning(format!(
                             "skipped salvaged recipient state for message {source_message_id}: agent id {source_agent_id} is absent from the salvage source"
@@ -6628,12 +7477,6 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     };
-                    let target_agent_project_id = agent_project_id(&target_conn, target_agent_id)?
-                    .ok_or_else(|| {
-                        DbError::Sqlite(format!(
-                            "reconstruct salvage: mapped target agent {target_agent_id} is missing"
-                        ))
-                    })?;
                     let Some(target_message_id) = message_id_map.get(&source_message_id).copied()
                     else {
                         stats.push_warning(format!(
@@ -6642,30 +7485,25 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     };
-                    let target_message_project_id = message_project_id(
-                    &target_conn,
-                    target_message_id,
-                )?
-                .ok_or_else(|| {
-                    DbError::Sqlite(format!(
-                        "reconstruct salvage: mapped target message {target_message_id} is missing"
-                    ))
-                })?;
-                    if target_agent_project_id != target_message_project_id {
-                        stats.push_warning(format!(
-                            "skipped salvaged recipient state for message {source_message_id}: agent {source_agent_id} maps outside the message project (cross-generation artifact)"
-                        ));
-                        stats.salvaged_rows_skipped_unmapped += 1;
-                        continue;
-                    }
+                    // Contact-handshake threads can retain recipients from
+                    // another project (GH#251). Both stable identity mappings
+                    // must exist, but their home projects need not be equal.
                     let raw_kind = row.get_named::<String>("kind").ok();
                     let kind = normalize_salvaged_recipient_kind(
                         raw_kind.as_deref(),
                         target_message_id,
                         stats,
                     );
-                    let read_ts = row.get_named::<i64>("read_ts").ok();
-                    let ack_ts = row.get_named::<i64>("ack_ts").ok();
+                    let read_ts = salvage_optional_timestamp(
+                        row,
+                        "read_ts",
+                        recipient_columns.contains("read_ts"),
+                    )?;
+                    let ack_ts = salvage_optional_timestamp(
+                        row,
+                        "ack_ts",
+                        recipient_columns.contains("ack_ts"),
+                    )?;
                     recipient_json_updates.insert(target_message_id);
 
                     let existing_rows = target_conn
@@ -6729,12 +7567,9 @@ fn merge_salvaged_database(
                             "salvaged recipient ({target_message_id}, {target_agent_id}) has conflicting kinds {current_kind:?} (candidate) and {kind:?} (salvage); adopted the salvage kind to preserve DB coordination-state continuity"
                         ));
                     }
-                    let current_read_ts = existing_row
-                        .get_named::<Option<i64>>("read_ts")
-                        .unwrap_or_default();
-                    let current_ack_ts = existing_row
-                        .get_named::<Option<i64>>("ack_ts")
-                        .unwrap_or_default();
+                    let current_read_ts =
+                        salvage_optional_timestamp(existing_row, "read_ts", true)?;
+                    let current_ack_ts = salvage_optional_timestamp(existing_row, "ack_ts", true)?;
                     if current_read_ts != read_ts
                         || current_ack_ts != ack_ts
                         || current_kind != kind
@@ -6843,8 +7678,8 @@ fn merge_salvaged_database(
                         stats.salvaged_rows_skipped_unmapped += 1;
                         continue;
                     }
-                    let read_ts = row.get_named::<i64>("read_ts").ok();
-                    let ack_ts = row.get_named::<i64>("ack_ts").ok();
+                    let read_ts = salvage_optional_timestamp(row, "read_ts", true)?;
+                    let ack_ts = salvage_optional_timestamp(row, "ack_ts", true)?;
                     for (sql, params) in [
                         (
                             "INSERT OR IGNORE INTO project_mailbox_receipts \
@@ -6884,6 +7719,25 @@ fn merge_salvaged_database(
             sync_reconstructed_message_recipients_json(&target_conn, message_id)?;
         }
 
+        let pending_state = crate::reconstruct_state::restore_pending_state(
+            &salvage_conn,
+            &target_conn,
+            pending_recovery,
+        )?;
+        stats.salvaged_recipients += pending_state.direct_receipts;
+        stats.salvaged_project_mailbox_receipts += pending_state.shared_receipts;
+
+        crate::reconstruct_idempotency::salvage_send_claims(
+            &salvage_conn,
+            &target_conn,
+            &project_id_map,
+            &agent_id_map,
+            &message_id_map,
+            &reservation_id_map,
+            &coalesced_reservation_targets,
+            send_recovery,
+        )?;
+
         // ATC telemetry now lives in the independent sidecar DB (atc.sqlite3),
         // which salvage/reconstruct never replaces (br-bvq1x.11.7). The rebuilt
         // primary mailbox DB has no atc_* tables, so there is nothing to salvage
@@ -6911,28 +7765,8 @@ fn merge_salvaged_database(
             )));
         }
 
-        let cross_project_recipients = target_conn
-            .query_sync(
-                "SELECT mr.message_id AS message_id, mr.agent_id AS agent_id \
-                 FROM message_recipients mr \
-                 JOIN messages m ON m.id = mr.message_id \
-                 JOIN agents a ON a.id = mr.agent_id \
-                 WHERE m.project_id <> a.project_id LIMIT 1",
-                &[],
-            )
-            .map_err(|e| {
-                DbError::Sqlite(format!(
-                    "reconstruct salvage: verify recipient ownership: {e}"
-                ))
-            })?;
-        if let Some(row) = cross_project_recipients.first() {
-            let message_id = row.get_named::<i64>("message_id").unwrap_or_default();
-            let agent_id = row.get_named::<i64>("agent_id").unwrap_or_default();
-            return Err(DbError::Sqlite(format!(
-                "reconstruct salvage: recipient agent {agent_id} is attached to message {message_id} from another project; refusing promotion"
-            )));
-        }
-
+        // Foreign keys check existence without rejecting legal cross-project
+        // senders/recipients merely because their home differs from delivery.
         let foreign_key_failures = target_conn
             .query_sync("PRAGMA foreign_key_check", &[])
             .map_err(|e| {
@@ -6968,12 +7802,252 @@ fn merge_salvaged_database(
             "reconstruct salvage: commit transaction: {e}"
         )));
     }
+    stats.salvage = if complete_state_schema
+        && stats.salvaged_rows_skipped_unmapped == 0
+        && stats.salvaged_placeholder_senders == 0
+    {
+        ReconstructionSalvage::Merged
+    } else {
+        ReconstructionSalvage::Incomplete
+    };
     Ok(target_conn)
 }
 
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ArchivedIdentityIds {
+    /// The exact checkpoint used for identity discovery; absence is evidence too.
+    checkpoint_manifest: Option<crate::recovery_state::Manifest>,
+    projects: HashMap<String, crate::recovery_state::ProjectIdentity>,
+    agents: HashMap<(i64, String), i64>,
+    project_owners: HashMap<i64, String>,
+    agent_owners: HashMap<i64, (i64, String)>,
+    products: HashMap<i64, crate::recovery_state::ProductRecord>,
+    product_uids: HashMap<String, i64>,
+    product_names: HashMap<String, i64>,
+}
+
+impl ArchivedIdentityIds {
+    fn read(storage_root: &Path) -> DbResult<Self> {
+        use crate::recovery_state::RecoveryRecord;
+        let mut ids = Self::default();
+        let manifest = crate::recovery_state::visit_records(storage_root, |record| {
+            match record {
+                RecoveryRecord::Project(project) => ids.project(project)?,
+                RecoveryRecord::Agent(agent) => ids.agent(agent)?,
+                RecoveryRecord::Receipt(receipt) => {
+                    ids.project(receipt.message_project)?;
+                    ids.agent(receipt.agent)?;
+                }
+                RecoveryRecord::Contact(contact) => {
+                    ids.agent(contact.from)?;
+                    ids.agent(contact.to)?;
+                }
+                RecoveryRecord::ThreadAssignment(assignment) => {
+                    ids.project(assignment.message_project)?;
+                    ids.agent(assignment.sender)?;
+                }
+                RecoveryRecord::Product(product) => ids.product(product)?,
+                RecoveryRecord::ProductLink(link) => {
+                    ids.product(link.product)?;
+                    ids.project(link.project)?;
+                }
+            }
+            Ok(())
+        })?;
+        ids.checkpoint_manifest = manifest;
+        Ok(ids)
+    }
+
+    fn project(&mut self, project: crate::recovery_state::ProjectIdentity) -> DbResult<()> {
+        if project.id <= 0
+            || project.slug.is_empty()
+            || !Path::new(&project.human_key).is_absolute()
+            || self
+                .projects
+                .get(&project.slug)
+                .is_some_and(|old| *old != project)
+            || self
+                .project_owners
+                .get(&project.id)
+                .is_some_and(|slug| *slug != project.slug)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery project identity".to_string(),
+            ));
+        }
+        self.project_owners.insert(project.id, project.slug.clone());
+        self.projects.insert(project.slug.clone(), project);
+        Ok(())
+    }
+
+    fn agent(&mut self, agent: crate::recovery_state::AgentIdentity) -> DbResult<()> {
+        self.project(agent.project.clone())?;
+        let key = (agent.project.id, agent.name.to_ascii_lowercase());
+        if agent.id <= 0
+            || agent.name.trim().is_empty()
+            || self.agents.get(&key).is_some_and(|id| *id != agent.id)
+            || self
+                .agent_owners
+                .get(&agent.id)
+                .is_some_and(|owner| *owner != key)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery agent identity".to_string(),
+            ));
+        }
+        self.agent_owners.insert(agent.id, key.clone());
+        self.agents.insert(key, agent.id);
+        Ok(())
+    }
+
+    fn product(&mut self, product: crate::recovery_state::ProductRecord) -> DbResult<()> {
+        if product.id <= 0
+            || product.product_uid.trim().is_empty()
+            || product.name.trim().is_empty()
+            || self
+                .products
+                .get(&product.id)
+                .is_some_and(|old| *old != product)
+            || self
+                .product_uids
+                .get(&product.product_uid)
+                .is_some_and(|id| *id != product.id)
+            || self
+                .product_names
+                .get(&product.name)
+                .is_some_and(|id| *id != product.id)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery product identity".to_string(),
+            ));
+        }
+        self.product_uids
+            .insert(product.product_uid.clone(), product.id);
+        self.product_names.insert(product.name.clone(), product.id);
+        self.products.insert(product.id, product);
+        Ok(())
+    }
+}
+
+fn reconcile_archived_identity_id(
+    metadata_id: Option<i64>,
+    checkpoint_id: i64,
+    kind: &str,
+) -> DbResult<Option<i64>> {
+    if metadata_id.is_some_and(|id| id != checkpoint_id) {
+        return Err(DbError::Sqlite(format!(
+            "reconstruct: archived {kind} id conflicts with its recovery identity"
+        )));
+    }
+    Ok(Some(checkpoint_id))
+}
+
+fn read_optional_identity_metadata(path: &Path) -> Option<serde_json::Value> {
+    read_archive_text_capped(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+}
+
+fn archived_identity_id(metadata: Option<&serde_json::Value>, kind: &str) -> DbResult<Option<i64>> {
+    archived_identity_field(metadata, "id", kind)
+}
+
+fn archived_identity_field(
+    metadata: Option<&serde_json::Value>,
+    field: &str,
+    kind: &str,
+) -> DbResult<Option<i64>> {
+    let Some(id) = metadata.and_then(|metadata| metadata.get(field)) else {
+        return Ok(None);
+    };
+    if id.is_null() {
+        return Ok(None);
+    }
+    id.as_i64().filter(|id| *id > 0).map(Some).ok_or_else(|| {
+        DbError::Sqlite(format!(
+            "reconstruct: archived {kind} id must be a positive integer"
+        ))
+    })
+}
+
+fn reserve_archived_identity_ids(
+    conn: &DbConn,
+    projects: &[(String, PathBuf)],
+    identities: &ArchivedIdentityIds,
+) -> DbResult<HashMap<String, i64>> {
+    let mut project_floor = identities
+        .projects
+        .values()
+        .map(|project| project.id)
+        .max()
+        .unwrap_or(0);
+    let mut agent_floor = identities.agents.values().copied().max().unwrap_or(0);
+    let mut project_ids = HashMap::new();
+    let mut project_owners = identities.project_owners.clone();
+    for (slug, path) in projects {
+        let metadata = read_optional_identity_metadata(&path.join("project.json"));
+        let mut project_id = archived_identity_id(metadata.as_ref(), "project")?;
+        if let Some(identity) = identities.projects.get(slug) {
+            project_id = reconcile_archived_identity_id(project_id, identity.id, "project")?;
+        }
+        let agents = path.join("agents");
+        if is_real_directory(&agents)
+            && let Ok(entries) = std::fs::read_dir(agents)
+        {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let profile = read_optional_identity_metadata(&entry.path().join("profile.json"));
+                agent_floor =
+                    agent_floor.max(archived_identity_id(profile.as_ref(), "agent")?.unwrap_or(0));
+                // An updated profile may outlive older/missing project.json.
+                // Its foreign key is useful numeric evidence, but every
+                // profile and the completed checkpoint must agree on it.
+                if let Some(id) =
+                    archived_identity_field(profile.as_ref(), "project_id", "agent project")?
+                {
+                    project_id = reconcile_archived_identity_id(project_id, id, "project")?;
+                }
+            }
+        }
+        if let Some(id) = project_id {
+            if project_owners.get(&id).is_some_and(|owner| owner != slug) {
+                return Err(DbError::Sqlite(format!(
+                    "reconstruct: archived project id {id} is claimed by conflicting identities"
+                )));
+            }
+            project_owners.insert(id, slug.clone());
+            project_ids.insert(slug.clone(), id);
+            project_floor = project_floor.max(id);
+        }
+    }
+    for (table, floor) in [("projects", project_floor), ("agents", agent_floor)] {
+        if floor == 0 {
+            continue;
+        }
+        conn.execute_sync(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?",
+            &[Value::BigInt(floor), Value::Text(table.to_string())],
+        )
+        .map_err(|error| DbError::Sqlite(format!("reserve archived {table} ids: {error}")))?;
+        conn.execute_sync(
+            "INSERT INTO sqlite_sequence (name, seq) SELECT ?, ? \
+             WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?)",
+            &[
+                Value::Text(table.to_string()),
+                Value::BigInt(floor),
+                Value::Text(table.to_string()),
+            ],
+        )
+        .map_err(|error| DbError::Sqlite(format!("reserve archived {table} ids: {error}")))?;
+    }
+    Ok(project_ids)
+}
 
 /// Load canonical `human_key` from `project.json` when available.
 ///
@@ -7539,6 +8613,26 @@ fn apply_delta_in_transaction(
     let mut projects_added = 0usize;
     let mut candidate_files: Vec<(i64, PathBuf, i64, String)> = Vec::new();
 
+    // Existing live identities are authoritative during an incremental apply;
+    // they need not have missing messages of their own to resolve a foreign
+    // sender. Placeholders created later in this apply never enter this set.
+    for row in conn
+        .query_sync("SELECT id, project_id, name FROM agents", &[])
+        .map_err(|error| DbError::Sqlite(format!("incremental apply: inspect agents: {error}")))?
+    {
+        let id = row.get_named::<i64>("id").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent id: {error}"))
+        })?;
+        let project_id = row.get_named::<i64>("project_id").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent project: {error}"))
+        })?;
+        let name = row.get_named::<String>("name").map_err(|error| {
+            DbError::Sqlite(format!("incremental apply: decode agent name: {error}"))
+        })?;
+        agent_ids.insert((project_id, name), id);
+        stats.archived_profile_agent_ids.insert(id);
+    }
+
     for (slug, project_path) in project_dirs {
         let messages_dir = project_path.join("messages");
         let mut project_files = Vec::new();
@@ -7591,7 +8685,7 @@ fn apply_delta_in_transaction(
         let pid = query_last_insert_or_existing_id(conn, "projects", "slug", slug)?;
         let agents_dir = project_path.join("agents");
         if is_real_directory(&agents_dir) {
-            discover_agents(conn, &agents_dir, pid, &mut agent_ids, &mut stats)?;
+            discover_agents(conn, &agents_dir, pid, None, &mut agent_ids, &mut stats)?;
         }
         for (id, file) in project_files {
             candidate_files.push((id, file, pid, slug.clone()));
@@ -7639,6 +8733,7 @@ fn apply_delta_in_transaction(
         )));
     }
     let mut applied = 0usize;
+    let has_thread_assignments = table_exists(conn, "message_thread_assignments")?;
     for id in missing {
         let rows = conn
             .query_sync(
@@ -7663,6 +8758,23 @@ fn apply_delta_in_transaction(
                     "incremental apply: retain unknown reply lineage for {id}: {error}"
                 ))
             })?;
+            if has_thread_assignments {
+                let assignments = conn.query_sync(
+                    "SELECT assignment_json FROM message_thread_assignments WHERE message_id = ?",
+                    &[Value::BigInt(*id)],
+                ).map_err(|error| DbError::Sqlite(format!("incremental apply: thread assignment {id}: {error}")))?;
+                if let Some(assignment) = assignments.first() {
+                    let raw: String = assignment.get_named("assignment_json").map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "incremental apply: thread assignment {id}: {error}"
+                        ))
+                    })?;
+                    crate::reconstruct_state::restore_thread_assignment(
+                        conn,
+                        crate::recovery_state::decode_thread_assignment(&raw)?,
+                    )?;
+                }
+            }
             applied += 1;
         }
     }
@@ -7732,6 +8844,553 @@ fn collect_message_files_with_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_recovery_identity_fixture(
+        storage: &Path,
+        slug: &str,
+        project_id: Option<i64>,
+        agents: &[(&str, Option<i64>)],
+    ) {
+        let project = storage.join("projects").join(slug);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id": project_id, "slug": slug, "human_key": format!("/{slug}"),
+                "created_at": 17,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for (name, id) in agents {
+            let directory = project.join("agents").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("profile.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": id, "project_id": project_id, "name": name,
+                    "program": "codex-cli", "model": "test-model",
+                    "inception_ts": 20, "last_active_ts": 30,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn write_recovery_identity_message(
+        storage: &Path,
+        slug: &str,
+        id: i64,
+        sender: &str,
+        recipients: &[&str],
+        sender_project: Option<&str>,
+    ) {
+        let directory = storage.join("projects").join(slug).join("messages/2026/11");
+        std::fs::create_dir_all(&directory).unwrap();
+        let message = serde_json::json!({
+            "id": id, "from": sender, "sender_project": sender_project,
+            "to": recipients, "cc": [], "bcc": [], "created_ts": 100 + id,
+            "subject": format!("identity message {id}"), "attachments": [],
+        });
+        std::fs::write(
+            directory.join(format!("2026-11-22T00-00-00Z__identity__{id}.md")),
+            format!("---json\n{message}\n---\n\nidentity body {id}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gh404_archive_preserves_ids_and_cross_project_participants() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        // Legacy identity sorts first; its generated IDs must not consume a
+        // later project's explicit IDs, regardless of profile walk order.
+        write_recovery_identity_fixture(&storage, "a-legacy", None, &[("Legacy", None)]);
+        write_recovery_identity_fixture(
+            &storage,
+            "b-delivery",
+            Some(7),
+            &[("Recipient", Some(98)), ("Duplicate", Some(101))],
+        );
+        write_recovery_identity_fixture(
+            &storage,
+            "z-sender",
+            Some(42),
+            &[("Sender", Some(99)), ("Duplicate", Some(102))],
+        );
+        write_recovery_identity_message(&storage, "b-delivery", 1, "Sender", &["Recipient"], None);
+        write_recovery_identity_message(&storage, "b-delivery", 2, "Recipient", &["Sender"], None);
+        write_recovery_identity_message(
+            &storage,
+            "b-delivery",
+            3,
+            "Duplicate",
+            &["Recipient"],
+            Some("/z-sender"),
+        );
+        write_recovery_identity_message(
+            &storage,
+            "b-delivery",
+            4,
+            "Recipient",
+            &["Duplicate@z-sender", "project:b-delivery#Recipient"],
+            None,
+        );
+        write_recovery_identity_message(&storage, "b-delivery", 5, "sender", &["Recipient"], None);
+        let target = directory.path().join("reconstructed.db");
+        let stats = reconstruct_from_archive(&target, &storage).unwrap();
+        assert_eq!(
+            (
+                stats.projects,
+                stats.agents,
+                stats.messages,
+                stats.parse_errors
+            ),
+            (3, 5, 5, 0)
+        );
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT id, created_at FROM projects WHERE slug='z-sender'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 42);
+        assert_eq!(rows[0].get_named::<i64>("created_at").unwrap(), 17);
+        assert!(
+            conn.query_sync("SELECT id FROM projects WHERE slug='a-legacy'", &[])
+                .unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap()
+                > 42
+        );
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE name='Legacy'", &[])
+                .unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap()
+                > 102
+        );
+        let rows = conn
+            .query_sync(
+                "SELECT m.id, m.project_id, m.sender_id, mr.agent_id FROM messages m \
+             JOIN message_recipients mr ON mr.message_id=m.id ORDER BY m.id, mr.agent_id",
+                &[],
+            )
+            .unwrap();
+        let recovered: Vec<(i64, i64, i64, i64)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("id").unwrap(),
+                    row.get_named("project_id").unwrap(),
+                    row.get_named("sender_id").unwrap(),
+                    row.get_named("agent_id").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            recovered,
+            [
+                (1, 7, 99, 98),
+                (2, 7, 98, 99),
+                (3, 7, 102, 98),
+                (4, 7, 98, 98),
+                (4, 7, 98, 102),
+                (5, 7, 99, 98)
+            ]
+        );
+        assert_eq!(
+            conn.query_sync("SELECT COUNT(*) AS n FROM agents", &[])
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            5
+        );
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE program='unknown'", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gh404_archive_does_not_guess_an_ambiguous_foreign_agent() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-delivery", Some(1), &[("Local", Some(10))]);
+        write_recovery_identity_fixture(&storage, "b-peer", Some(2), &[("Shared", Some(20))]);
+        write_recovery_identity_fixture(&storage, "c-peer", Some(3), &[("Shared", Some(30))]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Shared", &["Local"], None);
+        let target = directory.path().join("reconstructed.db");
+        let stats = reconstruct_from_archive(&target, &storage).unwrap();
+        assert_eq!(stats.messages, 1, "retain content despite uncertain sender");
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ambiguous across 2"))
+        );
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn.query_sync(
+            "SELECT a.id, a.project_id, a.program FROM messages m JOIN agents a ON a.id=m.sender_id", &[],
+        ).unwrap();
+        assert!(rows[0].get_named::<i64>("id").unwrap() > 30);
+        assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 1);
+        assert_eq!(rows[0].get_named::<String>("program").unwrap(), "unknown");
+    }
+
+    #[test]
+    fn gh404_archive_rejects_conflicting_recorded_agent_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "first", Some(1), &[("Alice", Some(7))]);
+        write_recovery_identity_fixture(&storage, "second", Some(2), &[("Bob", Some(7))]);
+        let error = reconstruct_from_archive(&directory.path().join("candidate.db"), &storage)
+            .expect_err("two different agents cannot silently collapse onto one numeric ID");
+        assert!(
+            error.to_string().contains("conflicting identities"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gh404_archive_preserves_profile_project_ids_and_rejects_conflicts() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-legacy", None, &[("Legacy", None)]);
+        write_recovery_identity_fixture(&storage, "z-project", Some(42), &[("Sender", Some(99))]);
+        let project_metadata = storage.join("projects/z-project/project.json");
+        std::fs::write(
+            &project_metadata,
+            r#"{"slug":"z-project","human_key":"/z-project"}"#,
+        )
+        .unwrap();
+        let target = directory.path().join("candidate.db");
+        reconstruct_from_archive(&target, &storage).unwrap();
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let projects = conn
+            .query_sync("SELECT id FROM projects ORDER BY slug", &[])
+            .unwrap();
+        assert!(projects[0].get_named::<i64>("id").unwrap() > 42);
+        assert_eq!(projects[1].get_named::<i64>("id").unwrap(), 42);
+        let agents = conn
+            .query_sync("SELECT id, project_id FROM agents WHERE name='Sender'", &[])
+            .unwrap();
+        assert_eq!(agents[0].get_named::<i64>("id").unwrap(), 99);
+        assert_eq!(agents[0].get_named::<i64>("project_id").unwrap(), 42);
+        drop(conn);
+
+        std::fs::write(
+            project_metadata,
+            r#"{"id":43,"slug":"z-project","human_key":"/z-project"}"#,
+        )
+        .unwrap();
+        let error = reconstruct_from_archive(&directory.path().join("conflicting.db"), &storage)
+            .expect_err("project metadata and profile foreign keys must agree");
+        assert!(
+            error.to_string().contains("project id conflicts"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gh404_checkpoint_restores_ids_missing_from_legacy_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-delivery", None, &[("Recipient", None)]);
+        write_recovery_identity_fixture(&storage, "z-sender", None, &[("Sender", None)]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Sender", &["Recipient"], None);
+        let source =
+            DbConn::open_file(directory.path().join("source.db").to_str().unwrap()).unwrap();
+        source.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        source.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (73,'a-delivery','/a-delivery',17),(42,'z-sender','/z-sender',17); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (88,73,'Recipient','codex-cli','test-model',20,30),(19,42,'Sender','codex-cli','test-model',20,30);",
+        ).unwrap();
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        drop(source);
+        let target = directory.path().join("reconstructed.db");
+        reconstruct_from_archive(&target, &storage).unwrap();
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT m.project_id, m.sender_id, mr.agent_id FROM messages m \
+             JOIN message_recipients mr ON mr.message_id=m.id WHERE m.id=1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 73);
+        assert_eq!(rows[0].get_named::<i64>("sender_id").unwrap(), 19);
+        assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 88);
+        drop(conn);
+
+        std::fs::write(
+            storage.join("projects/a-delivery/agents/Recipient/profile.json"),
+            r#"{"id":88,"project_id":74,"name":"Recipient"}"#,
+        )
+        .unwrap();
+        let error = reconstruct_from_archive(&directory.path().join("conflicting.db"), &storage)
+            .expect_err("profile project IDs must agree with the completed checkpoint");
+        assert!(
+            error.to_string().contains("project id conflicts"),
+            "{error}"
+        );
+    }
+
+    struct CheckpointIdentityReadHookGuard;
+
+    impl Drop for CheckpointIdentityReadHookGuard {
+        fn drop(&mut self) {
+            AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    fn after_checkpoint_identity_read(
+        callback: impl FnOnce() + 'static,
+    ) -> CheckpointIdentityReadHookGuard {
+        AFTER_ARCHIVED_IDENTITY_READ_TEST_HOOK.with(|hook| {
+            assert!(hook.borrow().is_none());
+            *hook.borrow_mut() = Some(Box::new(callback));
+        });
+        CheckpointIdentityReadHookGuard
+    }
+
+    fn checkpoint_drift_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(
+            &storage,
+            "project",
+            Some(7),
+            &[("Sender", Some(17)), ("Recipient", Some(29))],
+        );
+        write_recovery_identity_message(&storage, "project", 1, "Sender", &["Recipient"], None);
+        let source = directory.path().join("source.db");
+        let replacement = directory.path().join("replacement.db");
+        reconstruct_from_archive(&source, &storage).unwrap();
+        reconstruct_from_archive(&replacement, &storage).unwrap();
+        let conn = DbConn::open_file(replacement.to_str().unwrap()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET read_ts = 222, ack_ts = 333")
+            .unwrap();
+        drop(conn);
+        (directory, storage, source, replacement)
+    }
+
+    #[test]
+    fn gh404_checkpoint_generation_drift_rolls_back_and_fresh_retry_restores_state() {
+        // (salvage source, source unreadable after admission, merge corruption
+        // after the send-claim inspection passed)
+        for (use_salvage, corrupt_salvage, merge_corruption) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let (directory, storage, source_path, replacement_path) = checkpoint_drift_fixture();
+            let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            let first = crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            crate::reconstruct_state::checkpoint_cursor(&source, &storage).unwrap();
+            drop(source);
+            let changed_storage = storage.clone();
+            let changed_source = source_path.clone();
+            let _hook = after_checkpoint_identity_read(move || {
+                let replacement = DbConn::open_file(replacement_path.to_str().unwrap()).unwrap();
+                let next = crate::recovery_state::ensure_checkpoint(&replacement, &changed_storage)
+                    .unwrap();
+                assert_ne!(first.generation, next.generation);
+                assert_eq!(next.receipts, 1);
+                if corrupt_salvage {
+                    std::fs::rename(
+                        &changed_source,
+                        changed_source.with_extension("retained.db"),
+                    )
+                    .unwrap();
+                    std::fs::write(&changed_source, b"not a SQLite database").unwrap();
+                }
+                if merge_corruption {
+                    FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
+                }
+            });
+            let target = directory.path().join("refused.db");
+            let result = if use_salvage {
+                reconstruct_from_archive_with_private_salvage(&target, &storage, &source_path)
+            } else {
+                reconstruct_from_archive(&target, &storage)
+            };
+            let error = result.expect_err("two valid but different checkpoints must not be mixed");
+            // The merge clears the injected corruption when it reaches it, so
+            // the send-claim inspection passed and the failure degraded to the
+            // archive-only candidate, whose replay must still refuse the drift.
+            assert!(
+                !FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.replace(false)),
+                "the injected merge corruption was never reached: {error}"
+            );
+            // A salvage source that became unreadable after admission is now
+            // refused by its send-claim inspection, before the archive-only
+            // fallback could replay the drifted checkpoint. That refusal is the
+            // stronger one, so accept it; the state checks below still apply.
+            let expected: &[&str] = if corrupt_salvage {
+                &[
+                    "refusing to promote the archive-only candidate because DB-only coordination state could be lost",
+                    "send idempotency recovery refused",
+                ]
+            } else {
+                &["active checkpoint changed between identity discovery and state replay"]
+            };
+            let message = error.to_string();
+            assert!(
+                expected.iter().all(|part| message.contains(part)),
+                "salvage={use_salvage}, corruption={corrupt_salvage}, merge_corruption={merge_corruption}: {error}"
+            );
+            let refused = DbConn::open_file(target.to_str().unwrap()).unwrap();
+            if use_salvage {
+                let receipts = refused
+                    .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                    .unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(
+                    receipts[0].get_named::<Option<i64>>("read_ts").unwrap(),
+                    None
+                );
+                assert_eq!(
+                    receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+                    None
+                );
+            } else {
+                let tables = refused
+                    .query_sync(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='message_recipients'",
+                        &[],
+                    )
+                    .unwrap();
+                assert!(tables.is_empty(), "archive-only transaction must roll back");
+            }
+            drop(refused);
+
+            let retry = directory.path().join("fresh-retry.db");
+            let stats = reconstruct_from_archive(&retry, &storage).unwrap();
+            stats.require_recovery_state().unwrap();
+            let recovered = DbConn::open_file(retry.to_str().unwrap()).unwrap();
+            let receipts = recovered
+                .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                .unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 222);
+            assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 333);
+        }
+    }
+
+    #[test]
+    fn gh404_checkpoint_presence_drift_is_refused() {
+        for checkpoint_disappears in [false, true] {
+            let (directory, storage, source_path, replacement_path) = checkpoint_drift_fixture();
+            if checkpoint_disappears {
+                let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+                crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            }
+            let changed_storage = storage.clone();
+            let retained_checkpoint = directory.path().join("retained-recovery-state");
+            let _hook = after_checkpoint_identity_read(move || {
+                if checkpoint_disappears {
+                    std::fs::rename(
+                        changed_storage.join(crate::recovery_state::DIRECTORY),
+                        retained_checkpoint,
+                    )
+                    .unwrap();
+                } else {
+                    let replacement =
+                        DbConn::open_file(replacement_path.to_str().unwrap()).unwrap();
+                    crate::recovery_state::ensure_checkpoint(&replacement, &changed_storage)
+                        .unwrap();
+                }
+            });
+            let target = directory.path().join("refused.db");
+            let error = reconstruct_from_archive(&target, &storage)
+                .expect_err("checkpoint presence must match the identity pass, including absence");
+            assert!(
+                error.to_string().contains(
+                    "active checkpoint changed between identity discovery and state replay"
+                ),
+                "{error}"
+            );
+            let refused = DbConn::open_file(target.to_str().unwrap()).unwrap();
+            assert!(
+                refused
+                    .query_sync(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='message_recipients'",
+                        &[],
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            let retry = directory.path().join("fresh-retry.db");
+            let stats = reconstruct_from_archive(&retry, &storage).unwrap();
+            assert_eq!(stats.recovery_checkpoint_present, !checkpoint_disappears);
+        }
+    }
+
+    #[test]
+    fn gh404_salvage_preserves_cross_project_sender_and_recipient_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        // Bare-name legacy archive is ambiguous between a local and foreign
+        // sender. A readable salvage source supplies exact original identity.
+        write_recovery_identity_fixture(&storage, "a-delivery", None, &[("Shared", None)]);
+        write_recovery_identity_fixture(&storage, "z-peer", None, &[("Shared", None)]);
+        write_recovery_identity_message(&storage, "a-delivery", 1, "Shared", &[], None);
+        let source_path = directory.path().join("source.db");
+        let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        source.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES \
+             (73,'a-delivery','/a-delivery',17),(42,'z-peer','/z-peer',17); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (88,73,'Shared','codex-cli','test-model',20,30),(19,42,'Shared','codex-cli','test-model',20,30); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) VALUES \
+             (1,73,19,'identity message 1','identity body 1',101), \
+             (2,73,19,'salvage-only cross-project message','salvage body',102); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES \
+             (1,19,'to',300,400),(2,19,'cc',500,600);",
+        ).unwrap();
+        drop(source);
+        let target = directory.path().join("reconstructed.db");
+        let stats =
+            reconstruct_from_archive_with_private_salvage(&target, &storage, &source_path).unwrap();
+        assert_eq!(stats.salvaged_messages, 1);
+        assert_eq!(stats.salvaged_rows_skipped_unmapped, 0);
+        let conn = DbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn.query_sync(
+            "SELECT m.id, sp.slug AS sender_project, rp.slug AS recipient_project, mr.read_ts, mr.ack_ts \
+             FROM messages m JOIN agents s ON s.id=m.sender_id JOIN projects sp ON sp.id=s.project_id \
+             JOIN message_recipients mr ON mr.message_id=m.id \
+             JOIN agents r ON r.id=mr.agent_id JOIN projects rp ON rp.id=r.project_id ORDER BY m.id", &[],
+        ).unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, (id, read, ack)) in rows.iter().zip([(1, 300, 400), (2, 500, 600)]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<String>("sender_project").unwrap(), "z-peer");
+            assert_eq!(
+                row.get_named::<String>("recipient_project").unwrap(),
+                "z-peer"
+            );
+            assert_eq!(row.get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(row.get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn capped_archive_reader_preserves_regular_text_and_missing_file_errors() {
@@ -8176,6 +9835,9 @@ mod tests {
         let migration = mixed.remove(index);
         // Deliberately install later cursor authority without its historical
         // predecessor. This is a refusal control, not the pre-v33 retry fixture.
+        // Keep the newer generated-column index migration out so the refusal
+        // still exercises the retained cursor triggers this test protects.
+        mixed.retain(|migration| migration.id != "v40_inbox_delivery_cursor_seek");
         apply_snapshot_migrations(&conn, mixed, "mixed-epoch fixture").unwrap();
         for sql in [
             "PRAGMA foreign_keys = OFF",
@@ -8258,7 +9920,13 @@ mod tests {
         );
         let message = serde_json::json!({"id":2,"thread_id":"thread","reply_to":1});
         assert!(matches!(
-            reconstructed_archive_metadata(&message.to_string(), &message, None, Some("thread")),
+            reconstructed_archive_metadata(
+                &message.to_string(),
+                &message,
+                None,
+                Some("thread"),
+                true,
+            ),
             Value::Null
         ));
         assert!(matches!(
@@ -8266,7 +9934,8 @@ mod tests {
                 &message.to_string(),
                 &message,
                 Some(2),
-                Some("changed-thread")
+                Some("changed-thread"),
+                true,
             ),
             Value::Null
         ));
@@ -8276,7 +9945,50 @@ mod tests {
                 ambiguous,
                 &serde_json::from_str(ambiguous).unwrap(),
                 Some(2),
-                Some("thread")
+                Some("thread"),
+                true,
+            ),
+            Value::Null
+        ));
+    }
+
+    #[test]
+    fn recovered_archive_metadata_rejects_ambiguous_sender_provenance() {
+        for raw in [
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project":null}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project_slug":null}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project":42}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project_slug":[]}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project":"  "}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project_slug":""}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project":"/peer","sender_project":"/peer"}"#,
+            r#"{"id":2,"thread_id":"thread","reply_to":1,"sender_project_slug":"peer","sender_project_slug":"other"}"#,
+        ] {
+            assert!(
+                matches!(
+                    reconstructed_archive_metadata(
+                        raw,
+                        &serde_json::from_str(raw).unwrap(),
+                        Some(2),
+                        Some("thread"),
+                        true,
+                    ),
+                    Value::Null
+                ),
+                "ambiguous provenance must remain unknown: {raw}"
+            );
+        }
+        let message = serde_json::json!({
+            "id":2,"thread_id":"thread","reply_to":1,
+            "sender_project":"/peer","sender_project_slug":"peer",
+        });
+        assert!(matches!(
+            reconstructed_archive_metadata(
+                &message.to_string(),
+                &message,
+                Some(2),
+                Some("thread"),
+                false,
             ),
             Value::Null
         ));
@@ -8400,14 +10112,29 @@ mod tests {
 
     #[test]
     fn reconstruct_duplicate_archive_metadata_requires_agreement() {
-        for (first_parent, second_parent, first_extension, second_extension, expected) in [
-            (Some(1), Some(2), false, false, None),
-            (None, Some(1), false, false, None),
-            (Some(1), None, false, false, None),
-            (Some(1), Some(1), false, true, None),
-            (Some(1), Some(1), true, false, None),
-            (Some(1), Some(1), false, false, Some("{\"reply_to\":1}")),
-            (None, None, false, false, Some("{}")),
+        for (
+            first_parent,
+            second_parent,
+            first_extension,
+            second_extension,
+            different_sender,
+            expected,
+        ) in [
+            (Some(1), Some(2), false, false, false, None),
+            (None, Some(1), false, false, false, None),
+            (Some(1), None, false, false, false, None),
+            (Some(1), Some(1), false, true, false, None),
+            (Some(1), Some(1), true, false, false, None),
+            (
+                Some(1),
+                Some(1),
+                false,
+                false,
+                false,
+                Some("{\"reply_to\":1}"),
+            ),
+            (None, None, false, false, false, Some("{}")),
+            (Some(1), Some(1), false, false, true, None),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let storage = tmp.path().join("archive");
@@ -8436,6 +10163,9 @@ mod tests {
             }
             if second_extension {
                 object.insert("custom_extension".to_string(), serde_json::json!("retain"));
+            }
+            if different_sender {
+                object.insert("from".to_string(), serde_json::json!("Bob"));
             }
             let second_path = first_path
                 .parent()
@@ -8482,6 +10212,159 @@ mod tests {
             );
             for (path, bytes) in artifacts {
                 assert_eq!(std::fs::read(path).expect("retained archive"), bytes);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reconstruct_cross_project_reply_metadata_preserves_only_scoped_canonical_parents() {
+        for sender_first in [true, false] {
+            for collision in ["none", "delivery", "sender"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let storage = tmp.path().join("archive");
+                let (home, delivery) = if sender_first {
+                    ("a-home", "z-delivery")
+                } else {
+                    ("z-home", "a-delivery")
+                };
+                write_recovery_identity_fixture(
+                    &storage,
+                    home,
+                    Some(17),
+                    &[("BlueLake", Some(103))],
+                );
+                write_recovery_identity_fixture(
+                    &storage,
+                    delivery,
+                    Some(29),
+                    &[("RedFox", Some(101))],
+                );
+                write_recovery_identity_fixture(
+                    &storage,
+                    "m-unrelated",
+                    Some(41),
+                    &[("AmberField", Some(107))],
+                );
+                let mut artifacts = Vec::new();
+                let mut write_message =
+                    |slug: &str,
+                     subject: &str,
+                     id: i64,
+                     from: &str,
+                     sender_home: &str,
+                     to: &str,
+                     parent: Option<i64>| {
+                        let messages = storage.join("projects").join(slug).join("messages/2026/11");
+                        std::fs::create_dir_all(&messages).unwrap();
+                        let mut message = serde_json::json!({
+                            "id": id, "from": from, "to": [to], "cc": [], "bcc": [],
+                            "sender_project": format!("/{sender_home}"),
+                            "sender_project_slug": sender_home, "thread_id": "reply-thread",
+                            "subject": subject, "created": "2026-11-22T00:00:00Z",
+                            "importance": "normal", "ack_required": false, "attachments": [],
+                        });
+                        if let Some(parent) = parent {
+                            message["reply_to"] = serde_json::json!(parent);
+                        }
+                        let path =
+                            messages.join(format!("2026-11-22T00-00-00Z__{subject}__{id}.md"));
+                        let bytes =
+                            format!("---json\n{message}\n---\n\nbody for {subject}\n").into_bytes();
+                        std::fs::write(&path, &bytes).unwrap();
+                        artifacts.push((path, bytes));
+                    };
+                write_message(home, "parent", 7, "RedFox", delivery, "BlueLake", None);
+                write_message(delivery, "reply", 8, "BlueLake", home, "RedFox", Some(7));
+                write_message(
+                    "m-unrelated",
+                    "unrelated-parent",
+                    9,
+                    "AmberField",
+                    "m-unrelated",
+                    "AmberField",
+                    None,
+                );
+                write_message(
+                    delivery,
+                    "unrelated-reply",
+                    10,
+                    "BlueLake",
+                    home,
+                    "RedFox",
+                    Some(9),
+                );
+                match collision {
+                    "delivery" => write_message(
+                        delivery,
+                        "zz-colliding-parent",
+                        7,
+                        "RedFox",
+                        delivery,
+                        "RedFox",
+                        None,
+                    ),
+                    "sender" => write_message(
+                        home,
+                        "zz-reused-parent",
+                        7,
+                        "BlueLake",
+                        home,
+                        "BlueLake",
+                        None,
+                    ),
+                    _ => {}
+                }
+
+                let db = tmp.path().join("reconstructed.db");
+                let stats = reconstruct_from_archive(&db, &storage).unwrap();
+                let expected_messages = if collision == "none" { 4 } else { 5 };
+                assert_eq!(stats.messages, expected_messages);
+                assert_eq!(stats.recipients, expected_messages);
+                assert_eq!(stats.parse_errors, 0);
+                assert_eq!(
+                    stats.cross_project_canonical_collisions,
+                    usize::from(collision == "delivery")
+                );
+                assert_eq!(
+                    stats.same_project_canonical_identity_collisions,
+                    usize::from(collision == "sender")
+                );
+                let conn = SqliteDbConn::open_file(db.to_str().unwrap()).unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT id, project_id, sender_id, archive_metadata_json FROM messages \
+                     WHERE id IN (8, 10) ORDER BY id",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+                let retained = collision == "none" || (collision == "delivery" && sender_first);
+                assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 29);
+                assert_eq!(rows[0].get_named::<i64>("sender_id").unwrap(), 103);
+                assert_eq!(
+                    rows[0]
+                        .get_named::<Option<String>>("archive_metadata_json")
+                        .unwrap()
+                        .as_deref(),
+                    retained.then_some(r#"{"reply_to":7}"#),
+                    "sender_first={sender_first}, collision={collision}"
+                );
+                assert_eq!(
+                    rows[1]
+                        .get_named::<Option<String>>("archive_metadata_json")
+                        .unwrap(),
+                    None,
+                    "a parent in an unrelated third project is never reply authority"
+                );
+                assert!(
+                    conn.query_sync("PRAGMA foreign_key_check", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+                for (path, bytes) in artifacts {
+                    assert_eq!(std::fs::read(path).unwrap(), bytes);
+                }
             }
         }
     }
@@ -8697,6 +10580,101 @@ mod tests {
         assert_eq!(rows[0].get_as::<String>(0).unwrap(), "{}");
         assert_eq!(rows[1].get_as::<String>(0).unwrap(), r#"{"reply_to":1}"#);
         assert_eq!(rows[2].get_as::<Option<String>>(0).unwrap(), None);
+    }
+
+    #[test]
+    fn reconstruct_current_envelope_preserves_sender_and_reply_authority() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "a-delivery", Some(7), &[("Bob", Some(21))]);
+        write_recovery_identity_fixture(&storage, "z-sender", Some(42), &[("Alice", Some(99))]);
+        let messages = storage.join("projects/a-delivery/messages/2026/11");
+        std::fs::create_dir_all(&messages).unwrap();
+        let mut artifacts = Vec::new();
+        for id in 1..=4 {
+            // Same envelope fields emitted by send_message and notice_archive_json.
+            // Both sender provenance fields must survive through the sender FK.
+            let mut message = serde_json::json!({
+                "id":id,"from":"Alice",
+                "sender_project":"/z-sender","sender_project_slug":"z-sender",
+                "to":["Bob"],"cc":[],"bcc":[],
+                "subject":format!("current envelope {id}"),
+                "created":"2026-11-22T00:00:00Z",
+                "thread_id":"lineage","topic":null,
+                "project":"/a-delivery","project_slug":"a-delivery",
+                "importance":"normal","ack_required":true,"attachments":[],
+            });
+            if id > 1 {
+                message["reply_to"] = serde_json::json!(1);
+            }
+            if id == 3 {
+                message["custom_extension"] = serde_json::json!("retain original evidence");
+            }
+            if id == 4 {
+                // The key resolves the real foreign sender, but this conflicting
+                // slug cannot be reproduced by a later DB-only archive repair.
+                message["sender_project_slug"] = serde_json::json!("a-delivery");
+            }
+            let path = messages.join(format!("2026-11-22T00-00-00Z__message__{id}.md"));
+            let bytes = format!("---json\n{message}\n---\n\nbody {id}\n").into_bytes();
+            std::fs::write(&path, &bytes).unwrap();
+            artifacts.push((path, bytes));
+        }
+        let target = directory.path().join("reconstructed.db");
+        let stats = reconstruct_from_archive(&target, &storage).unwrap();
+        assert_eq!(
+            (stats.messages, stats.recipients, stats.parse_errors),
+            (4, 4, 0)
+        );
+        let conn = SqliteDbConn::open_file(target.to_str().unwrap()).unwrap();
+        let rows = conn
+            .query_sync(
+                "SELECT m.id, m.project_id, m.sender_id, m.body_md, m.archive_metadata_json, \
+                        p.human_key, p.slug \
+                 FROM messages m JOIN agents a ON a.id = m.sender_id \
+                 JOIN projects p ON p.id = a.project_id ORDER BY m.id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for (row, expected) in rows
+            .iter()
+            .zip([Some("{}"), Some(r#"{"reply_to":1}"#), None, None])
+        {
+            let id = row.get_named::<i64>("id").unwrap();
+            assert_eq!(row.get_named::<i64>("project_id").unwrap(), 7);
+            assert_eq!(row.get_named::<i64>("sender_id").unwrap(), 99);
+            assert_eq!(row.get_named::<String>("human_key").unwrap(), "/z-sender");
+            assert_eq!(row.get_named::<String>("slug").unwrap(), "z-sender");
+            assert_eq!(
+                row.get_named::<String>("body_md").unwrap().trim(),
+                format!("body {id}")
+            );
+            assert_eq!(
+                row.get_named::<Option<String>>("archive_metadata_json")
+                    .unwrap()
+                    .as_deref(),
+                expected,
+                "reply lineage authority for current envelope {id}"
+            );
+        }
+        assert!(
+            conn.query_sync("SELECT id FROM agents WHERE program = 'unknown'", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+        for (path, bytes) in artifacts {
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                bytes,
+                "archive evidence is unchanged"
+            );
+        }
     }
 
     /// GH#282: an archived envelope addressed to the project mailbox restores
@@ -9438,12 +11416,22 @@ mod tests {
     #[test]
     fn reconstruct_stats_display() {
         let stats = ReconstructStats {
+            salvage: ReconstructionSalvage::ArchiveOnly,
             projects: 2,
             agents: 5,
             messages: 100,
             recipients: 200,
             project_mailbox_deliveries: 0,
             salvaged_project_mailbox_receipts: 0,
+            archived_receipts: 0,
+            archived_contacts: 0,
+            archived_products: 0,
+            archived_product_project_links: 0,
+            product_recovery_state: ProductRecoveryState::Unverified,
+            recovery_checkpoint_present: false,
+            recovery_checkpoint_complete: false,
+            recovery_state_from_salvage: false,
+            delivery_cursor_reset_floor: None,
             duplicate_canonical_message_files: 0,
             duplicate_canonical_message_ids: 0,
             cross_project_canonical_collisions: 0,
@@ -9463,12 +11451,309 @@ mod tests {
             duplicate_canonical_id_set: BTreeSet::new(),
             generated_archive_message_ids: HashSet::new(),
             ambiguous_canonical_parent_ids: HashSet::new(),
+            archived_profile_agent_ids: HashSet::new(),
         };
         let display = stats.to_string();
         assert!(display.contains("2 projects"));
         assert!(display.contains("5 agents"));
         assert!(display.contains("100 messages"));
         assert!(display.contains("3 parse errors"));
+        assert!(display.contains("explicit state-loss acceptance"));
+    }
+
+    #[test]
+    fn reconstruct_stats_distinguish_receipt_authority_from_promotion_authority() {
+        for (salvage, checkpoint, complete, floor, receipt_authority, promotion_authority) in [
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                false,
+                false,
+                None,
+                false,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                false,
+                Some(0),
+                false,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                true,
+                None,
+                true,
+                false,
+            ),
+            (
+                ReconstructionSalvage::ArchiveOnly,
+                true,
+                true,
+                Some(0),
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Merged,
+                false,
+                false,
+                None,
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Merged,
+                true,
+                false,
+                Some(0),
+                true,
+                true,
+            ),
+            (
+                ReconstructionSalvage::Incomplete,
+                true,
+                true,
+                Some(0),
+                false,
+                false,
+            ),
+        ] {
+            let stats = ReconstructStats {
+                salvage,
+                recovery_checkpoint_present: checkpoint,
+                recovery_checkpoint_complete: complete,
+                delivery_cursor_reset_floor: floor,
+                ..ReconstructStats::default()
+            };
+            assert_eq!(stats.has_receipt_state(), receipt_authority);
+            assert_eq!(stats.require_recovery_state().is_ok(), promotion_authority);
+            assert_eq!(
+                stats.recovery_state_loss_risks().is_empty(),
+                promotion_authority
+            );
+            if receipt_authority && !promotion_authority {
+                assert_eq!(stats.recovery_state_loss_risks().len(), 1);
+                assert!(stats.recovery_state_loss_risks()[0].contains("cursor"));
+            }
+            if checkpoint && salvage == ReconstructionSalvage::ArchiveOnly {
+                assert!(stats.to_string().contains("product/project associations"));
+            }
+        }
+
+        // Even a claimed complete merge or checkpoint must not hide known row
+        // loss or a substituted identity in the completed candidate.
+        for salvage in [
+            ReconstructionSalvage::Merged,
+            ReconstructionSalvage::ArchiveOnly,
+        ] {
+            for (skipped, placeholders) in [(1, 0), (0, 1)] {
+                let stats = ReconstructStats {
+                    salvage,
+                    recovery_checkpoint_present: true,
+                    recovery_checkpoint_complete: true,
+                    delivery_cursor_reset_floor: Some(0),
+                    salvaged_rows_skipped_unmapped: skipped,
+                    salvaged_placeholder_senders: placeholders,
+                    ..ReconstructStats::default()
+                };
+                assert!(!stats.has_receipt_state());
+                assert!(stats.require_recovery_state().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn archive_candidate_discloses_state_loss_without_blocking_inspection() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        let candidate = tmp.path().join("candidate.sqlite3");
+        write_archive_message(&archive, "test-project", 77);
+
+        let stats = reconstruct_from_archive(&candidate, &archive).expect("build archive snapshot");
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        let error = stats
+            .require_recovery_state()
+            .expect_err("messages alone cannot authorize promotion")
+            .to_string();
+        for required in [
+            "read/ack",
+            "contact links",
+            "delivery cursors",
+            "numeric identities",
+            "placeholder agents",
+            "--allow-state-loss",
+        ] {
+            assert!(
+                error.contains(required),
+                "missing loss disclosure {required}: {error}"
+            );
+        }
+        assert_eq!(serde_json::to_value(stats.salvage).unwrap(), "archive_only");
+        let conn = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+        assert_eq!(
+            conn.query_sync("SELECT id FROM messages", &[]).unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap(),
+            77
+        );
+    }
+
+    #[test]
+    fn salvage_provenance_distinguishes_empty_mailbox_from_unrelated_database() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+
+        for (name, complete) in [("empty-mailbox", true), ("unrelated", false)] {
+            let source = tmp.path().join(format!("{name}.sqlite3"));
+            let candidate = tmp.path().join(format!("{name}-candidate.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            if complete {
+                conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            } else {
+                conn.execute_raw("CREATE TABLE unrelated(value INTEGER);")
+                    .unwrap();
+            }
+            drop(conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let stats =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+                    .unwrap();
+            assert_eq!(stats.salvaged_messages, 0);
+            assert_eq!(
+                stats.salvage,
+                if complete {
+                    ReconstructionSalvage::Merged
+                } else {
+                    ReconstructionSalvage::Incomplete
+                }
+            );
+            assert_eq!(stats.require_recovery_state().is_ok(), complete);
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    #[test]
+    fn salvage_without_receipt_column_requires_explicit_state_loss_acceptance() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        let source = tmp.path().join("missing-ack.sqlite3");
+        let candidate = tmp.path().join("candidate.sqlite3");
+        let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+        conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        conn.execute_raw("DROP INDEX idx_mr_agent_ack; DROP INDEX idx_mr_ack_message; ALTER TABLE message_recipients DROP COLUMN ack_ts;").unwrap();
+        drop(conn);
+
+        let stats = reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+            .expect("legacy schema remains inspectable");
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+        assert!(stats.require_recovery_state().is_err());
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("message_recipients.{ack_ts}"))
+        );
+    }
+
+    #[test]
+    fn salvage_requires_shared_receipt_table_and_rejects_view_as_contact_authority() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        for view in [false, true] {
+            let source = tmp.path().join(format!("missing-shared-{view}.sqlite3"));
+            let candidate = tmp.path().join(format!("candidate-{view}.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            if view {
+                conn.execute_raw("DROP TABLE agent_links; CREATE VIEW agent_links AS SELECT 'approved' AS status, NULL AS expires_ts;").unwrap();
+            } else {
+                conn.execute_raw("DROP TABLE project_mailbox_receipts;")
+                    .unwrap();
+            }
+            drop(conn);
+            let stats =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source)
+                    .expect("incomplete salvage remains inspectable");
+            assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+            assert!(stats.require_recovery_state().is_err());
+            let missing_table = if view {
+                "agent_links"
+            } else {
+                "project_mailbox_receipts"
+            };
+            assert!(stats.warnings.iter().any(|warning| {
+                warning.contains(&format!("required state table {missing_table}"))
+            }));
+        }
+    }
+
+    #[test]
+    fn salvage_preserves_legacy_receipt_text_and_refuses_invalid_non_null_state() {
+        let tmp = tempfile::tempdir().expect("private recovery fixture");
+        let archive = tmp.path().join("archive");
+        std::fs::create_dir_all(archive.join("projects")).unwrap();
+        for (name, timestamp, expected) in [
+            (
+                "legacy",
+                "2026-02-22T12:00:00Z",
+                Some(1_771_761_600_000_000_i64),
+            ),
+            ("invalid", "not-a-timestamp", None),
+        ] {
+            let source = tmp.path().join(format!("{name}.sqlite3"));
+            let candidate = tmp.path().join(format!("{name}-candidate.sqlite3"));
+            let conn = SqliteDbConn::open_file(source.to_str().unwrap()).unwrap();
+            conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (100, 'test-project', '/test-project', 1);
+                 INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES
+                     (10, 100, 'Alice', 'coder', 'test', '', 1, 2), (11, 100, 'Bob', 'coder', 'test', '', 1, 2);
+                 INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) VALUES (77, 100, 10, 'Receipt witness', 'retained body', 3);"
+            ).unwrap();
+            conn.execute_sync("INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES (77, 11, 'to', 4, ?)", &[Value::Text(timestamp.to_string())]).unwrap();
+            drop(conn);
+            let source_before = std::fs::read(&source).unwrap();
+            let result =
+                reconstruct_from_archive_with_private_salvage(&candidate, &archive, &source);
+            if let Some(expected) = expected {
+                let stats = result.expect("unambiguous legacy timestamp must survive salvage");
+                stats
+                    .require_recovery_state()
+                    .expect("no receipt state was discarded");
+                let recovered = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+                let rows = recovered
+                    .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), 4);
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), expected);
+            } else {
+                let error = result
+                    .expect_err("invalid non-NULL state must not become unread/unacknowledged");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("refusing to erase receipt/contact state"),
+                    "{error}"
+                );
+                let recovered = SqliteDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+                assert!(
+                    recovered
+                        .query_sync("SELECT id FROM messages", &[])
+                        .unwrap()
+                        .is_empty(),
+                    "refused salvage must roll back"
+                );
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
     }
 
     #[test]
@@ -10600,6 +12885,89 @@ body
         crate::close_db_conn(writer, "clean up engine-neutral salvage fixture");
     }
 
+    #[test]
+    fn live_salvage_materialization_cleans_up_after_success_and_failure() {
+        const CHILD_ENV: &str = "AM_TEST_LIVE_SALVAGE_CLEANUP_FIXTURE";
+        const CHILD_TEST: &str =
+            "reconstruct::tests::live_salvage_materialization_cleans_up_after_success_and_failure";
+        const CHILD_COMPLETE: &str = "live-salvage-cleanup-child-complete";
+
+        if let Some(fixture) = std::env::var_os(CHILD_ENV) {
+            let fixture = PathBuf::from(fixture);
+            let temp_root = fixture.join("snapshots").canonicalize().unwrap();
+            assert_eq!(crate::pool::snapshot_temp_root(), temp_root);
+            let source_dir = fixture.join("source");
+            std::fs::create_dir(&source_dir).unwrap();
+            let (source_path, source_before) = seed_sidecarless_canonical_salvage_source(
+                &source_dir,
+                &[
+                    "CREATE TABLE cleanup_witness(value INTEGER NOT NULL);",
+                    "INSERT INTO cleanup_witness(value) VALUES (41);",
+                ],
+            );
+
+            for _ in 0..3 {
+                let materialized = materialize_live_salvage(&source_path)
+                    .expect("materialize live source for a repeated read");
+                let snapshot_dir = materialized.path.parent().unwrap().to_path_buf();
+                assert_eq!(snapshot_dir.parent(), Some(temp_root.as_path()));
+                let reader = open_read_only_salvage_db(&materialized.path)
+                    .expect("open private salvage copy");
+                let rows = reader
+                    .query_sync("SELECT value FROM cleanup_witness", &[])
+                    .expect("read materialized source data");
+                assert_eq!(rows[0].get_named::<i64>("value").unwrap(), 41);
+                assert!(snapshot_dir.is_dir(), "the reader must retain its copy");
+                drop(reader);
+                drop(materialized);
+                assert!(
+                    !snapshot_dir.exists(),
+                    "the completed read must remove its database and companion artifacts"
+                );
+
+                let error = materialize_live_salvage(&source_dir.join("missing.sqlite3"))
+                    .err()
+                    .expect("a missing source must fail after allocating its private directory");
+                assert!(error.to_string().contains("cannot open source"));
+                assert!(
+                    std::fs::read_dir(&temp_root).unwrap().next().is_none(),
+                    "neither successful nor failed polling reads may leave scratch directories"
+                );
+            }
+            assert_eq!(
+                exact_test_directory_files(&source_dir),
+                source_before,
+                "temporary cleanup must leave the live source family byte-identical"
+            );
+            println!("{CHILD_COMPLETE}");
+            return;
+        }
+
+        // Isolate TMPDIR from the other parallel tests and from any staging
+        // fallback they choose; the child exercises the production allocator.
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_root = fixture.path().join("snapshots");
+        std::fs::create_dir(&temp_root).unwrap();
+        let temp_root = temp_root.canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD_ENV, fixture.path())
+            .env("TMPDIR", &temp_root)
+            .env("TEMP", &temp_root)
+            .env("TMP", &temp_root)
+            .output()
+            .expect("run isolated live-salvage cleanup test");
+        assert!(
+            output.status.success(),
+            "live-salvage cleanup child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE));
+        assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
+    }
+
     /// Seed a canonical-written source with no FrankenSQLite namespace pair:
     /// the shape of a primary restored from a backup or reconstructed from
     /// the archive that the archive has since outrun. Returns the source
@@ -10688,10 +13056,10 @@ body
             stats.salvaged_messages, 1,
             "the DB-only message must be merged from the canonical-served source"
         );
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
         assert!(
-            stats.warnings.is_empty(),
-            "a healthy sidecar-less source must not degrade to archive-only: {:?}",
-            stats.warnings
+            stats.require_recovery_state().is_err(),
+            "this legacy fixture lacks contact/product schema, so successful row salvage cannot authorize promotion"
         );
 
         let target = SqliteDbConn::open_file(target_path.to_str().unwrap())
@@ -11031,6 +13399,8 @@ body
             "dangling link (agent 925) and recipient (agent 464) must be skipped, got {}",
             stats.salvaged_rows_skipped_unmapped
         );
+        assert_eq!(stats.salvage, ReconstructionSalvage::Incomplete);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             stats
                 .warnings
@@ -11440,7 +13810,13 @@ Body for the canonical id golden test.
         let stats = reconstruct_from_archive(&db_path, &storage_root).expect("should succeed");
         assert_eq!(stats.messages, 0);
         assert_eq!(stats.parse_errors, 2, "both bad files should be counted");
-        assert_eq!(stats.warnings.len(), 2);
+        assert_eq!(stats.warnings.len(), 3);
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|warning| warning == LEGACY_RECOVERY_STATE_WARNING)
+        );
     }
 
     #[test]
@@ -14059,6 +16435,32 @@ archive body
     }
 
     #[test]
+    fn recovery_message_identity_lookup_seeks_within_project_history() {
+        let conn = DbConn::open_memory().expect("canonical reconstruction database");
+        conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        let plan = conn
+            .query_sync(
+                &format!("EXPLAIN QUERY PLAN {MESSAGE_IDENTITY_LOOKUP_SQL}"),
+                &[
+                    Value::BigInt(1),
+                    Value::BigInt(10),
+                    Value::Text("status".into()),
+                ],
+            )
+            .unwrap();
+        let details: Vec<String> = plan
+            .iter()
+            .map(|row| row.get_named("detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("project_id=? AND created_ts=?")),
+            "salvaging each DB-only message must seek both index keys: {details:?}"
+        );
+    }
+
+    #[test]
     fn reconstruct_with_salvage_maps_same_identity_under_a_different_numeric_id() {
         // Archive carried the message as canonical id 7; the salvage source
         // still has the same identity under id 99 (row-id reuse). Re-inserting
@@ -14588,6 +16990,416 @@ archive body
     }
 
     #[test]
+    fn archive_only_reconstruction_preserves_product_bus_baseline_and_later_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "product-a", Some(41), &[]);
+        write_recovery_identity_fixture(&storage, "product-b", Some(77), &[]);
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source
+            .execute_raw(
+                "INSERT INTO products(id,product_uid,name,created_at) \
+             VALUES(700,'uid-linked','Linked product',20),(900,'uid-empty','Unlinked product',21); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30)",
+            )
+            .unwrap();
+        let manifest = crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        assert!(manifest.product_state_complete);
+        assert_eq!((manifest.products, manifest.product_links), (2, 1));
+        source.execute_raw(
+            "INSERT INTO products(id,product_uid,name,created_at) VALUES(1200,'uid-later','Later product',22); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) \
+             VALUES(700,77,31),(1200,41,32),(1200,77,33)",
+        ).unwrap();
+        for id in [700, 1200] {
+            crate::recovery_state::persist_product(&source, &storage, id).unwrap();
+        }
+        crate::reconstruct_state::checkpoint_cursor(&source, &storage).unwrap();
+        drop(source);
+
+        // No salvage path is provided: only the durable archive can preserve
+        // either the product identities or the later cross-project grouping.
+        let candidate_path = directory.path().join("candidate.sqlite3");
+        let stats = reconstruct_from_archive(&candidate_path, &storage).unwrap();
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(matches!(
+            stats.product_recovery_state,
+            ProductRecoveryState::Complete
+        ));
+        assert_eq!(
+            (
+                stats.archived_products,
+                stats.archived_product_project_links
+            ),
+            (3, 4)
+        );
+        assert_eq!(stats.delivery_cursor_reset_floor, Some(1));
+        stats.require_recovery_state().unwrap();
+        assert!(
+            stats
+                .recovery_state_limitations()
+                .iter()
+                .all(|limit| !limit.contains("product/project"))
+        );
+        let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+        let products = candidate
+            .query_sync(
+                "SELECT id,product_uid,name,created_at FROM products ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        for (row, (id, uid, name, created_at)) in products.iter().zip([
+            (700, "uid-linked", "Linked product", 20),
+            (900, "uid-empty", "Unlinked product", 21),
+            (1200, "uid-later", "Later product", 22),
+        ]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<String>("product_uid").unwrap(), uid);
+            assert_eq!(row.get_named::<String>("name").unwrap(), name);
+            assert_eq!(row.get_named::<i64>("created_at").unwrap(), created_at);
+        }
+        assert_eq!(products.len(), 3);
+        let links = candidate.query_sync(
+            "SELECT product_id,project_id,created_at FROM product_project_links ORDER BY product_id,project_id", &[],
+        ).unwrap();
+        let recovered = links
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("product_id").unwrap(),
+                    row.get_named::<i64>("project_id").unwrap(),
+                    row.get_named::<i64>("created_at").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recovered,
+            [(700, 41, 30), (700, 77, 31), (1200, 41, 32), (1200, 77, 33)]
+        );
+        assert!(
+            candidate
+                .query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn archive_product_identity_rebinding_refuses_reconstruction() {
+        for mutation in [
+            "UPDATE products SET name='Rebound product' WHERE id=700",
+            "UPDATE products SET product_uid='rebound-uid' WHERE id=700",
+            "UPDATE products SET created_at=99 WHERE id=700",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = directory.path().join("archive");
+            write_recovery_identity_fixture(&storage, "product", Some(41), &[]);
+            let source_path = directory.path().join("source.sqlite3");
+            reconstruct_from_archive(&source_path, &storage).unwrap();
+            let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            source.execute_raw(
+                "INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-product','Product',20)",
+            ).unwrap();
+            crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            source.execute_raw(mutation).unwrap();
+            crate::recovery_state::persist_product(&source, &storage, 700).unwrap();
+            let error =
+                reconstruct_from_archive(&directory.path().join("refused.sqlite3"), &storage)
+                    .expect_err(
+                        "inconsistent product lifetimes cannot silently regroup project inboxes",
+                    );
+            assert!(
+                error
+                    .to_string()
+                    .contains("conflicting recovery product identity"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruction_salvages_unpublished_product_snapshots_after_source_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "product", Some(41), &[]);
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v41_trg_recovery_product") {
+                source.execute_raw(&migration.up).unwrap();
+            }
+        }
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        source.execute_raw(
+            "BEGIN IMMEDIATE; \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-pending','Pending product',20); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30); \
+             DELETE FROM product_project_links; DELETE FROM products; COMMIT",
+        ).unwrap();
+        drop(source);
+        let source_before = std::fs::read(&source_path).unwrap();
+        let witness_before = crate::recovery_state::read_revision_witness(&storage).unwrap();
+        let candidate_path = directory.path().join("candidate.sqlite3");
+        let stats =
+            reconstruct_from_archive_with_private_salvage(&candidate_path, &storage, &source_path)
+                .unwrap();
+        assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+        stats.require_recovery_state().unwrap();
+        assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+        assert_eq!(
+            crate::recovery_state::read_revision_witness(&storage).unwrap(),
+            witness_before
+        );
+        let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+        let links = candidate.query_sync(
+            "SELECT p.product_uid,p.name,p.created_at AS product_created_at,l.project_id,l.created_at \
+             FROM products p JOIN product_project_links l ON l.product_id=p.id", &[],
+        ).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].get_named::<String>("product_uid").unwrap(),
+            "uid-pending"
+        );
+        assert_eq!(
+            links[0].get_named::<String>("name").unwrap(),
+            "Pending product"
+        );
+        assert_eq!(links[0].get_named::<i64>("product_created_at").unwrap(), 20);
+        assert_eq!(links[0].get_named::<i64>("project_id").unwrap(), 41);
+        assert_eq!(links[0].get_named::<i64>("created_at").unwrap(), 30);
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        let queued = source
+            .query_sync("SELECT COUNT(*) AS n FROM recovery_product_outbox", &[])
+            .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 2);
+    }
+
+    fn pending_state_salvage_fixture(
+        preserve_live_contact: bool,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(
+            &storage,
+            "pending-state",
+            Some(7),
+            &[("Sender", Some(17)), ("Recipient", Some(29))],
+        );
+        write_recovery_identity_message(
+            &storage,
+            "pending-state",
+            41,
+            "Sender",
+            &["Recipient"],
+            None,
+        );
+        write_recovery_identity_message(
+            &storage,
+            "pending-state",
+            52,
+            "Sender",
+            &["project:pending-state"],
+            None,
+        );
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v38_trg_recovery_")
+                || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+            {
+                for sql in crate::schema::migration_sql_statements(&migration) {
+                    source.execute_raw(sql).unwrap();
+                }
+            }
+        }
+        source
+            .execute_raw(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+                 status,reason,created_ts,updated_ts) \
+                 VALUES(93,7,17,7,29,'approved','archived approval',10,20)",
+            )
+            .unwrap();
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        crate::recovery_state::persist_contact(&source, &storage, 17, 29).unwrap();
+        source
+            .execute_raw(
+                "BEGIN IMMEDIATE; \
+                 UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
+                 INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+                 VALUES(52,29,333,444); \
+                 UPDATE agent_links SET status='blocked',reason='queued block',updated_ts=7 WHERE id=93; \
+                 DELETE FROM message_recipients WHERE message_id=41; \
+                 DELETE FROM project_mailbox_receipts WHERE message_id=52; \
+                 COMMIT",
+            )
+            .unwrap();
+        if preserve_live_contact {
+            // Exercise readable-source precedence independently of the normal
+            // trigger invariant: retained debt describes an older decision.
+            source
+                .execute_raw(
+                    "UPDATE agent_links SET reason='live block',updated_ts=1 WHERE id=93; \
+                     UPDATE recovery_contact_outbox SET status='approved',reason='stale debt'",
+                )
+                .unwrap();
+        } else {
+            source
+                .execute_raw("DELETE FROM agent_links WHERE id=93")
+                .unwrap();
+        }
+        assert_eq!(
+            source
+                .query_sync(
+                    "SELECT (SELECT COUNT(*) FROM recovery_receipt_outbox) \
+                          + (SELECT COUNT(*) FROM recovery_contact_outbox) AS n",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            3
+        );
+        drop(source);
+        (directory, storage, source_path)
+    }
+
+    #[test]
+    fn reconstruct_salvages_pending_receipts_and_contact_decisions_after_source_cleanup() {
+        for preserve_live_contact in [false, true] {
+            let (directory, storage, source_path) =
+                pending_state_salvage_fixture(preserve_live_contact);
+            let source_before = std::fs::read(&source_path).unwrap();
+            let witness_before = crate::recovery_state::read_revision_witness(&storage).unwrap();
+            let candidate_path = directory.path().join("candidate.sqlite3");
+            let stats = reconstruct_from_archive_with_private_salvage(
+                &candidate_path,
+                &storage,
+                &source_path,
+            )
+            .unwrap();
+            assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+            stats.require_recovery_state().unwrap();
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            assert_eq!(
+                crate::recovery_state::read_revision_witness(&storage).unwrap(),
+                witness_before,
+                "salvage must not publish or acknowledge through the source archive"
+            );
+            let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            for (table, message, read, ack) in [
+                ("message_recipients", 41, 111, 222),
+                ("project_mailbox_receipts", 52, 333, 444),
+            ] {
+                let rows = candidate
+                    .query_sync(
+                        &format!("SELECT read_ts,ack_ts FROM {table} WHERE message_id={message}"),
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1, "{table}");
+                assert_eq!(
+                    rows[0].get_named::<i64>("read_ts").unwrap(),
+                    read,
+                    "{table}"
+                );
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack, "{table}");
+            }
+            let contacts = candidate
+                .query_sync("SELECT status,reason,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(
+                contacts[0].get_named::<String>("status").unwrap(),
+                "blocked"
+            );
+            assert_eq!(
+                contacts[0].get_named::<String>("reason").unwrap(),
+                if preserve_live_contact {
+                    "live block"
+                } else {
+                    "queued block"
+                }
+            );
+            assert_eq!(
+                contacts[0].get_named::<i64>("updated_ts").unwrap(),
+                if preserve_live_contact { 1 } else { 7 },
+                "wall-clock rollback must not restore the older archived approval"
+            );
+            let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                source
+                    .query_sync("SELECT COUNT(*) AS n FROM recovery_receipt_outbox", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("n")
+                    .unwrap(),
+                2,
+                "reconstruction never clears the retained source snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruct_pending_state_refuses_corrupt_merge_and_rolls_back_invalid_payloads() {
+        for earlier_corruption in [false, true] {
+            let (directory, storage, source_path) = pending_state_salvage_fixture(false);
+            if earlier_corruption {
+                FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
+            } else {
+                let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+                source
+                    .execute_raw("UPDATE recovery_contact_outbox SET status='unknown'")
+                    .unwrap();
+            }
+            let source_before = std::fs::read(&source_path).unwrap();
+            let candidate_path = directory.path().join("refused.sqlite3");
+            let error = reconstruct_from_archive_with_private_salvage(
+                &candidate_path,
+                &storage,
+                &source_path,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("pending coordination recovery refused"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            let receipts = candidate
+                .query_sync(
+                    "SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=41",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(
+                receipts[0].get_named::<Option<i64>>("read_ts").unwrap(),
+                None
+            );
+            assert_eq!(
+                receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+                None
+            );
+            for table in ["agent_links", "project_mailbox_receipts"] {
+                assert_eq!(
+                    candidate
+                        .query_sync(&format!("SELECT COUNT(*) AS n FROM {table}"), &[])
+                        .unwrap()[0]
+                        .get_named::<i64>("n")
+                        .unwrap(),
+                    0,
+                    "the failed merge must not publish partial {table} state"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reconstruct_with_salvage_preserves_agent_links_and_product_bus_rows() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("reconstructed_contacts_products.db");
@@ -14653,8 +17465,13 @@ archive body
             )
             .expect("insert product link");
 
-        reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
-            .expect("salvage merge should preserve db-only rows");
+        let stats =
+            reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
+                .expect("salvage merge should preserve db-only rows");
+        assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+        stats
+            .require_recovery_state()
+            .expect("recognized committed salvage permits promotion");
 
         let conn = SqliteDbConn::open_file(db_path.to_str().unwrap()).unwrap();
         let contact_rows = conn
@@ -14767,6 +17584,56 @@ archive body
     }
 
     #[test]
+    fn reconstruct_live_send_claim_refuses_corruption_before_claim_restore() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reconstructed_protected_salvage.db");
+        let salvage_db_path = tmp.path().join("protected_salvage.db");
+        let storage_root = tmp.path().join("storage");
+        std::fs::create_dir_all(storage_root.join("projects")).unwrap();
+
+        let source = SqliteDbConn::open_file(salvage_db_path.to_str().unwrap()).unwrap();
+        source
+            .execute_raw(&crate::schema::init_schema_sql_base())
+            .unwrap();
+        source
+            .execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (100, 'protected-source', '/protected-source', 1); \
+                 INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (10, 100, 'RedFox', 'test', 'test', 1, 1); \
+                 INSERT INTO idempotency_keys \
+                 (project_id, tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts) \
+                 VALUES (100, 'send_message', 'must-retain', 'opaque-fingerprint', '{}', 1, 9223372036854775807);",
+            )
+            .unwrap();
+        drop(source);
+
+        // Fail in the old message scan, before the new receipt-restoration
+        // helper runs. A known live key still forbids archive-only fallback.
+        FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
+        let error =
+            reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
+                .expect_err("earlier corruption cannot discard admitted retry protection");
+        let message = error.to_string();
+        assert!(
+            message.contains("send idempotency recovery refused"),
+            "{message}"
+        );
+        assert!(
+            message.contains("database disk image is malformed"),
+            "{message}"
+        );
+
+        let candidate = SqliteDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        for table in ["projects", "agents", "messages", "idempotency_keys"] {
+            let rows = candidate
+                .query_sync(&format!("SELECT COUNT(*) AS count FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows[0].get_named::<i64>("count").unwrap(), 0, "{table}");
+        }
+    }
+
+    #[test]
     fn reconstruct_with_salvage_degrades_to_archive_when_message_query_is_corrupt() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("reconstructed_corrupt_salvage.db");
@@ -14833,11 +17700,17 @@ archive body
         FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
-                .expect("corrupt salvage merge must not block an archive-only heal");
+                .expect("corrupt salvage still permits inspecting an archive-only candidate");
+
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        let refusal = stats
+            .require_recovery_state()
+            .expect_err("rolled-back salvage must not authorize promotion");
+        assert!(refusal.to_string().contains("--allow-state-loss"));
 
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {
@@ -14895,9 +17768,11 @@ archive body
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
                 .expect("unreadable salvage must not block archive rebuild");
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {
@@ -15054,9 +17929,11 @@ archive body
         let stats =
             reconstruct_from_archive_with_salvage(&db_path, &storage_root, Some(&salvage_db_path))
                 .expect("integrity-failed salvage must not block archive rebuild");
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(stats.require_recovery_state().is_err());
         assert!(
             db_path.exists(),
-            "archive-only candidate must exist so doctor can promote a heal"
+            "archive-only candidate must remain available for inspection"
         );
         assert!(
             stats.warnings.iter().any(|warning| {

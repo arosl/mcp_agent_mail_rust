@@ -14,6 +14,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Access to one journal entry. No mode truncates existing contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub enum JournalFileMode {
     Read,
     Lock,
     Append,
+    /// Create a new file, refusing to reuse any occupied name.
+    CreateNew,
 }
 
 /// Retains both the selected root and its no-follow journal subdirectory.
@@ -133,6 +136,111 @@ impl JournalDirectory {
         self.validate_binding()
     }
 
+    /// Durably publish immutable bytes for a caller-owned record ID. The caller
+    /// serializes publications for each name and reserves its ".pending" sibling.
+    /// Reuse the verified prefix of an interrupted write so repeated storage
+    /// failures leave at most one staging file for this record. A conflicting
+    /// stage or final record is preserved for inspection.
+    pub fn publish_immutable(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        validate_entry_name(name)?;
+        let verify_final = || -> io::Result<bool> {
+            let file = match self.open_file(name, JournalFileMode::Read) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let mut prior = Vec::new();
+            (&file)
+                .take(bytes.len() as u64 + 1)
+                .read_to_end(&mut prior)?;
+            if prior != bytes {
+                return Err(invalid("conflicting immutable journal record"));
+            }
+            self.sync()?;
+            self.validate_file(name, &file)?;
+            Ok(true)
+        };
+        if verify_final()? {
+            return Ok(());
+        }
+
+        let stage = format!(".{name}.pending");
+        let mut file = self.open_file(&stage, JournalFileMode::Lock)?;
+        let mut prefix = Vec::new();
+        (&mut file)
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut prefix)?;
+        if !bytes.starts_with(&prefix) {
+            return Err(invalid("conflicting immutable journal staging file"));
+        }
+        // The read cursor is at EOF. Append only the missing bytes.
+        file.write_all(&bytes[prefix.len()..])?;
+        file.sync_all()?;
+        self.validate_file(&stage, &file)?;
+        if !verify_final()? {
+            rename_file_at(&self.directory, &stage, name)?;
+            self.sync()?;
+            self.validate_file(name, &file)?;
+        }
+        Ok(())
+    }
+
+    /// Publish a complete replacement through retained directory handles.
+    ///
+    /// The writer may stream a large checkpoint into the private temporary
+    /// file. Its bytes are synced before the atomic rename; the directory is
+    /// synced and its binding rechecked before success. Failed temporary files
+    /// are retained for diagnosis, and existing destination aliases are refused.
+    pub fn atomic_write(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+        validate_entry_name(name)?;
+        self.validate_binding()?;
+        match self.open_file(name, JournalFileMode::Read) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let mut temporary = None;
+        for _ in 0..128 {
+            let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temporary_name = format!(".{name}.{}.{nonce}.pending", std::process::id());
+            match self.open_file(&temporary_name, JournalFileMode::CreateNew) {
+                Ok(file) => {
+                    temporary = Some((temporary_name, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (temporary_name, mut file) = temporary.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not claim a new recovery checkpoint temporary file",
+            )
+        })?;
+        write(&mut file)?;
+        file.sync_all()?;
+        self.validate_file(&temporary_name, &file)?;
+        // Recheck a previously absent destination too. A rename replaces a
+        // symlink rather than following it, but authority loss is still an
+        // error, not permission to discard another actor's replacement.
+        match self.open_file(name, JournalFileMode::Read) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        rename_file_at(&self.directory, &temporary_name, name)?;
+        self.sync()?;
+        self.validate_file(name, &file)
+    }
+
     /// The absolute spelling frozen when this directory was opened.
     #[must_use]
     pub fn directory_path(&self) -> PathBuf {
@@ -165,6 +273,48 @@ fn require_same_file(left: &File, right: &File) -> io::Result<()> {
             "journal directory or entry was replaced; no receipt may be issued",
         ))
     }
+}
+
+/// Create missing mailbox directories relative to retained parent handles.
+/// Existing entries are never chmodded. The caller checks each component's
+/// ownership policy before the walk can create anything beneath it.
+pub(crate) fn prepare_mailbox_tree(
+    path: &Path,
+    validate: impl Fn(&Path, &std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<()> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(
+            "mailbox path must be absolute without parent traversal",
+        ));
+    }
+    let mut current = PathBuf::new();
+    let mut parent = None;
+    for part in path.components() {
+        current.push(part);
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        let next = if crate::disk::is_trusted_system_directory_alias(&current) {
+            open_root(&current)?
+        } else {
+            let directory = match parent {
+                Some(handle) => handle,
+                None => open_root(
+                    current
+                        .parent()
+                        .ok_or_else(|| invalid("missing volume root"))?,
+                )?,
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 mailbox path"))?;
+            open_directory_at(&directory, name, true)?
+        };
+        validate(&current, &next.metadata()?)?;
+        parent = Some(next);
+    }
+    let leaf = parent.ok_or_else(|| invalid("mailbox cannot be a volume root"))?;
+    require_same_file(&leaf, &open_root(path)?)
 }
 
 fn check_regular_single_link(file: &File) -> io::Result<()> {
@@ -240,6 +390,7 @@ fn open_file_at(parent: &File, name: &str, mode: JournalFileMode) -> io::Result<
         JournalFileMode::Read => OFlag::O_RDONLY,
         JournalFileMode::Lock => OFlag::O_RDWR | OFlag::O_CREAT,
         JournalFileMode::Append => OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_APPEND,
+        JournalFileMode::CreateNew => OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
     };
     openat(
         parent,
@@ -249,6 +400,11 @@ fn open_file_at(parent: &File, name: &str, mode: JournalFileMode) -> io::Result<
     )
     .map(File::from)
     .map_err(io::Error::from)
+}
+
+#[cfg(unix)]
+fn rename_file_at(parent: &File, source: &str, destination: &str) -> io::Result<()> {
+    rustix::fs::renameat(parent, source, parent, destination).map_err(io::Error::from)
 }
 
 #[cfg(windows)]
@@ -290,10 +446,19 @@ fn open_file_at(parent: &File, name: &str, mode: JournalFileMode) -> io::Result<
         JournalFileMode::Append => {
             options.append(true).create(true);
         }
+        JournalFileMode::CreateNew => {
+            options.write(true).create_new(true);
+        }
     }
     parent
         .open_with(name, &options)
         .map(cap_std::fs::File::into_std)
+}
+
+#[cfg(windows)]
+fn rename_file_at(parent: &File, source: &str, destination: &str) -> io::Result<()> {
+    let directory = cap_std::fs::Dir::from_std_file(parent.try_clone()?);
+    directory.rename(source, &directory, destination)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -314,12 +479,48 @@ fn open_file_at(_parent: &File, _name: &str, _mode: JournalFileMode) -> io::Resu
     open_root(Path::new(""))
 }
 
+#[cfg(not(any(unix, windows)))]
+fn rename_file_at(_parent: &File, _source: &str, _destination: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "handle-bound atomic journal publication is unsupported on this platform",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read as _, Write as _};
 
     const DIRECTORY: &str = "degraded_intents";
+
+    #[test]
+    fn immutable_publication_resumes_one_stage_and_preserves_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let dir = journal.directory_path();
+        let stage = dir.join(".record.json.pending");
+        let destination = dir.join("record.json");
+        std::fs::write(&stage, b"partial ").unwrap();
+        for _ in 0..3 {
+            assert!(journal.publish_immutable("record.json", b"other").is_err());
+            assert_eq!(std::fs::read(&stage).unwrap(), b"partial ");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert!(!destination.exists());
+        }
+        let bytes = b"partial record\n";
+        journal.publish_immutable("record.json", bytes).unwrap();
+        journal.publish_immutable("record.json", bytes).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(
+            journal
+                .publish_immutable("record.json", b"changed")
+                .is_err()
+        );
+        assert_eq!(std::fs::read(destination).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
 
     #[test]
     fn read_only_open_does_not_create_missing_authority() {
@@ -352,6 +553,31 @@ mod tests {
         let mut actual = String::new();
         file.read_to_string(&mut actual).unwrap();
         assert_eq!(actual, "first\nsecond\n");
+    }
+
+    #[test]
+    fn atomic_publication_retains_previous_file_when_streaming_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        journal
+            .atomic_write("checkpoint.jsonl", |file| file.write_all(b"complete\n"))
+            .unwrap();
+        let error = journal.atomic_write("checkpoint.jsonl", |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected writer failure"))
+        });
+        assert!(error.is_err());
+        assert_eq!(
+            std::fs::read(journal.directory_path().join("checkpoint.jsonl")).unwrap(),
+            b"complete\n"
+        );
+        journal
+            .atomic_write("checkpoint.jsonl", |file| file.write_all(b"replacement\n"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read(journal.directory_path().join("checkpoint.jsonl")).unwrap(),
+            b"replacement\n"
+        );
     }
 
     #[test]

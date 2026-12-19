@@ -29,6 +29,7 @@ use ftui::layout::Rect;
 use ftui_runtime::program::Cmd;
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 use crate::tui_action_menu::ActionEntry;
 use crate::tui_bridge::TuiSharedState;
@@ -36,6 +37,102 @@ pub use crate::tui_screen_registry::*;
 
 // Re-export the Event type that screens use
 pub use ftui::Event;
+
+/// A search deadline independent of the shell's adaptive tick cadence.
+///
+/// User input needs a short, coalescing delay; recovery retries can wait for
+/// seconds without keeping the whole console on its fast tick schedule.
+#[derive(Debug, Default)]
+struct SearchDebounce {
+    deadline: Option<Instant>,
+}
+
+impl SearchDebounce {
+    const INPUT_DELAY: Duration = Duration::from_millis(75);
+
+    fn restart(&mut self) {
+        self.defer_for(Self::INPUT_DELAY);
+    }
+
+    fn defer_for(&mut self, delay: Duration) {
+        self.deadline = Some(Instant::now() + delay);
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(now)
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        self.remaining_at(Instant::now()).is_zero()
+    }
+
+    fn prefers_fast_tick(&self) -> bool {
+        self.remaining_at(Instant::now()) <= Self::INPUT_DELAY
+    }
+}
+
+/// Keep scope lookups, search candidates and displayed rows on the same
+/// observed mailbox. An archive fallback owns a private SQLite file whose
+/// lifetime must cover both the synchronous reads and search service calls.
+struct SearchMailbox {
+    db: crate::ObservabilitySyncDb,
+    raw_database_url: String,
+    storage_root: String,
+}
+
+impl SearchMailbox {
+    fn open(
+        cfg: &crate::tui_bridge::ConfigSnapshot,
+        context: &str,
+    ) -> Result<Option<Self>, String> {
+        let db = crate::open_observability_sync_db_connection(
+            &cfg.raw_database_url,
+            std::path::Path::new(&cfg.storage_root),
+            context,
+        )?;
+        Ok(db.map(|db| Self {
+            db,
+            raw_database_url: cfg.raw_database_url.clone(),
+            storage_root: cfg.storage_root.clone(),
+        }))
+    }
+
+    fn matches(&self, cfg: &crate::tui_bridge::ConfigSnapshot) -> bool {
+        self.raw_database_url == cfg.raw_database_url && self.storage_root == cfg.storage_root
+    }
+
+    fn query_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
+        let config = mcp_agent_mail_db::DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(std::path::Path::new(
+                &self.db.sqlite_path,
+            )),
+            storage_root: Some(self.storage_root.clone().into()),
+            min_connections: 0,
+            max_connections: 4,
+            run_migrations: false,
+            ..Default::default()
+        };
+        self.db
+            .archive_primary_path
+            .as_ref()
+            .map_or_else(
+                || mcp_agent_mail_db::get_or_create_live_query_only_pool(&config),
+                |primary| {
+                    // Never cache a temporary DB or let its private lexical
+                    // index replace the live index.
+                    mcp_agent_mail_db::create_query_only_pool(&config)
+                        .map(|pool| pool.with_search_identity_path(primary))
+                },
+            )
+            .map_err(|error| format!("failed to open search pool: {error}"))
+    }
+}
 
 /// Zero-allocation case-insensitive string comparison for sort comparators.
 /// Folds ASCII bytes to lowercase on the fly — no heap allocation per call.
@@ -192,9 +289,48 @@ pub(crate) fn operator_result(
     ))
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+struct OperatorTestArchiveDrain {
+    wbq: mcp_agent_mail_storage::WbqFlushOutcome,
+    drained: bool,
+    stopped: bool,
+    lag: mcp_agent_mail_storage::ArchiveLagSnapshot,
+}
+
+#[cfg(test)]
+impl OperatorTestArchiveDrain {
+    fn quiescent(&self) -> bool {
+        matches!(
+            self.wbq,
+            mcp_agent_mail_storage::WbqFlushOutcome::Drained
+                | mcp_agent_mail_storage::WbqFlushOutcome::PersistenceFailed
+                | mcp_agent_mail_storage::WbqFlushOutcome::NoQueue
+        ) && self.drained
+            && self.stopped
+    }
+}
+
+#[cfg(test)]
+fn drain_operator_test_archive_writes() -> OperatorTestArchiveDrain {
+    let wbq = mcp_agent_mail_storage::wbq_flush_status();
+    let drained =
+        mcp_agent_mail_storage::archive_backlog_flush_blocking(std::time::Duration::from_secs(10));
+    let stopped =
+        mcp_agent_mail_storage::archive_backlog_shutdown(std::time::Duration::from_secs(10));
+    mcp_agent_mail_storage::flush_async_commits();
+    OperatorTestArchiveDrain {
+        wbq,
+        drained,
+        stopped,
+        lag: mcp_agent_mail_storage::archive_lag_snapshot(),
+    }
+}
+
 /// Run `f` against a fresh file-backed mailbox in a tempdir, with the tool
 /// layer's `DATABASE_URL` and `STORAGE_ROOT` pointing at it. `f` receives the
-/// absolute key of a project directory inside that tempdir.
+/// absolute key of a project directory inside that tempdir. Archive workers
+/// settle before its environment and directory are released, even on unwind.
 #[cfg(test)]
 pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
     let temp = tempfile::tempdir().expect("operator test tempdir");
@@ -205,16 +341,66 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
     let database_url = format!("sqlite://{}", temp.path().join("storage.sqlite3").display());
     let storage_root = storage_root.to_string_lossy().to_string();
     let project_key = project_root.to_string_lossy().to_string();
-    mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-        &[
-            ("DATABASE_URL", database_url.as_str()),
-            ("STORAGE_ROOT", storage_root.as_str()),
-            // The project root is a `.tmpXXXXXX` tempdir inside this isolated
-            // mailbox, which the ephemeral-root guard otherwise refuses.
-            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
-        ],
-        || f(&project_key),
-    )
+    let (result, before, after, degraded) =
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", database_url.as_str()),
+                ("STORAGE_ROOT", storage_root.as_str()),
+                // The project root is a `.tmpXXXXXX` tempdir inside this isolated
+                // mailbox, which the ephemeral-root guard otherwise refuses.
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            ],
+            || {
+                mcp_agent_mail_storage::wbq_start();
+                let before = drain_operator_test_archive_writes();
+                mcp_agent_mail_storage::clear_durability_degraded();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    assert!(
+                        before.quiescent(),
+                        "operator fixture could not settle the previous archive generation: {before:?}"
+                    );
+                    mcp_agent_mail_storage::archive_backlog_recover(
+                        &mcp_agent_mail_core::Config::get(),
+                    );
+                    f(&project_key)
+                }));
+                // Keep the test's mailbox authority and filesystem alive until
+                // publishers have stopped and their final Git work is flushed.
+                let after = drain_operator_test_archive_writes();
+                let degraded = mcp_agent_mail_storage::durability_degraded();
+                mcp_agent_mail_storage::clear_durability_degraded();
+                (result, before, after, degraded)
+            },
+        );
+    let cleanup_succeeded = after.quiescent()
+        && !degraded
+        && after.lag.dropped_total == before.lag.dropped_total
+        && after.lag.dead_lettered_total == before.lag.dead_lettered_total;
+    if cleanup_succeeded {
+        drop(temp);
+    } else {
+        let retained = temp.keep();
+        eprintln!(
+            "operator fixture retained mailbox {} because archive cleanup failed or was incomplete: {after:?}",
+            retained.display()
+        );
+    }
+    match result {
+        Ok(value) => {
+            assert!(!degraded, "operator test degraded archive write durability");
+            assert!(
+                after.quiescent(),
+                "operator test left archive work pending or running: {after:?}"
+            );
+            assert_eq!(
+                (after.lag.dropped_total, after.lag.dead_lettered_total),
+                (before.lag.dropped_total, before.lag.dead_lettered_total),
+                "operator test lost archive retry work (dropped, dead-lettered): {after:?}"
+            );
+            value
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// Create the project at `project_key` and register `agents` with an open
@@ -238,6 +424,7 @@ pub(crate) fn seed_operator_test_project(project_key: &str, agents: &[&str]) -> 
             "codex-cli".to_string(),
             "gpt-5".to_string(),
             Some((*name).to_string()),
+            None,
             None,
             None,
             None,
@@ -682,6 +869,8 @@ pub enum MailScreenMsg {
     /// Execute an action-menu operation on the active screen.
     /// Contains `(operation, context_id)`.
     ActionExecute(String, String),
+    /// Move one message using both identities observed by the originating view.
+    RethreadMessage(mcp_agent_mail_db::sync::MessageThreadMove),
     /// A background action completed for its originating screen.
     OperatorCompleted {
         screen: MailScreenId,
@@ -741,14 +930,16 @@ impl DeepLinkTarget {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Placeholder screen for unimplemented screens
+// Minimal screen for trait default tests
 // ──────────────────────────────────────────────────────────────────────
 
 /// Placeholder screen rendering a centered label.
-pub struct PlaceholderScreen {
+#[cfg(test)]
+struct PlaceholderScreen {
     id: MailScreenId,
 }
 
+#[cfg(test)]
 impl PlaceholderScreen {
     #[must_use]
     pub const fn new(id: MailScreenId) -> Self {
@@ -756,6 +947,7 @@ impl PlaceholderScreen {
     }
 }
 
+#[cfg(test)]
 impl MailScreen for PlaceholderScreen {
     fn update(&mut self, _event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
         Cmd::None
@@ -788,6 +980,43 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    #[test]
+    fn search_debounce_uses_elapsed_time_instead_of_tick_count() {
+        let start = Instant::now();
+        let mut debounce = SearchDebounce {
+            deadline: Some(start + SearchDebounce::INPUT_DELAY),
+        };
+        for _ in 0..100 {
+            assert_eq!(
+                debounce.remaining_at(start + Duration::from_millis(74)),
+                Duration::from_millis(1),
+            );
+        }
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_millis(75)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        debounce.clear();
+        assert_eq!(debounce.remaining_at(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn search_debounce_does_not_fast_tick_through_recovery_backoff() {
+        let mut debounce = SearchDebounce::default();
+        debounce.defer_for(Duration::from_secs(5));
+        assert!(!debounce.is_ready());
+        assert!(!debounce.prefers_fast_tick());
+
+        debounce.restart();
+        assert!(debounce.prefers_fast_tick());
+        debounce.clear();
+        assert!(debounce.is_ready());
+    }
 
     #[test]
     fn operator_task_defers_work_and_preserves_origin() {

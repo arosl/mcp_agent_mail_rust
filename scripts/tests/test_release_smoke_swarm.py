@@ -1,4 +1,4 @@
-"""Tests of the release smoke's swarm-phase judgement logic (br-kp1in.34).
+"""Tests of release-smoke startup and swarm-phase judgement logic.
 
 These exercise helper policy and independent SQLite/archive fixtures, NOT
 Agent Mail; the phase itself runs against real binaries through
@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 spec = importlib.util.spec_from_file_location(
     'release_smoke',
@@ -26,7 +28,226 @@ assert spec is not None and spec.loader is not None
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
+burst_spec = importlib.util.spec_from_file_location(
+    'inbox_burst', Path(smoke.__file__).with_name('inbox_burst.py'),
+)
+assert burst_spec is not None and burst_spec.loader is not None
+burst = importlib.util.module_from_spec(burst_spec)
+with patch.dict(sys.modules, {'release_smoke': smoke}):
+    burst_spec.loader.exec_module(burst)
+
 TIMEOUT_ERROR = {'code': -32603, 'message': 'Request timed out after 30s (method=tools/call:file_reservation_paths)'}
+
+
+class InboxBurstTests(unittest.TestCase):
+    def test_wal_belongs_to_the_fixture_even_when_main_db_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = Path(root)
+            (storage / 'storage.sqlite3').write_bytes(b'main')
+            before = burst.storage_digest(storage)
+            (storage / 'storage.sqlite3-wal').write_bytes(b'wal')
+            self.assertNotEqual(before, burst.storage_digest(storage))
+
+    def test_error_labels_never_include_mail_content(self):
+        self.assertEqual(burst.mcp_failure({'error': {'type': 'RESOURCE_BUSY'}}),
+                         'mcp_RESOURCE_BUSY')
+        self.assertEqual(burst.mcp_failure({'code': -32603, 'message': 'private'}), 'rpc_-32603')
+        self.assertEqual(burst.mcp_failure('private'), 'tool_error')
+
+    def test_interval_alignment_and_missing_clients(self):
+        trace = ('5 99.5 clone(flags=CLONE_THREAD) = 6\n'
+                 '5 101.0 clone(flags=CLONE_THREAD) = 7\n'
+                 '5 104.1 clone(flags=CLONE_THREAD) = 8\n'
+                 '5 108.1 --- SIGTERM {si_signo=SIGTERM} ---\n')
+        events = [(1.2, 1.8, 0, 'ok'), (2.0, 2.9, 1, 'wrong_inbox')]
+        rows = [dict(at=t, wall=100 + t, cpu_s=t / 2, Threads=2, fds=5, VmHWM=5120,
+                     VmRSS=4096, completed=count) for t, count in
+                [(0.1, 0), (1, 0), (2, 1), (3, 2), (4, 2), (5, 2)]]
+        for clients in (2, 3):
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root)
+                (path / 'clone.log').write_text(trace)
+                args = (path, 100, 4, rows, events, clients, (1, 2, 1))
+                if clients == 3:
+                    with self.assertRaisesRegex(ValueError, 'missing burst client'):
+                        burst.summarize(*args)
+                    continue
+                result = burst.summarize(*args)
+                self.assertEqual(result['errors'], {'wrong_inbox': 1})
+                self.assertEqual(result['phases']['burst']['births_per_second'], 0.5)
+                self.assertEqual(result['phases']['idle']['thread_births'], 1)
+                self.assertEqual(result['phases']['warmup']['thread_births'], 0)
+                samples = [json.loads(row) for row in (path / 'intervals.jsonl').read_text().splitlines()]
+                self.assertEqual(sum(s['births'] for s in samples), 2)
+                self.assertEqual(sum(s['errors'] for s in samples), 1)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / 'clone.log').write_text(trace)
+            rows[-1].update(at=7, wall=107)
+            with self.assertRaisesRegex(ValueError, r'longest gap 3\.000s.*wrong_inbox'):
+                burst.summarize(path, 100, 4, rows, events, 2, (1, 2, 1))
+            self.assertEqual(len((path / 'attempts.jsonl').read_text().splitlines()), 2)
+
+    def test_count_completed_thread_creations_even_when_tid_reused(self):
+        lines = [
+            '12 1.000 clone(child_stack=NULL, flags=CLONE_VM|SIGCHLD) = 42',
+            '12 2.000 clone(child_stack=0xff, flags=CLONE_VM|CLONE_THREAD, tls=0x2) = 43',
+            '12 2.001 clone3({flags=CLONE_THREAD|CLONE_VM, tls=0x3} => {parent_tid=[43]}, 88) = 43',
+            '12 3.000 --- SIGTERM {si_signo=SIGTERM} ---',
+        ]
+        self.assertEqual(list(burst.thread_births(lines, 2.9)), [2.0, 2.001])
+        for broken in (lines[:-1], lines + ['12 3.001 clone3(<unfinished ...>'],
+                       lines + ['12 3.002 clone3(NULL, 1) = 44']):
+            with self.assertRaises(ValueError):
+                list(burst.thread_births(broken, 2.9))
+        with self.assertRaisesRegex(ValueError, 'before shutdown'):
+            list(burst.thread_births(lines, 3.1))
+
+    def test_rss_slope_uses_requests_and_kib(self):
+        rows = [{'completed': x, 'VmRSS': 4096 + 2 * x} for x in (40, 44, 180, 680)]
+        self.assertAlmostEqual(burst.rss_slope(rows), 2000 / 1024)
+        with self.assertRaisesRegex(ValueError, 'no progress'):
+            burst.rss_slope([rows[0], rows[0]])
+
+    def test_pin_control_substitution_and_target(self):
+        candidate = Path(sys.executable)
+        control = {'target': burst.target(candidate), 'sha256': 'a' * 64}
+        digest = smoke.sha256(candidate)
+        self.assertEqual(burst.validate_candidate(candidate, control, digest, False), digest)
+        for bad in (None, '', 'b' * 64):
+            with self.assertRaisesRegex(ValueError, 'pin'):
+                burst.validate_candidate(candidate, control, bad, False)
+        for substitution in ({'target': 'other'}, {'sha256': digest}):
+            with self.assertRaises(ValueError):
+                burst.validate_candidate(candidate, control | substitution, digest, False)
+
+    def arms(self):
+        return [
+            dict(arm=name, errors={}, clean_shutdown=True, db_sha256='seed', storage_sha256='tree',
+                 executable_sha256=name[0], settled_mib=349, rss_mib_per_1k=1,
+                 phases={'warmup': {'seconds': 10}, 'idle': {'seconds': 15},
+                         'burst': {'seconds': 120, 'births_per_second': rate}})
+            for name, rate in zip(('AA1', 'AA2', 'A1', 'B1', 'B2', 'A2'),
+                                  (99, 102, 91, 1, 0, 92), strict=True)
+        ]
+
+    def test_both_candidate_runs_must_meet_limits(self):
+        arms = self.arms()
+        self.assertEqual(burst.judge(arms, False)['verdict'], 'PASS')
+        self.assertEqual(burst.judge(arms, True)['verdict'], 'NO_VERDICT')
+        for index in (3, 4):
+            for key, bad in [('settled_mib', 350), ('rss_mib_per_1k', 1.01),
+                             ('errors', {'wrong_inbox': 1}), ('clean_shutdown', False)]:
+                arms = self.arms()
+                arms[index][key] = bad
+                self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+            arms = self.arms()
+            arms[index]['phases']['burst']['births_per_second'] = 1.01
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+
+    def test_missing_negative_control_noise_and_short_arms_never_qualify(self):
+        for index, rate in [(0, 500), (2, 0), (5, 1)]:
+            arms = self.arms()
+            arms[index]['phases']['burst']['births_per_second'] = rate
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+        for phase in ('warmup', 'burst', 'idle'):
+            arms = self.arms()
+            arms[1]['phases'][phase]['seconds'] -= 1
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+        arms = self.arms()
+        arms[2]['errors'] = {'HTTPError': 1}
+        self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+
+    def test_unpaired_or_substituted_evidence_rejected(self):
+        for bad in (self.arms()[:-1], list(reversed(self.arms()))):
+            with self.assertRaisesRegex(ValueError, 'comparison'):
+                burst.judge(bad, False)
+        for key in ('executable_sha256', 'db_sha256', 'storage_sha256'):
+            arms = self.arms()
+            arms[3][key] = 'substituted'
+            with self.assertRaises(ValueError):
+                burst.judge(arms, False)
+
+
+class StartupTests(unittest.TestCase):
+    def test_unready_mailbox_cannot_start_initial_release_phases(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(smoke.subprocess, 'run') as version,
+            patch.object(smoke.subprocess, 'Popen') as spawn,
+            patch.object(smoke.Arm, 'initialize') as initialize,
+            patch.object(smoke.Arm, 'kill', return_value=True),
+            patch.object(smoke.time, 'monotonic', side_effect=[0, 0, 121]),
+            patch.object(smoke.time, 'sleep'),
+            patch.object(smoke.urllib.request, 'urlopen') as health,
+        ):
+            version.return_value.stdout = 'am test'
+            spawn.return_value.poll.return_value = None
+
+            def probe(url, timeout):
+                if url.endswith('/healthz'):
+                    self.fail('liveness cannot establish initial mailbox readiness')
+                self.assertTrue(url.endswith('/health/readiness'), url)
+                raise HTTPError(url, 503, 'Service Unavailable', {}, None)
+
+            health.side_effect = probe
+            result = smoke.run_arm('candidate', Path(sys.executable), Path(root))
+
+        health.assert_called_once()
+        initialize.assert_not_called()
+        self.assertEqual(result['verdict'], 'FAIL')
+        self.assertEqual(result['phases'], {})
+        self.assertIn('/health/readiness did not become healthy within 120 s (HTTP 503)',
+                      result['error'])
+
+    def test_deliberate_restart_still_connects_on_liveness(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(smoke.subprocess, 'Popen'),
+            patch.object(smoke.Arm, 'initialize') as initialize,
+            patch.object(smoke.urllib.request, 'urlopen') as health,
+        ):
+            arm = smoke.Arm('restart', Path(sys.executable), Path(root))
+            health.return_value.__enter__.return_value.status = 200
+
+            arm.start()
+
+        health.assert_called_once_with(f'http://127.0.0.1:{arm.port}/healthz', timeout=2)
+        initialize.assert_called_once()
+
+    def test_worker_session_does_not_dispatch_after_failed_initialize(self):
+        cases = (
+            ({'id': 1, 'error': {'code': -32602, 'message': 'invalid initialize params'}},
+             'MCP initialize failed'),
+            ({'id': 1, 'result': {}}, 'MCP initialize failed'),
+            ({'id': 2, 'result': {'protocolVersion': '2025-06-18', 'capabilities': {},
+                                  'serverInfo': {'name': 'test-server'}}}, 'MCP response for initialize id 1'),
+        )
+        for response, message in cases:
+            with self.subTest(response=response), patch.object(smoke.urllib.request, 'urlopen') as request:
+                reply = request.return_value.__enter__.return_value
+                reply.headers = {'Mcp-Session-Id': 'unconfirmed-session'}
+                reply.read.return_value = json.dumps({'jsonrpc': '2.0', **response}).encode()
+                session = smoke.Session('http://127.0.0.1/mcp/')
+                with self.assertRaisesRegex(RuntimeError, message):
+                    session.call('health_check', {})
+                request.assert_called_once()
+                self.assertFalse(session.initialized)
+                self.assertIsNone(session.sid)
+
+    def test_initialize_selects_correlated_response_from_event_stream(self):
+        notice = {'jsonrpc': '2.0', 'method': 'notifications/message', 'params': {'data': 'ready'}}
+        result = {'jsonrpc': '2.0', 'id': 1, 'result': {
+            'protocolVersion': '2025-06-18', 'capabilities': {}, 'serverInfo': {'name': 'test-server'},
+        }}
+        with patch.object(smoke.urllib.request, 'urlopen') as request:
+            reply = request.return_value.__enter__.return_value
+            reply.headers = {'Mcp-Session-Id': 'confirmed-session'}
+            reply.read.return_value = ''.join(f'data: {json.dumps(event)}\n\n' for event in (notice, result)).encode()
+            response, session = smoke.mcp_post('http://127.0.0.1/mcp/', None, 1, 'initialize', {}, 5)
+
+        self.assertEqual(response, result)
+        self.assertEqual(session, 'confirmed-session')
 
 
 class ClassifyCallTests(unittest.TestCase):
@@ -43,6 +264,25 @@ class ClassifyCallTests(unittest.TestCase):
 
 
 class KillWindowTests(unittest.TestCase):
+    def test_deliberate_sigkill_requires_a_running_server(self):
+        root = Path(tempfile.mkdtemp(prefix='am-release-crash-status-'))
+        arm = smoke.Arm('crash-status', Path(sys.executable), root)
+
+        with subprocess.Popen([sys.executable, '-c', 'pass']) as process:
+            self.assertEqual(process.wait(timeout=5), 0)
+            arm.proc = process
+            checks = []
+            self.assertFalse(arm.kill_for_recovery(checks))
+            self.assertEqual(smoke.verdict(checks), 'FAIL')
+            self.assertEqual(checks[0]['detail'], 'running_before=False exit_code=0')
+
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']) as process:
+            arm.proc = process
+            checks = []
+            self.assertTrue(arm.kill_for_recovery(checks))
+            self.assertEqual(smoke.verdict(checks), 'PASS')
+            self.assertEqual(checks[0]['detail'], f'running_before=True exit_code={-signal.SIGKILL}')
+
     def test_call_in_flight_at_the_kill_is_excused(self):
         self.assertTrue(smoke.in_kill_window(start=95.0, end=100.5, kill_t=100.0, restarted_t=102.0))
 
@@ -57,6 +297,36 @@ class KillWindowTests(unittest.TestCase):
 
     def test_no_kill_excuses_nothing(self):
         self.assertFalse(smoke.in_kill_window(start=1.0, end=2.0, kill_t=None, restarted_t=None))
+
+
+class SwarmLogTests(unittest.TestCase):
+    def test_silence_uses_phase_edges_and_pre_kill_window(self):
+        log = (
+            '1970-01-01T00:01:39Z  INFO before load\n'
+            '1970-01-01T00:01:45Z  WARN flush failed\n'
+            'untimestamped continuation\n'
+            '1970-01-01T00:05:10Z  INFO after restart\n'
+            '1970-01-01T00:05:16Z  INFO request\n'
+            '1970-01-01T00:05:31Z  INFO after load\n'
+        )
+
+        self.assertEqual(smoke.swarm_log_gaps(log, 100, 330, 300), {
+            'swarm_log_events': 3,
+            'longest_log_silence_s': 205,
+            'longest_pre_kill_log_silence_s': 195,
+        })
+        self.assertEqual(smoke.swarm_log_gaps('', 100, 330, None), {
+            'swarm_log_events': 0,
+            'longest_log_silence_s': 230,
+            'longest_pre_kill_log_silence_s': None,
+        })
+
+    def test_server_log_offset_counts_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'server.log'
+            prefix = 'INFO — before load\n'.encode()
+            path.write_bytes(prefix + b'WARN first line in load\n')
+            self.assertEqual(smoke.read_log_since(path, len(prefix)), 'WARN first line in load\n')
 
 
 class ToolStatsTests(unittest.TestCase):
@@ -172,6 +442,10 @@ class ContentionWorkloadTests(unittest.TestCase):
             calls = []
 
             def run_arm(name, binary, out, *, archive_contention=False):
+                plan = plan_from_file(out)
+                self.assertEqual(plan['arms'], ['control', 'candidate'])
+                self.assertEqual(plan['repetitions'], 1)
+                self.assertFalse(plan['independent'])
                 calls.append((name, archive_contention))
                 return {'arm': name, 'phases': {},
                         'verdict': candidate_verdict if name == 'candidate' else control_verdict}
@@ -185,6 +459,164 @@ class ContentionWorkloadTests(unittest.TestCase):
             self.assertEqual(calls, [('control', True), ('candidate', True)])
             self.assertEqual(receipt['arm_order'], ['control', 'candidate'])
             self.assertEqual(receipt['candidate_verdict'], candidate_verdict)
+            self.assertTrue(receipt['paired'])
+            self.assertEqual(receipt['trial_plan'], plan_from_file(root))
+            self.assertTrue(all(a['zero_failure_upper_95'] is None for a in receipt['arms']))
+
+
+def plan_from_file(root):
+    with next(root.glob('trial_plan_*.json')).open() as stream:
+        return json.load(stream)
+
+
+class IntentAccountingTests(unittest.TestCase):
+    def test_cutoff_conserves_offers_and_does_not_look_ahead(self):
+        header = dict(offered=9, attempts=10, cutoff_ns=100, deadline_ns=10)
+        rows = [
+            [1, 'slow', 'send', 'queued', 1, None, None],
+            [2, 'slow', 'send', 'queued', 2, 110, 'succeeded'],
+            [3, 'fast', 'read', 'rpc', 30, 33, 'abandoned'],
+            [3, 'fast', 'read', 'rpc', 35, 40, 'succeeded'],
+            [4, 'fast', 'read', 'rpc', 40, 51, 'succeeded'],
+            [5, 'slow', 'send', 'rpc', 72, 76, 'cancelled'],
+            [6, 'fast', 'send', 'admission', 80, 81, 'rejected'],
+            [7, 'slow', 'read', 'rpc', 86, 88, 'failed'],
+            [8, 'slow', 'send', 'rpc', 90, 100, 'ambiguous'],
+            [9, 'slow', 'read', 'rpc', 95, 101, 'failed'],
+        ]
+        result = smoke.intent_accounting(header, rows)
+        self.assertEqual(result['counts'], dict(succeeded=2, rejected=1, failed=1,
+                                                cancelled=1, outstanding=4))
+        self.assertEqual(sum(result['counts'].values()), 9)
+        self.assertEqual((result['attempts'], result['retries']), (10, 1))
+        self.assertEqual(result['attempt_losses'], dict(abandoned=1, ambiguous=1))
+        self.assertEqual((result['on_time'], result['possible'], result['overdue']), (1, 2, 2))
+        self.assertEqual(result['interval'], [1 / 9, 3 / 9])
+        self.assertEqual(result['unfinished'][0],
+                         dict(project='slow', operation='send', stage='queued', count=2,
+                              overdue=2, oldest_age_ns=99, oldest_intent=1))
+        self.assertEqual(len(result['unfinished']), 3)
+        self.assertIsNone(result['zero_failure_upper_95'])
+
+    def test_missing_and_zero_denominators_withhold_estimates(self):
+        self.assertIsNone(smoke.intent_accounting({}, [])['interval'])
+        empty = smoke.intent_accounting(
+            dict(offered=0, attempts=0, cutoff_ns=1, deadline_ns=1), [])
+        self.assertIsNone(empty['interval'])
+        self.assertEqual(sum(empty['counts'].values()), 0)
+        legacy = Path(tempfile.mkdtemp(prefix='am-completed-')) / 'swarm_calls.jsonl'
+        legacy.write_text('["send_message", 0.0, 0.1, "ok", ""]\n')
+        self.assertIsNone(smoke.read_intent_trace(legacy)['interval'])
+
+    def test_refuses_missing_last_attempt_and_invalid_retry_history(self):
+        first = [1, 'p', 'send', 'rpc', 2, 4, 'retry']
+        last = [1, 'p', 'send', 'rpc', 5, 8, 'succeeded']
+        header = dict(offered=1, attempts=2, cutoff_ns=10, deadline_ns=5)
+        # Deadline is based on the original offer, even after retry.
+        self.assertEqual(smoke.intent_accounting(header, [first, last])['interval'], [0, 0])
+        for rows in ([first], [last, last], [first, [1, 'q', *last[2:]]],
+                     [first, [*last[:4], 3, 8, 'succeeded']],
+                     [first, [*last[:4], 9, 8, 'succeeded']],
+                     [first, [*last[:4], 11, None, None]],
+                     [first, [*last[:4], 8, 9, 'unknown']]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                smoke.intent_accounting(header, rows)
+
+    def test_trace_replay_while_client_is_outstanding(self):
+        root = Path(tempfile.mkdtemp(prefix='am-intents-'))
+        arm = smoke.Arm('candidate', Path(sys.executable), root)
+        ledger = smoke.IntentLedger(10, 5)
+        for outcome, payload in [('conn_error', None), ('timeout', None),
+                                 ('tool_error', {'code': -32000, 'message': 'Server overloaded'}),
+                                 ('tool_error', {'code': -32000, 'message': 'other'}),
+                                 ('ok', {'subject': 'never-in-trace'}),
+                                 ('ok', {'deliveries': [{'payload': {'id': 7}}]})]:
+            ticket = ledger.offer('proj1', 'send_message')
+            ledger.finish(ticket, time.monotonic_ns(), outcome, payload)
+        ledger.offer('proj2', 'fetch_inbox')
+        ledger.stop()
+        result = ledger.report(arm, 'swarm')
+        trace = root / 'out' / result['trace']
+        self.assertNotIn('never-in-trace', trace.read_text())
+        replay = smoke.read_intent_trace(trace)
+        self.assertEqual(replay['counts'], dict(succeeded=1, failed=1, rejected=1,
+                                                cancelled=0, outstanding=4))
+        self.assertEqual(replay['interval'], [1 / 7, 5 / 7])
+        self.assertEqual(replay['unfinished'], result['unfinished'])
+        self.assertEqual({g['stage'] for g in replay['unfinished']},
+                         {'client_rpc', 'dispatch_timeout', 'connection_lost', 'unverified_receipt'})
+        damaged = root / 'partial.jsonl'
+        damaged.write_text(''.join(trace.read_text().splitlines(keepends=True)[:-1]))
+        with self.assertRaises(ValueError):
+            smoke.read_intent_trace(damaged)
+        # Diagnostics cannot overwrite earlier evidence or grant a verdict.
+        self.assertIsNone(ledger.report(arm, 'swarm')['interval'])
+
+    def test_join_after_cutoff_cannot_hide_waiting_client(self):
+        root = Path(tempfile.mkdtemp(prefix='am-inflight-'))
+        arm = smoke.Arm('candidate', Path(sys.executable), root)
+        ledger = smoke.IntentLedger(10, 5)
+        offered = threading.Event()
+        resume = threading.Event()
+
+        def slow():
+            ticket = ledger.offer('slow', 'send')
+            offered.set()
+            resume.wait(timeout=10)
+            ledger.finish(ticket, time.monotonic_ns(), 'ok')
+
+        worker = threading.Thread(target=slow)
+        worker.start()
+        try:
+            self.assertTrue(offered.wait(timeout=5))
+            ticket = ledger.offer('fast', 'send')
+            ledger.finish(ticket, time.monotonic_ns(), 'ok')
+            ledger.stop()
+        finally:
+            resume.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(ledger.offer('after-stop', 'send'))
+        result = ledger.report(arm, 'swarm')
+        self.assertEqual(result['offers_after_cutoff'], 1)
+        self.assertEqual(result['counts']['succeeded'], 1)
+        self.assertEqual(result['unfinished'][0]['project'], 'slow')
+        self.assertEqual(result['interval'], [0.5, 1.0])
+
+    def test_zero_failure_uncertainty_requires_complete_independent_blocks(self):
+        trials = [('host', f'restart-{i}', False) for i in range(300)]
+        upper = smoke.zero_failure_upper_95(300, trials, independent=True)
+        self.assertAlmostEqual(upper, 1 - 0.05 ** (1 / 300), places=15)
+        self.assertAlmostEqual(upper, 0.00994, places=5)
+        self.assertIsNone(smoke.zero_failure_upper_95(300, trials, independent=False))
+        for batch in (trials[:-1], trials + trials[:1], [trials[0]] * 300,
+                      trials[:-1] + [('host', 'last', True)],
+                      trials[:-1] + [('host', 'last', None)]):
+            self.assertIsNone(smoke.zero_failure_upper_95(300, batch, independent=True))
+        self.assertIsNone(smoke.zero_failure_upper_95(0, [], independent=True))
+
+    def test_bench_import_uses_all_measurements_and_leaves_gate_alone(self):
+        timing = dict(measurement_runs=3, samples_seconds=[5, 5.1], measurement_failures=1,
+                      warmup_runs=1, warmup_failures=1)
+        report = dict(summary={'p95_ms': 5100}, regression_count=1, runs=3,
+                      timings={'help': timing})
+        before = json.dumps(report)
+        parsed = smoke.benchmark_accounting(report, 5)['measurements']['help']
+        self.assertEqual(parsed['interval'], [1 / 3, 1 / 3])
+        self.assertEqual(parsed['failed'], 1)
+        self.assertEqual(json.dumps(report), before)
+        case = Path(tempfile.mkdtemp(prefix='am-bench-evidence-'))
+        source = case / 'stdout.json'
+        source.write_text(before)
+        smoke.write_benchmark_accounting(case)
+        self.assertEqual(source.read_text(), before)
+        with (case / 'intent_accounting.json').open() as stream:
+            self.assertEqual(json.load(stream)['measurements']['help'], parsed)
+        for invalid in (None, 0, False, 2, 4):
+            timing['measurement_runs'] = invalid
+            result = smoke.benchmark_accounting(report, 5)['measurements']['help']
+            self.assertIsNone(result['interval'])
+        self.assertEqual(smoke.benchmark_accounting({'summary': {}}, 5)['measurements'], {})
 
 
 class ArchiveParityTests(unittest.TestCase):
@@ -548,11 +980,37 @@ class ArchiveParityTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(json.loads(detail)['deadline_exceeded'])
 
+    def test_timeout_retains_last_completed_archive_observation(self):
+        previous = {'db_messages': 3, 'archive_messages': 2, 'missing_ids': [7]}
+        expired = {'db_messages': 0, 'archive_messages': 0, 'missing_ids': [],
+                   'db_error': 'TimeoutError', 'deadline_exceeded': True}
+        with (
+            patch.object(smoke, 'archive_db_parity',
+                         side_effect=[(False, previous), (False, expired)]),
+            patch.object(smoke.time, 'monotonic', side_effect=[0, 1, 2]),
+            patch.object(smoke.time, 'sleep'),
+        ):
+            ok, raw = self.arm.wait_converged(2, 1)
+        self.assertFalse(ok)
+        detail = json.loads(raw)
+        self.assertTrue(detail['deadline_exceeded'])
+        self.assertEqual(detail['last_completed_observation']['db_messages'], 3)
+        self.assertEqual(detail['last_completed_observation']['missing_ids'], [7])
+        self.assertEqual(detail['last_completed_observation']['elapsed_s'], 1)
+        trace = self.arm.root / 'out' / 'archive_convergence.jsonl'
+        last = json.loads(trace.read_text().splitlines()[-1])
+        self.assertEqual(last, {'ok': False, **detail})
+
     def test_expensive_sqlite_observation_cannot_pass_after_its_deadline(self):
         self.update_db('ALTER TABLE messages RENAME TO retained_messages')
+        # Stream the recursive rows into a scalar aggregate. A CROSS JOIN can
+        # materialize the entire work table and raise SQLITE_FULL before the
+        # progress handler has a chance to interrupt the observation.
         self.update_db('''CREATE VIEW messages AS
-            WITH RECURSIVE work(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM work WHERE n<100000000)
-            SELECT m.* FROM retained_messages m CROSS JOIN work WHERE work.n=100000000''')
+            SELECT m.* FROM retained_messages m WHERE (
+                WITH RECURSIVE work(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM work WHERE n<100000000)
+                SELECT MAX(n) FROM work
+            )=100000000''')
         ok, detail = smoke.archive_db_parity(self.root / 'storage', self.arm.db_path,
                                             deadline=time.monotonic() + 0.2)
         self.assertFalse(ok)

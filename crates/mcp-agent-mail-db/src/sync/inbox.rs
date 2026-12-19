@@ -17,7 +17,7 @@ use crate::models::MessageRow;
 use crate::pool::SyncQuery;
 use crate::queries::{InboxRow, UNKNOWN_SENDER_DISPLAY};
 
-const PAGE_SIZE: usize = 256;
+pub const PAGE_SIZE: usize = 256;
 /// Receipt pages carry no ORDER BY: with one, the pinned engine seeks on
 /// `agent_id` alone and walks the agent's whole receipt history for every
 /// page. [`receipt_page`] sorts the rows and proves a full page is the lowest
@@ -44,10 +44,11 @@ fn db_error(error: impl std::fmt::Display) -> DbError {
 
 /// Cancellation belongs to each request, not to a process-global read gate.
 /// Keep cleanup executable after cancellation so no read snapshot is left on
-/// a reused connection. Each query is a bounded page or primary-key lookup.
+/// a reused connection. Checkpoints run between synchronous SQL statements.
 pub struct CancellableRead<'a, C> {
     connection: &'a C,
     cx: &'a Cx,
+    request_live: Option<&'a dyn Fn() -> bool>,
     interrupted: Cell<bool>,
 }
 
@@ -56,12 +57,21 @@ impl<'a, C: SyncQuery> CancellableRead<'a, C> {
         Self {
             connection,
             cx,
+            request_live: None,
             interrupted: Cell::new(false),
         }
     }
 
+    pub(crate) const fn with_request_liveness(
+        mut self,
+        request_live: &'a dyn Fn() -> bool,
+    ) -> Self {
+        self.request_live = Some(request_live);
+        self
+    }
+
     fn checkpoint(&self) -> Result<(), SqlError> {
-        if self.cx.checkpoint().is_err() {
+        if self.cx.checkpoint().is_err() || self.request_live.is_some_and(|live| !live()) {
             self.interrupted.set(true);
             Err(SqlError::Cancelled)
         } else {
@@ -69,12 +79,15 @@ impl<'a, C: SyncQuery> CancellableRead<'a, C> {
         }
     }
 
-    pub(crate) fn finish<T>(&self, result: Result<T, DbError>) -> Outcome<T, DbError> {
+    // Cursor reads retain their typed expired/ahead errors alongside ordinary
+    // database failures; cancellation must not erase those when the request
+    // is still live or turn an interrupted read into a database error.
+    pub(crate) fn finish<T, E>(&self, result: Result<T, E>) -> Outcome<T, E> {
         if self.interrupted.get() || self.checkpoint().is_err() {
             return Outcome::Cancelled(
-                self.cx
-                    .cancel_reason()
-                    .unwrap_or_else(|| CancelReason::user("inbox read cancelled")),
+                self.cx.cancel_reason().unwrap_or_else(|| {
+                    CancelReason::user("mailbox read request is no longer live")
+                }),
             );
         }
         match result {
@@ -452,7 +465,7 @@ fn newest_first_window(
 /// receipt. A full one is used only when the index count over its ID range
 /// equals its size, i.e. it is exactly the lowest remaining IDs; under a plan
 /// that returns rows in any other order the page is re-read with ORDER BY.
-fn receipt_page(
+pub fn receipt_page(
     conn: &impl SyncQuery,
     agent_id: i64,
     after: Option<i64>,
@@ -742,6 +755,466 @@ pub(super) fn hydrate_priority_rows(
     hydrate(conn, project_id, newest, body_policy, false)
 }
 
+#[derive(Clone, Copy)]
+enum DeliveryEventRecipient {
+    Direct(i64),
+    Shared(i64),
+}
+
+struct DeliveryEventKey {
+    seq: i64,
+    project_id: i64,
+    agent_id: Option<i64>,
+    message_id: i64,
+    kind: String,
+    delivered_ts: i64,
+}
+
+/// One bounded, ordered buffer from a recipient index. Keep raw keys until
+/// the merge consumes them: searching ahead for an in-scope or visible key
+/// here could walk one lane's whole history before consulting the other.
+struct DeliveryEventStream {
+    recipient: DeliveryEventRecipient,
+    after: i64,
+    pending: std::vec::IntoIter<DeliveryEventKey>,
+    finished: bool,
+}
+
+impl DeliveryEventStream {
+    fn new(recipient: DeliveryEventRecipient, after: i64) -> Self {
+        Self {
+            recipient,
+            after,
+            pending: Vec::new().into_iter(),
+            finished: false,
+        }
+    }
+
+    fn peek_cursor(
+        &mut self,
+        conn: &impl SyncQuery,
+        project_id: i64,
+    ) -> Result<Option<i64>, DbError> {
+        if self.pending.len() == 0 && !self.finished {
+            let keys = delivery_event_page(
+                conn,
+                project_id,
+                self.recipient,
+                Some(self.after),
+                None,
+                PAGE_SIZE,
+            )?;
+            if keys.first().is_some_and(|key| key.seq <= self.after) {
+                return Err(DbError::Internal(
+                    "inbox event cursor left its range".into(),
+                ));
+            }
+            self.finished = keys.len() < PAGE_SIZE;
+            if let Some(last) = keys.last() {
+                self.after = last.seq;
+            }
+            // Even a final partial page must drain before the stream ends.
+            self.pending = keys.into_iter();
+        }
+        Ok(self.pending.as_slice().first().map(|key| key.seq))
+    }
+
+    fn stop(&mut self) {
+        self.pending = Vec::new().into_iter();
+        self.finished = true;
+    }
+}
+
+/// Read an event window without joining unbounded mailbox history. The
+/// caller holds one snapshot across cursor metadata and this reader. Select
+/// and merge indexed event keys before loading their body-free headers, so
+/// a sparse lane cannot delay earlier visible events from the other lane.
+/// Missing or invisible candidates never consume the visible page limit.
+pub(super) fn fetch_delivery_events(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    cursor: i64,
+    limit: usize,
+) -> Result<Vec<super::InboxDeliveryEvent>, DbError> {
+    if limit == 0 {
+        return Err(DbError::invalid(
+            "limit",
+            "inbox event window must be nonempty",
+        ));
+    }
+    let shared_schema = delivery_event_shared_schema(conn)?;
+    let selected = delivery_event_window(conn, project_id, agent_id, cursor, limit, shared_schema)?;
+
+    let mut senders: Vec<i64> = selected.iter().map(|(_, sender)| *sender).collect();
+    senders.sort_unstable();
+    senders.dedup();
+    let mut names = HashMap::new();
+    for chunk in senders.chunks(PAGE_SIZE) {
+        let (sql, params) = lookup_query("agents", "id, name", chunk);
+        for row in query(conn, &sql, &params)? {
+            if let Some(name) = row.get_named::<Option<String>>("name").map_err(db_error)? {
+                names.insert(row.get_named::<i64>("id").map_err(db_error)?, name);
+            }
+        }
+    }
+    Ok(selected
+        .into_iter()
+        .map(|(mut event, sender)| {
+            if let Some(name) = names.get(&sender) {
+                event.sender_name.clone_from(name);
+            }
+            event
+        })
+        .collect())
+}
+
+pub(super) fn delivery_event_shared_schema(conn: &impl SyncQuery) -> Result<bool, DbError> {
+    for sql in [
+        "SELECT message_id, project_id FROM project_mailbox_deliveries LIMIT 0",
+        "SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts LIMIT 0",
+    ] {
+        if let Err(error) = conn.query_sync(sql, &[]) {
+            crate::project_mailbox::allow_absent_shared_schema(conn, &error.to_string())?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Metadata describes the retained ledger, including orphan messages and
+/// shared events currently invisible to the viewer. Seek the first retained
+/// key after the supplied cursor, or from the i64 minimum at bootstrap.
+pub(super) fn first_retained_delivery_cursor(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    after: Option<i64>,
+) -> Result<Option<i64>, DbError> {
+    let mut oldest = None;
+    for recipient in [
+        DeliveryEventRecipient::Direct(agent_id),
+        DeliveryEventRecipient::Shared(agent_id),
+    ] {
+        let mut after = after;
+        loop {
+            let keys = delivery_event_page(conn, project_id, recipient, after, None, 1)?;
+            let Some(key) = keys.into_iter().next() else {
+                break;
+            };
+            if after.is_some_and(|previous| key.seq <= previous) {
+                return Err(DbError::Internal(
+                    "oldest event cursor did not advance".into(),
+                ));
+            }
+            if delivery_event_in_scope(&key, project_id, recipient) {
+                oldest = Some(oldest.map_or(key.seq, |current: i64| current.min(key.seq)));
+                break;
+            }
+            after = Some(key.seq);
+        }
+    }
+    Ok(oldest)
+}
+
+/// Refuse to issue an exhausted cursor when retained history contradicts
+/// its durable watermark. The caller holds the metadata's read snapshot.
+pub(super) fn validate_delivery_cursor_tail(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    tail_cursor: i64,
+) -> Result<(), DbError> {
+    // Keep this a pair of indexed key probes, without message hydration.
+    if let Some(seq) =
+        first_retained_delivery_cursor(conn, project_id, agent_id, Some(tail_cursor))?
+    {
+        return Err(DbError::Internal(format!(
+            "retained inbox delivery {seq} exceeds durable tail {tail_cursor}"
+        )));
+    }
+    Ok(())
+}
+
+fn delivery_event_in_scope(
+    key: &DeliveryEventKey,
+    project_id: i64,
+    recipient: DeliveryEventRecipient,
+) -> bool {
+    key.project_id == project_id
+        && match recipient {
+            DeliveryEventRecipient::Direct(agent_id) => key.agent_id == Some(agent_id),
+            DeliveryEventRecipient::Shared(_) => key.agent_id.is_none(),
+        }
+}
+
+fn delivery_event_range(
+    project_id: i64,
+    recipient: DeliveryEventRecipient,
+    after: Option<i64>,
+    ceiling: Option<i64>,
+) -> (String, Vec<Value>) {
+    // The engine's composite range path admits no residual SQL predicates.
+    // Check the direct project and shared NULL recipient on the bounded rows
+    // in Rust, preserving their authority without turning a seek into a scan.
+    // The generated cursor_seq aliases seq without its rowid classification:
+    // the pinned engine cannot combine an IPK range with an index prefix.
+    let (mut sql, mut params) = match recipient {
+        DeliveryEventRecipient::Direct(agent_id) => (
+            "FROM inbox_delivery_events AS e WHERE e.agent_id = ?1".to_string(),
+            vec![Value::BigInt(agent_id)],
+        ),
+        DeliveryEventRecipient::Shared(_) => (
+            "FROM inbox_delivery_events AS e WHERE e.project_id = ?1 AND e.kind = 'project'"
+                .to_string(),
+            vec![Value::BigInt(project_id)],
+        ),
+    };
+    sql.push_str(if after.is_some() {
+        " AND e.cursor_seq > ?2"
+    } else {
+        " AND e.cursor_seq >= ?2"
+    });
+    params.push(Value::BigInt(after.unwrap_or(i64::MIN)));
+    if let Some(ceiling) = ceiling {
+        sql.push_str(" AND e.cursor_seq <= ?3");
+        params.push(Value::BigInt(ceiling));
+    }
+    (sql, params)
+}
+
+/// The generated range column plus its public rowid is a deterministic
+/// order that the engine streams directly from the composite cursor index.
+/// LIMIT applies during the seek, including the one-row metadata probe.
+fn delivery_event_page(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    recipient: DeliveryEventRecipient,
+    after: Option<i64>,
+    ceiling: Option<i64>,
+    page_size: usize,
+) -> Result<Vec<DeliveryEventKey>, DbError> {
+    let (range, params) = delivery_event_range(project_id, recipient, after, ceiling);
+    delivery_event_keys(
+        query(
+            conn,
+            &format!(
+                "SELECT e.seq, e.project_id, e.agent_id, e.message_id, e.kind, e.delivered_ts \
+                 {range} ORDER BY e.cursor_seq ASC, e.seq ASC LIMIT {page_size}"
+            ),
+            &params,
+        )?,
+        page_size,
+    )
+}
+
+fn delivery_event_keys(rows: Vec<Row>, page_size: usize) -> Result<Vec<DeliveryEventKey>, DbError> {
+    if rows.len() > page_size {
+        return Err(DbError::Internal(
+            "inbox event page exceeded its bound".into(),
+        ));
+    }
+    let keys = rows
+        .into_iter()
+        .map(|row| {
+            Ok(DeliveryEventKey {
+                seq: row.get_named("seq").map_err(db_error)?,
+                project_id: row.get_named("project_id").map_err(db_error)?,
+                agent_id: row.get_named("agent_id").map_err(db_error)?,
+                message_id: row.get_named("message_id").map_err(db_error)?,
+                kind: row.get_named("kind").map_err(db_error)?,
+                delivered_ts: row.get_named("delivered_ts").map_err(db_error)?,
+            })
+        })
+        .collect::<Result<Vec<_>, DbError>>()?;
+    if keys.windows(2).any(|pair| pair[0].seq >= pair[1].seq) {
+        return Err(DbError::Internal(
+            "inbox delivery sequences are not strictly ordered".into(),
+        ));
+    }
+    Ok(keys)
+}
+
+fn delivery_event_window(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    cursor: i64,
+    limit: usize,
+    shared_schema: bool,
+) -> Result<Vec<(super::InboxDeliveryEvent, i64)>, DbError> {
+    let mut direct = DeliveryEventStream::new(DeliveryEventRecipient::Direct(agent_id), cursor);
+    let mut shared = DeliveryEventStream::new(DeliveryEventRecipient::Shared(agent_id), cursor);
+    if !shared_schema {
+        shared.stop();
+    }
+    let mut selected = Vec::with_capacity(limit.min(PAGE_SIZE));
+    let mut viewer = None;
+    // Dense small pages need only their visible window plus the caller's
+    // has_more probe. Sparse prefixes switch to full batches after this first
+    // attempt, keeping long invisible runs efficient without per-key queries.
+    let mut batch_size = limit.min(PAGE_SIZE);
+    loop {
+        let mut direct_keys = Vec::new();
+        let mut shared_keys = Vec::new();
+        let mut consumed = 0;
+        for _ in 0..batch_size {
+            let direct_head = direct.peek_cursor(conn, project_id)?;
+            let shared_head = shared.peek_cursor(conn, project_id)?;
+            let stream = match (direct_head, shared_head) {
+                (Some(left), Some(right)) if left <= right => &mut direct,
+                (Some(_), None) => &mut direct,
+                (_, Some(_)) => &mut shared,
+                (None, None) => break,
+            };
+            let key = stream
+                .pending
+                .next()
+                .ok_or_else(|| DbError::Internal("selected inbox event stream is empty".into()))?;
+            consumed += 1;
+            if !delivery_event_in_scope(&key, project_id, stream.recipient) {
+                continue;
+            }
+            match stream.recipient {
+                DeliveryEventRecipient::Direct(_) => direct_keys.push(key),
+                DeliveryEventRecipient::Shared(viewer_id) => {
+                    // The entire shared lane is invisible for an unavailable
+                    // viewer. Resolve it only when a scoped shared key enters
+                    // this candidate prefix, then skip that lane if needed.
+                    if viewer.is_none() {
+                        viewer = shared_viewer(conn, project_id, viewer_id)?;
+                        if viewer.is_none() {
+                            stream.stop();
+                            continue;
+                        }
+                    }
+                    shared_keys.push(key);
+                }
+            }
+        }
+        if consumed == 0 {
+            break;
+        }
+        let mut batch = hydrate_delivery_event_page(conn, project_id, None, direct_keys)?;
+        if let Some(viewer) = viewer
+            && !shared_keys.is_empty()
+        {
+            batch.extend(hydrate_delivery_event_page(
+                conn,
+                project_id,
+                Some(viewer),
+                shared_keys,
+            )?);
+        }
+        // Each batch is a prefix of the remaining combined raw sequence.
+        // Sorting its visible subset preserves global order across batches;
+        // later keys cannot displace a completed visible window.
+        batch.sort_unstable_by_key(|(event, _)| event.seq);
+        let remaining = limit - selected.len();
+        selected.extend(batch.into_iter().take(remaining));
+        if selected.len() == limit {
+            break;
+        }
+        batch_size = PAGE_SIZE;
+    }
+    Ok(selected)
+}
+
+fn hydrate_delivery_event_page(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    viewer: Option<SharedViewer>,
+    keys: Vec<DeliveryEventKey>,
+) -> Result<Vec<(super::InboxDeliveryEvent, i64)>, DbError> {
+    let expected = keys.len();
+    let mut candidates: HashMap<i64, DeliveryEventKey> =
+        keys.into_iter().map(|key| (key.message_id, key)).collect();
+    if candidates.len() != expected {
+        return Err(DbError::Internal(
+            "duplicate inbox event message key".into(),
+        ));
+    }
+    if let Some(viewer) = viewer {
+        let ids: Vec<i64> = candidates.keys().copied().collect();
+        let mut deliveries = std::collections::HashSet::new();
+        for chunk in ids.chunks(SHARED_PAGE_SIZE) {
+            let (sql, params) = shared_lookup_query(
+                "project_mailbox_deliveries",
+                "message_id, project_id",
+                chunk,
+                None,
+            );
+            for row in query(conn, &sql, &params)? {
+                if row.get_named::<i64>("project_id").map_err(db_error)? == project_id {
+                    deliveries.insert(row.get_named::<i64>("message_id").map_err(db_error)?);
+                }
+            }
+        }
+        candidates.retain(|id, _| deliveries.contains(id));
+        let ids: Vec<i64> = candidates.keys().copied().collect();
+        for row in shared_receipt_rows(
+            conn,
+            "message_recipients",
+            "message_id",
+            &ids,
+            viewer.agent_id,
+        )? {
+            candidates.remove(&row.get_named::<i64>("message_id").map_err(db_error)?);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = candidates.keys().copied().collect();
+    let (sql, params) = lookup_query(
+        "messages",
+        "id, project_id, sender_id, created_ts, subject, importance, ack_required",
+        &ids,
+    );
+    let mut selected = Vec::with_capacity(candidates.len());
+    for row in query(conn, &sql, &params)? {
+        let id = row.get_named::<i64>("id").map_err(db_error)?;
+        let key = candidates
+            .remove(&id)
+            .ok_or_else(|| DbError::Internal("unrequested inbox delivery message header".into()))?;
+        // A retained event is a cursor coordinate, not authority to expose a
+        // different project's message after an inconsistent import or repair.
+        // Missing messages remain legitimate orphan candidates, but an extant
+        // contradictory row must not become either a foreign header or a
+        // successful empty page whose cursor a monitor could persist.
+        if viewer.is_none() && row.get_named::<i64>("project_id").map_err(db_error)? != project_id {
+            return Err(DbError::Internal(
+                "inbox delivery event and message disagree on project scope".into(),
+            ));
+        }
+        let sender = row.get_named::<i64>("sender_id").map_err(db_error)?;
+        if let Some(viewer) = viewer
+            && (row.get_named::<i64>("project_id").map_err(db_error)? != viewer.project_id
+                || sender == viewer.agent_id
+                || row.get_named::<i64>("created_ts").map_err(db_error)? < viewer.inception)
+        {
+            continue;
+        }
+        selected.push((
+            super::InboxDeliveryEvent {
+                seq: key.seq,
+                message_id: id,
+                kind: key.kind,
+                delivered_ts: key.delivered_ts,
+                subject: row.get_named("subject").map_err(db_error)?,
+                sender_name: UNKNOWN_SENDER_DISPLAY.to_string(),
+                importance: row.get_named("importance").map_err(db_error)?,
+                ack_required: row.get_named::<i64>("ack_required").map_err(db_error)? != 0,
+            },
+            sender,
+        ));
+    }
+    // Missing messages are orphan events, excluded by the old inner join.
+    // The caller continues with later event pages until its visible window
+    // is full or the scoped event range is exhausted.
+    Ok(selected)
+}
+
 const SHARED_PAGE_SIZE: usize = 128;
 /// Limit speculative project-header work independently of mailbox history
 /// and the requested window. Sparse shared inboxes must eventually switch
@@ -753,6 +1226,38 @@ struct SharedViewer {
     project_id: i64,
     agent_id: i64,
     inception: i64,
+}
+
+fn shared_viewer(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+) -> Result<Option<SharedViewer>, DbError> {
+    let viewer = query(
+        conn,
+        crate::project_mailbox::SHARED_VIEWER_SQL,
+        &[Value::BigInt(agent_id)],
+    )?;
+    let Some(viewer) = viewer.first() else {
+        return Ok(None);
+    };
+    if viewer.get_named::<i64>("project_id").map_err(db_error)? != project_id
+        || viewer
+            .get_named::<Option<i64>>("retired_at")
+            .map_err(db_error)?
+            .is_some()
+        || viewer
+            .get_named::<Option<String>>("contact_policy")
+            .map_err(db_error)?
+            .is_some_and(|policy| policy.eq_ignore_ascii_case("block_all"))
+    {
+        return Ok(None);
+    }
+    Ok(Some(SharedViewer {
+        project_id,
+        agent_id,
+        inception: viewer.get_named::<i64>("inception_ts").map_err(db_error)?,
+    }))
 }
 
 /// Page authoritative message timestamps, not the denormalized delivery time.
@@ -855,30 +1360,8 @@ pub fn fetch_shared_with_policy(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let viewer = query(
-        conn,
-        crate::project_mailbox::SHARED_VIEWER_SQL,
-        &[Value::BigInt(agent_id)],
-    )?;
-    let Some(viewer) = viewer.first() else {
+    let Some(viewer) = shared_viewer(conn, project_id, agent_id)? else {
         return Ok(Vec::new());
-    };
-    if viewer.get_named::<i64>("project_id").map_err(db_error)? != project_id
-        || viewer
-            .get_named::<Option<i64>>("retired_at")
-            .map_err(db_error)?
-            .is_some()
-        || viewer
-            .get_named::<Option<String>>("contact_policy")
-            .map_err(db_error)?
-            .is_some_and(|policy| policy.eq_ignore_ascii_case("block_all"))
-    {
-        return Ok(Vec::new());
-    }
-    let viewer = SharedViewer {
-        project_id,
-        agent_id,
-        inception: viewer.get_named::<i64>("inception_ts").map_err(db_error)?,
     };
     // Every shared inbox can be sparse, even without read/ACK filters. Bound
     // header speculation, but allow moderately interleaved recent deliveries
@@ -1572,6 +2055,37 @@ mod tests {
             }),
             "{sql} must not walk a history on its integer-key path: {ops:?}"
         );
+    }
+
+    #[test]
+    fn indexed_delivery_event_queries_seek_at_the_cursor() {
+        let conn = seed(5);
+        // The range key includes the scope, cursor, and rowid sentinel. A
+        // scope-only seek with a sentinel would still walk retained history.
+        for (recipient, fields) in [
+            (DeliveryEventRecipient::Direct(2), 3),
+            (DeliveryEventRecipient::Shared(2), 4),
+        ] {
+            for after in [None, Some(4)] {
+                for ceiling in [None, Some(5)] {
+                    let (range, params) = delivery_event_range(1, recipient, after, ceiling);
+                    for page_size in [1, PAGE_SIZE] {
+                        let sql = format!(
+                            "SELECT e.seq, e.project_id, e.agent_id, e.message_id, e.kind, e.delivered_ts \
+                             {range} ORDER BY e.cursor_seq ASC, e.seq ASC LIMIT {page_size}"
+                        );
+                        assert_bounded_seek(&conn, &sql, &params, fields);
+                        assert!(
+                            explain_ops(&conn, &sql, &params).iter().all(|(op, _, _)| {
+                                !op.starts_with("Sorter")
+                                    && !matches!(op.as_str(), "Sort" | "OpenEphemeral")
+                            }),
+                            "ordered cursor pages must stream from their scoped index: {sql}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3854,6 +4368,178 @@ mod tests {
         fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
             self.conn.execute_raw(sql)
         }
+    }
+
+    #[test]
+    fn ordered_delivery_event_pages_cover_every_candidate() {
+        let conn = seed(600);
+        let oldest =
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 1, 2, None)).unwrap();
+        assert_eq!(oldest, Some(1));
+        let mut cursor = 0;
+        for (first, last) in [(1, 257), (258, 514), (515, 600)] {
+            let events =
+                with_snapshot(&conn, || fetch_delivery_events(&conn, 1, 2, cursor, 257)).unwrap();
+            assert_eq!(
+                events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+                (first..=last).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.message_id)
+                    .collect::<Vec<_>>(),
+                (first..=last).collect::<Vec<_>>()
+            );
+            cursor = last;
+        }
+    }
+
+    #[test]
+    fn direct_delivery_scope_conflict_refuses_the_page_and_retries_from_the_same_cursor() {
+        use crate::sync::{InboxDeliveryEventError, inbox_delivery_events_from_conn};
+
+        let conn = seed(3);
+        let first = inbox_delivery_events_from_conn(&conn, 1, 2, Some(0), 1).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].message_id, 1);
+        assert!(first.has_more);
+
+        // Reproduce a contradictory imported/repaired link with valid foreign
+        // keys: the durable event still belongs to project one, while its
+        // message ID now names a message in project two. A cursor read must
+        // never expose that project's subject or author, even alongside valid
+        // events in the same requested page.
+        conn.execute_raw(
+            "UPDATE messages SET project_id=2, sender_id=4, \
+             subject='foreign-private-subject', body_md='foreign-private-body' WHERE id=2; \
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let observed = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        for after in [None, Some(first.next_cursor)] {
+            let error = inbox_delivery_events_from_conn(&observed, 1, 2, after, 1)
+                .expect_err("contradictory authority must not return a page or advance its cursor");
+            assert!(matches!(
+                &error,
+                InboxDeliveryEventError::Database(DbError::Internal(detail))
+                    if detail == "inbox delivery event and message disagree on project scope"
+            ));
+            let detail = error.to_string();
+            for private in ["foreign-private-subject", "foreign-private-body", "GoldFox"] {
+                assert!(
+                    !detail.contains(private),
+                    "error must not disclose foreign mail"
+                );
+            }
+            // A refused read must release only its own snapshot. It neither
+            // leaves a transaction open nor needs to disable query-only mode.
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        }
+        assert!(
+            observed.calls.borrow().iter().all(|(sql, params, rows)| {
+                !sql.contains("body_md") && *params <= PAGE_SIZE && *rows <= PAGE_SIZE
+            }),
+            "scope validation stays body-free and uses bounded existing header reads"
+        );
+
+        conn.execute_raw(
+            "PRAGMA query_only=OFF; \
+             UPDATE messages SET project_id=1, sender_id=1, subject='subject-2', \
+             body_md='body-2' WHERE id=2; PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let resumed = inbox_delivery_events_from_conn(&conn, 1, 2, Some(first.next_cursor), 1)
+            .expect("the same cursor remains usable once the authority is repaired");
+        assert_eq!(resumed.events.len(), 1);
+        assert_eq!(resumed.events[0].message_id, 2);
+        assert_eq!(resumed.events[0].subject, "subject-2");
+        assert_eq!(resumed.events[0].sender_name, "BlueLake");
+        assert_eq!(resumed.next_cursor, resumed.events[0].seq);
+        assert_eq!(resumed.tail_cursor, first.tail_cursor);
+        assert_eq!(
+            resumed.oldest_available_cursor,
+            first.oldest_available_cursor
+        );
+        assert!(resumed.has_more);
+
+        let last = inbox_delivery_events_from_conn(&conn, 1, 2, Some(resumed.next_cursor), 1)
+            .expect("refusal and retry must not lose the following event");
+        assert_eq!(last.events.len(), 1);
+        assert_eq!(last.events[0].message_id, 3);
+        assert_eq!(last.next_cursor, first.tail_cursor);
+        assert!(!last.has_more);
+    }
+
+    #[test]
+    fn direct_delivery_events_preserve_cross_project_authors_and_historical_receipts() {
+        let conn = seed(3);
+        // Qualified sends legitimately keep a foreign sender while storing
+        // the message in the recipient's project. Delivery events are also
+        // durable historical facts: removing a mutable recipient row does
+        // not revoke or rewrite the earlier delivered event.
+        conn.execute_raw(
+            "UPDATE messages SET sender_id=4 WHERE id=2; \
+             DELETE FROM message_recipients WHERE message_id=2 AND agent_id=2; \
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let page = crate::sync::inbox_delivery_events_from_conn(&conn, 1, 2, None, 3).expect(
+            "message project, rather than current sender or receipt membership, owns scope",
+        );
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.message_id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(page.events[1].sender_name, "GoldFox");
+        assert_eq!(page.events[1].kind, "bcc");
+        assert_eq!(page.next_cursor, page.tail_cursor);
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn oldest_delivery_cursor_preserves_minimum_sequence_and_scope() {
+        let conn = seed(0);
+        let minimum = i64::MIN;
+        // Foreign project and unrelated recipients may precede the
+        // viewer's first key. Orphan messages still belong to retained bounds.
+        // Reproduce retained legacy keys without the modern nonnegative
+        // cursor-state insert trigger rejecting their signed sequence values.
+        conn.execute_raw("PRAGMA foreign_keys=OFF; DROP TRIGGER trg_inbox_delivery_cursor_insert")
+            .unwrap();
+        for (seq, project, agent, message, kind) in [
+            (minimum, 2, Some(2), 10_000, "to"),
+            (minimum + 1, 1, Some(3), 10_001, "to"),
+            (minimum + 2, 1, None, 10_002, "project"),
+            (minimum + 3, 1, Some(2), 10_003, "to"),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO inbox_delivery_events(seq,project_id,agent_id,message_id,kind,delivered_ts) \
+                 VALUES(?,?,?,?,?,0)",
+                &[
+                    Value::BigInt(seq),
+                    Value::BigInt(project),
+                    agent.map_or(Value::Null, Value::BigInt),
+                    Value::BigInt(message),
+                    Value::Text(kind.to_string()),
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 2, 2, None)).unwrap(),
+            Some(minimum)
+        );
+        assert_eq!(
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 1, 2, None)).unwrap(),
+            Some(minimum + 2)
+        );
     }
 
     #[test]

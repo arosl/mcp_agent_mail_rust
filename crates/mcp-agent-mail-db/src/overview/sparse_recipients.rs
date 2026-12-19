@@ -7,7 +7,17 @@
 //! mailbox-wide recipient/message join. Older read-only schemas keep the
 //! original bounded scanner instead of creating indexes during an observation.
 
-use super::*;
+use std::collections::HashMap;
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    ACK_OVERDUE_THRESHOLD_US, MESSAGES_SQL, OVERVIEW_PAGE_ROWS, OverviewProject, RECIPIENT_FILTER,
+    RECIPIENTS_SQL, Scan, ScanWork, bounded_query, full_index_with_prefix, integer, lookup_ids,
+    micros_ago, project, quoted_identifier, scan_pages,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 const UNREAD_FILTER: &str = "read_ts IS NULL";
 const ACK_MESSAGES_SQL: &str = "SELECT id, project_id FROM messages";
@@ -21,11 +31,11 @@ const ACK_PENDING_FILTER: &str = "ack_ts IS NULL AND message_id IS NOT NULL";
 /// the fallback intentionally rereads; this costs at most one page, not history.
 /// All probes and both counting passes share build_at's read snapshot.
 pub(super) fn try_collect(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     now_us: i64,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<bool, CliError> {
+) -> Result<bool, DbError> {
     let Some(message_index) = full_index_with_prefix(conn, "messages", &["ack_required", "id"])?
     else {
         return Ok(false);
@@ -108,7 +118,7 @@ pub(super) fn try_collect(
                 else {
                     continue;
                 };
-                let counts = project(projects, project_id);
+                let counts = project(projects, project_id, work.bounds)?;
                 counts.unread += 1;
                 counts.urgent += usize::from(urgent);
                 if overdue && integer(row, "unacked")? != 0 {
@@ -136,11 +146,11 @@ pub(super) fn try_collect(
 /// Unread, non-ack-required and dangling recipients are safe false positives;
 /// the normal message predicate and grouped count still decide what counts.
 fn next_unacked_id(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     recipient_index: &str,
     after: Option<i64>,
     work: &mut ScanWork,
-) -> Result<Option<i64>, CliError> {
+) -> Result<Option<i64>, DbError> {
     let (continuation, params) = after.map_or_else(
         || ("", Vec::new()),
         |id| (" AND message_id > ?", vec![Value::BigInt(id)]),
@@ -152,7 +162,7 @@ fn next_unacked_id(
     );
     let rows = bounded_query(conn, &sql, &params, work)?;
     if rows.len() > 1 {
-        return Err(CliError::Other(
+        return Err(DbError::Internal(
             "overview acknowledgement seek exceeded one row".to_string(),
         ));
     }
@@ -161,7 +171,7 @@ fn next_unacked_id(
     };
     let id = integer(row, "message_id")?;
     if after.is_some_and(|previous| id <= previous) {
-        return Err(CliError::Other(
+        return Err(DbError::Internal(
             "overview acknowledgement seek did not advance".to_string(),
         ));
     }
@@ -176,13 +186,13 @@ fn next_unacked_id(
 /// the previous two-query batching plan. No seek uses id + 1, so i64::MIN/MAX
 /// and an obligation exactly at the seek key are safe.
 fn collect_read_ack_counts(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     threshold: i64,
     message_index: &str,
     recipient_index: &str,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<(), CliError> {
+) -> Result<(), DbError> {
     let Some(mut lower) = next_unacked_id(conn, recipient_index, None, work)? else {
         return Ok(());
     };
@@ -209,7 +219,7 @@ fn collect_read_ack_counts(
                 || (!inclusive && id == lower)
                 || last.is_some_and(|previous| id <= previous)
             {
-                return Err(CliError::Other(
+                return Err(DbError::Internal(
                     "overview acknowledgement message cursor did not advance".to_string(),
                 ));
             }
@@ -242,12 +252,12 @@ fn collect_read_ack_counts(
 }
 
 fn count_read_ack_page(
-    conn: &DbConn,
+    conn: &impl SyncQuery,
     recipient_index: &str,
     rows: &[Row],
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
-) -> Result<bool, CliError> {
+) -> Result<bool, DbError> {
     let mut message_projects = HashMap::with_capacity(rows.len());
     let mut params = Vec::with_capacity(rows.len());
     for row in rows {
@@ -272,16 +282,18 @@ fn count_read_ack_page(
     for row in counts {
         let id = integer(&row, "message_id")?;
         let project_id = message_projects.remove(&id).ok_or_else(|| {
-            CliError::Other(
+            DbError::Internal(
                 "overview acknowledgement group was duplicate or unrequested".to_string(),
             )
         })?;
         let count = usize::try_from(integer(&row, "pending_count")?).map_err(|_| {
-            CliError::Other("overview acknowledgement count was negative or overflowed".to_string())
+            DbError::Internal(
+                "overview acknowledgement count was negative or overflowed".to_string(),
+            )
         })?;
-        let counts = project(projects, project_id);
+        let counts = project(projects, project_id, work.bounds)?;
         counts.ack_overdue = counts.ack_overdue.checked_add(count).ok_or_else(|| {
-            CliError::Other("overview acknowledgement total overflowed".to_string())
+            DbError::Internal("overview acknowledgement total overflowed".to_string())
         })?;
     }
     Ok(had_counts)
@@ -289,8 +301,11 @@ fn count_read_ack_page(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{build_at, collect_recipients_scan};
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
 

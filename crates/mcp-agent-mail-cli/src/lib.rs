@@ -20,6 +20,7 @@ pub mod ci;
 pub mod context;
 pub mod doctor;
 pub mod doctor_orphan_refs;
+mod doctor_scoped_repair;
 pub mod e2e_artifacts;
 pub mod e2e_runner;
 pub mod flags;
@@ -50,6 +51,7 @@ use mcp_agent_mail_core::disk::{
     classify_sqlite_recovery_candidate_name, sqlite_file_path_from_database_url,
     sqlite_url_from_path,
 };
+use mcp_agent_mail_core::setup;
 use mcp_agent_mail_core::{
     AgentDetectError, AgentDetectOptions, ArchiveScanDedupeRule, ArchiveScanDiagnostic,
     ArchiveScanScope, ArchiveScanSeverityBucket, ArchiveScanSummary, ArtifactPointer, Config,
@@ -87,6 +89,7 @@ pub enum CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+#[cfg(test)]
 const UNKNOWN_SENDER_DISPLAY: &str = "[unknown sender]";
 pub const LEGACY_AM_SERVE_EXIT_CODE: i32 = 64;
 const LEGACY_AM_SERVE_CLASSIFICATION: &str = "legacy-subcommand-migration";
@@ -657,6 +660,14 @@ pub enum Commands {
         /// Return the current durable tail cursor with no events.
         #[arg(long)]
         position_now: bool,
+        /// HTTP response deadline in seconds for each route ping and the
+        /// single fetch_inbox_events call. A timeout never retries the poll.
+        #[arg(
+            long,
+            default_value_t = CHECK_INBOX_RPC_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX))
+        )]
+        timeout_seconds: u64,
         /// Allow a direct SQLite read only when no daemon is reachable.
         #[arg(long)]
         direct: bool,
@@ -2621,7 +2632,10 @@ pub enum DoctorCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Repair the mailbox database (entire store, or a single project when `<PROJECT>` is given).
     Repair {
+        /// Restrict repair to a single project (slug, canonical path, human key, or alias).
+        /// Never widens automatically to the whole store; empty, unknown, or ambiguous selectors fail closed.
         project: Option<String>,
         #[arg(long)]
         dry_run: bool,
@@ -2630,6 +2644,9 @@ pub enum DoctorCommand {
         yes: bool,
         #[arg(long)]
         backup_dir: Option<PathBuf>,
+        /// Output JSON (shorthand for machine-readable output).
+        #[arg(long)]
+        json: bool,
         /// Also delete `message_recipients` rows whose `agent_id` no longer exists
         /// (issue #113).
         ///
@@ -2698,6 +2715,11 @@ pub enum DoctorCommand {
         /// Auto-confirm (skip interactive prompt).
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Accept unavailable or incomplete coordination state during recovery:
+        /// read/ack receipts, contacts, delivery cursors, and identity continuity.
+        /// --yes alone never authorizes this loss. Prefer restoring a healthy backup.
+        #[arg(long)]
+        allow_state_loss: bool,
         /// Output JSON (shorthand for machine-readable output).
         #[arg(long)]
         json: bool,
@@ -3182,6 +3204,9 @@ pub enum AgentsCommand {
         /// Attachments policy: auto, inline, file, none.
         #[arg(long, default_value = "auto")]
         attachments_policy: String,
+        /// Include the registration token in output. By default it is stored privately for mail send.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
         /// Output format: table, json, or toon (default: table, piped or not).
         #[arg(long, value_parser)]
         format: Option<output::CliOutputFormat>,
@@ -3209,7 +3234,51 @@ pub enum AgentsCommand {
         /// Attachments policy: auto, inline, file, none.
         #[arg(long, default_value = "auto")]
         attachments_policy: String,
+        /// Include the registration token in output. By default it is stored privately for mail send.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
         /// Output format: table, json, or toon (default: table, piped or not).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Replace an existing agent's sender token without changing its profile.
+    /// The current token is required and the replacement is saved privately.
+    RotateToken {
+        /// Existing project key (slug or human_key / absolute path).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Existing agent name (case-insensitive).
+        #[arg(long)]
+        agent: String,
+        /// Read the current token from this file; otherwise use AGENT_MAIL_SENDER_TOKEN or private identity state.
+        #[arg(long = "sender-token-file", value_name = "PATH")]
+        sender_token_file: Option<PathBuf>,
+        /// Include the replacement token in output instead of only saving it privately.
+        #[arg(long, default_value_t = false)]
+        show_token: bool,
+        /// Output format: table, json, or toon (default: table).
+        #[arg(long, value_parser)]
+        format: Option<output::CliOutputFormat>,
+        /// Output JSON (shorthand for --format json).
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Revoke an existing sender token without retiring the agent or deleting mail.
+    /// Existing MCP session bindings and trusted-local access are unchanged.
+    RevokeToken {
+        /// Existing project key (slug or human_key / absolute path).
+        #[arg(long = "project", short = 'p')]
+        project_key: String,
+        /// Existing agent name (case-insensitive).
+        #[arg(long)]
+        agent: String,
+        /// Read the current token from this file; otherwise use AGENT_MAIL_SENDER_TOKEN or private identity state.
+        #[arg(long = "sender-token-file", value_name = "PATH")]
+        sender_token_file: Option<PathBuf>,
+        /// Output format: table, json, or toon (default: table).
         #[arg(long, value_parser)]
         format: Option<output::CliOutputFormat>,
         /// Output JSON (shorthand for --format json).
@@ -3372,6 +3441,9 @@ pub enum MacroCommand {
         /// TTL for file reservations in seconds.
         #[arg(long, default_value_t = 3600)]
         reserve_ttl: i64,
+        /// Print the newly saved registration token. Use only for private export.
+        #[arg(long)]
+        show_token: bool,
         /// Max inbox messages to fetch.
         #[arg(long, default_value_t = 10)]
         inbox_limit: i32,
@@ -3418,6 +3490,9 @@ pub enum MacroCommand {
         /// Include message bodies in inbox.
         #[arg(long, default_value_t = false)]
         inbox_bodies: bool,
+        /// Print a newly issued registration token. Existing tokens stay private.
+        #[arg(long)]
+        show_token: bool,
         /// Max inbox messages to fetch.
         #[arg(long, default_value_t = 10)]
         inbox_limit: i32,
@@ -3704,10 +3779,9 @@ pub fn run_with_invocation_name(invocation_name: &'static str) -> i32 {
     };
     let result = execute(cli);
     // One-shot commands can enqueue archive writes just before returning.
-    // Drain this process's queue and commits before the binary calls exit;
-    // neither shutdown operation initializes storage for read-only commands.
-    mcp_agent_mail_storage::wbq_shutdown();
-    mcp_agent_mail_storage::flush_async_commits();
+    // Drain both archive queues and commits before the binary calls exit.
+    // Empty queue shutdown does not initialize storage for read-only commands.
+    shutdown_cli_archive_writes();
     let archive = mcp_agent_mail_storage::wbq_stats();
     let pending = archive.enqueued.saturating_sub(archive.drained);
     if archive.unrecoverable_errors > 0 || pending > 0 {
@@ -3728,6 +3802,28 @@ pub fn run_with_invocation_name(invocation_name: &'static str) -> i32 {
             emit_error(&err);
             err_exit_code(&err)
         }
+    }
+}
+
+fn shutdown_cli_archive_writes() {
+    mcp_agent_mail_storage::wbq_shutdown();
+    // A one-shot command may have used durable retry instead of the WBQ.
+    // Give those entries a chance to materialize before this process exits,
+    // then stop publishers before the final Git flush. Callers that hold
+    // mailbox mutation locks keep them through this cleanup.
+    let drained =
+        mcp_agent_mail_storage::archive_backlog_flush_blocking(std::time::Duration::from_secs(10));
+    let stopped =
+        mcp_agent_mail_storage::archive_backlog_shutdown(std::time::Duration::from_secs(10));
+    mcp_agent_mail_storage::flush_async_commits();
+    if !drained || !stopped || mcp_agent_mail_storage::archive_backlog_depth() != 0 {
+        // Most CLI commands have no tracing subscriber. Keep a committed
+        // mailbox result successful, but never silently claim archive drain.
+        eprintln!(
+            "warning: archive retry shutdown is incomplete or work remains pending. \
+             Successful mailbox writes remain in SQLite; avoid resending. \
+             Durably journaled retries will resume when the mailbox server starts."
+        );
     }
 }
 
@@ -4208,6 +4304,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             after,
             limit,
             position_now,
+            timeout_seconds,
             direct,
             format,
             json,
@@ -4219,6 +4316,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             after,
             limit,
             position_now,
+            timeout_seconds,
             direct,
             format,
             json,
@@ -4964,8 +5062,10 @@ fn systemd_service_configured_bind() -> Option<ManagedServiceBinding> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn parse_systemd_environment_value(content: &str, key: &str) -> Option<String> {
+fn parse_systemd_environment_value(content: &str, key: &str) -> CliResult<Option<String>> {
     let needle = format!("{key}=");
+    let mut matched = None;
+    let invalid = || CliError::Other(format!("cannot parse systemd {key} value"));
     for line in content.lines() {
         let trimmed = line.trim();
         let Some(value) = trimmed
@@ -4974,28 +5074,77 @@ fn parse_systemd_environment_value(content: &str, key: &str) -> Option<String> {
         else {
             continue;
         };
-        let value = value.trim().trim_matches('"').trim_matches('\'');
+        let value = value.trim();
+        if value.is_empty() {
+            matched = None;
+            continue;
+        }
+        let value = if let Some(quoted) = value.strip_prefix('"') {
+            quoted.strip_suffix('"').ok_or_else(invalid)?
+        } else if let Some(quoted) = value.strip_prefix('\'') {
+            quoted.strip_suffix('\'').ok_or_else(invalid)?
+        } else {
+            value
+        };
         let Some(rest) = value.strip_prefix(&needle) else {
             continue;
         };
-        let token = rest.trim().trim_matches('"').trim_matches('\'');
-        if !token.is_empty() {
-            return Some(token.to_string());
+        // Decode the C-style escapes and literal percent specifiers emitted
+        // by systemd_environment_line, including paths with spaces or quotes.
+        let mut decoded = String::with_capacity(rest.len());
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => match chars.next().ok_or_else(invalid)? {
+                    '\\' => decoded.push('\\'),
+                    '"' => decoded.push('"'),
+                    '\'' => decoded.push('\''),
+                    'n' => decoded.push('\n'),
+                    'r' => decoded.push('\r'),
+                    't' => decoded.push('\t'),
+                    's' => decoded.push(' '),
+                    _ => return Err(invalid()),
+                },
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    decoded.push('%');
+                }
+                _ => decoded.push(ch),
+            }
         }
+        matched = Some(decoded);
     }
-    None
+    Ok(matched)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_bearer_token_from_unit(content: &str) -> CliResult<Option<String>> {
+    if let Some(path) = parse_systemd_environment_value(content, "HTTP_BEARER_TOKEN_FILE")? {
+        return mcp_agent_mail_core::config::read_http_bearer_token_file(Path::new(&path))
+            .map(Some)
+            .map_err(CliError::Io);
+    }
+    // Preserve the credential when reinstalling a unit from before GH#405.
+    Ok(
+        parse_systemd_environment_value(content, "HTTP_BEARER_TOKEN")?
+            .filter(|token| !token.is_empty()),
+    )
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_service_bearer_token() -> Option<String> {
-    let unit_path = systemd_unit_path()?;
-    let content = std::fs::read_to_string(unit_path).ok()?;
-    parse_systemd_environment_value(&content, "HTTP_BEARER_TOKEN")
+fn systemd_service_bearer_token() -> CliResult<Option<String>> {
+    let Some(unit_path) = systemd_unit_path() else {
+        return Ok(None);
+    };
+    let Some(content) = mcp_agent_mail_core::config::read_env_authority_text(&unit_path)? else {
+        return Ok(None);
+    };
+    systemd_bearer_token_from_unit(&content)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn systemd_service_bearer_token() -> Option<String> {
-    None
+fn systemd_service_bearer_token() -> CliResult<Option<String>> {
+    Ok(None)
 }
 
 #[cfg(target_os = "macos")]
@@ -5051,27 +5200,48 @@ fn launchd_service_configured_bind() -> Option<ManagedServiceBinding> {
 }
 
 #[cfg(target_os = "macos")]
-fn launchd_service_bearer_token() -> Option<String> {
-    let plist_path = launchd_plist_path()?;
-    let value = plist::Value::from_file(&plist_path).ok()?;
-    value
-        .as_dictionary()?
-        .get("EnvironmentVariables")?
-        .as_dictionary()?
-        .get("HTTP_BEARER_TOKEN")?
-        .as_string()
-        .map(str::trim)
+fn launchd_service_bearer_token() -> CliResult<Option<String>> {
+    let Some(plist_path) = launchd_plist_path() else {
+        return Ok(None);
+    };
+    let Some(content) = mcp_agent_mail_core::config::read_env_authority_text(&plist_path)? else {
+        return Ok(None);
+    };
+    let value = plist::Value::from_reader_xml(content.as_bytes())
+        .map_err(|_| CliError::Other("cannot parse LaunchAgent plist".to_string()))?;
+    let Some(env) = value
+        .as_dictionary()
+        .and_then(|dict| dict.get("EnvironmentVariables"))
+        .and_then(plist::Value::as_dictionary)
+    else {
+        return Ok(None);
+    };
+    if let Some(path) = env.get("HTTP_BEARER_TOKEN_FILE") {
+        let path = path.as_string().ok_or_else(|| {
+            CliError::Other("LaunchAgent HTTP_BEARER_TOKEN_FILE must be a path".to_string())
+        })?;
+        return mcp_agent_mail_core::config::read_http_bearer_token_file(Path::new(path))
+            .map(Some)
+            .map_err(CliError::Io);
+    }
+    // Legacy plists are read only for migration; new plists never embed secrets.
+    Ok(env
+        .get("HTTP_BEARER_TOKEN")
+        .and_then(plist::Value::as_string)
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn launchd_service_bearer_token() -> Option<String> {
-    None
+fn launchd_service_bearer_token() -> CliResult<Option<String>> {
+    Ok(None)
 }
 
-fn managed_service_bearer_token() -> Option<String> {
-    systemd_service_bearer_token().or_else(launchd_service_bearer_token)
+fn managed_service_bearer_token() -> CliResult<Option<String>> {
+    match systemd_service_bearer_token()? {
+        Some(token) => Ok(Some(token)),
+        None => launchd_service_bearer_token(),
+    }
 }
 
 // ── Unified process-owner model (br-bvq1x.9.4 / I4) ──────────────────────
@@ -5427,6 +5597,9 @@ fn attach_mode_preference() -> &'static str {
     }
 }
 
+const TUI_TAKEOVER_HINT: &str =
+    "`am serve-http --takeover` runs the full TUI and can stop the running server.";
+
 /// Check the live endpoint before a local TUI launch and decide how to
 /// coexist with it.
 ///
@@ -5471,7 +5644,7 @@ fn live_service_tui_decision(
             config.http_host, config.http_port
         );
         eprintln!(
-            "[info] For the full interactive TUI: rerun with --takeover (the managed service is restored when you exit), or set AM_ATTACH_MODE=takeover."
+            "[info] {TUI_TAKEOVER_HINT} Setting AM_ATTACH_MODE=takeover also opts into takeover."
         );
     }
     decision
@@ -5525,10 +5698,7 @@ fn render_read_only_tui_attachment_frame<W: std::io::Write>(
         output,
         "{owner_label} owns {host}:{port}; this view cannot control its TUI."
     )?;
-    writeln!(
-        output,
-        "Ctrl-C detaches. For the full interactive TUI: am --takeover"
-    )?;
+    writeln!(output, "Ctrl-C detaches.\n{TUI_TAKEOVER_HINT}")?;
     if let Some(kind) = owner {
         writeln!(
             output,
@@ -7493,6 +7663,28 @@ fn restart_lock_path(storage_root: &Path) -> PathBuf {
     storage_root.join(".am-restart.lock")
 }
 
+/// Never leave a new restart mutex behind when the mailbox cannot be opened.
+/// With an existing mutex, coordinate first so a managed duplicate can wait
+/// while the owner is booting. The winner still runs the full preflight.
+fn preflight_new_restart_lock(config: &Config) -> CliResult<()> {
+    let root = &config.storage_root;
+    let lock = restart_lock_path(root);
+    if lock.symlink_metadata().is_ok() {
+        return validate_real_file_target_path(&lock, "restart lock");
+    }
+
+    // A custom STORAGE_ROOT may itself be the new database's parent. Preserve
+    // that bootstrap without creating a separately configured database parent.
+    if sqlite_file_path_from_database_url(&config.database_url)
+        .is_some_and(|path| path.parent() == Some(root.as_path()))
+        && !root.try_exists()?
+    {
+        ensure_real_directory_tree(root, "storage directory")?;
+    }
+    mcp_agent_mail_server::startup_checks::preflight_mailbox_recovery(config)
+        .map_err(|failure| CliError::Other(failure.to_string()))
+}
+
 /// Decorrelate restart-mutex contenders. The PID-derived jitter prevents
 /// concurrently spawned agents from retrying in lock-step; the cap keeps a
 /// newly released lock responsive.
@@ -7526,9 +7718,6 @@ fn coordinate_server_restart(
     use std::time::Instant;
 
     let path = restart_lock_path(&config.storage_root);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -7747,7 +7936,8 @@ mod restart_coordination_tests {
             );
             assert!(visible.contains("READ-ONLY ATTACHMENT"));
             assert!(visible.contains("owns 127.0.0.1:8765"));
-            assert!(visible.contains("am --takeover"));
+            assert!(visible.contains("am serve-http --takeover"));
+            assert!(visible.contains("can stop the running server"));
             assert!(visible.contains("Ctrl-C detaches"));
             if let Some(kind) = owner {
                 assert!(visible.contains(managed_service_display_name(kind)));
@@ -7760,6 +7950,19 @@ mod restart_coordination_tests {
                 matches!(owner, Some(ManagedServiceKind::Systemd))
             );
         }
+    }
+
+    #[test]
+    fn read_only_attachment_takeover_command_parses() {
+        let command = TUI_TAKEOVER_HINT
+            .split('`')
+            .nth(1)
+            .expect("quoted takeover command");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("parse takeover hint");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::ServeHttp { takeover: true, .. })
+        ));
     }
 
     #[test]
@@ -7779,6 +7982,53 @@ mod restart_coordination_tests {
             !snapshot_read,
             "a failed clear must prevent the snapshot read"
         );
+    }
+
+    #[test]
+    fn restart_preflight_rejects_missing_database_parent_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_with_unused_port(dir.path());
+        let database = dir.path().join("missing/mail.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restart_preflight_bootstraps_only_the_configured_storage_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("new");
+        let mut config = test_config_with_unused_port(&root);
+        let database = root.join("storage.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        preflight_new_restart_lock(&config).unwrap();
+        assert!(root.is_dir());
+        assert!(!database.exists());
+        let (decision, held) = coordinate_server_restart(&config, false, Duration::ZERO);
+        assert_eq!(decision, RestartDecision::Proceed);
+        assert!(held.is_some());
+        preflight_new_restart_lock(&config).expect("defer to existing mutex");
+        assert!(!database.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_preflight_preserves_locked_database_and_rejects_redirected_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_with_unused_port(dir.path());
+        let database = dir.path().join("storage.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        let db = std::fs::File::create_new(&database).unwrap();
+        fs2::FileExt::lock_exclusive(&db).unwrap();
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("exclusively locked"), "{error}");
+        let lock = restart_lock_path(dir.path());
+        assert!(!lock.exists());
+        std::os::unix::fs::symlink(&database, &lock).unwrap();
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_link(lock).unwrap(), database);
     }
 
     #[test]
@@ -7935,7 +8185,21 @@ fn handle_serve_http(
     takeover: bool,
     setup: bool,
 ) -> CliResult<()> {
-    config.validate_user_env_authority()?;
+    config.isolate_server_mailbox()?;
+    let isolated = config.server_mailbox_is_isolated();
+    if isolated {
+        use mcp_agent_mail_server::startup_checks::{PortStatus, check_port_status};
+        if takeover
+            || !matches!(
+                check_port_status(&config.http_host, config.http_port),
+                PortStatus::Free
+            )
+        {
+            return Err(CliError::Other(
+                "Choose a free port without --takeover for this isolated mailbox.".to_string(),
+            ));
+        }
+    }
     if no_tui {
         config.tui_enabled = false;
     }
@@ -7946,7 +8210,12 @@ fn handle_serve_http(
     // otherwise. On a terminal the coexistence choice is explicit (br-mljnz):
     // attach read-only, take over through the managed-service stop/restore
     // path, or quit. Automation keeps the silent read-only attach.
-    let takeover = match live_service_tui_decision(&config, config.tui_enabled, takeover) {
+    let decision = if isolated {
+        LiveServiceTuiDecision::Proceed
+    } else {
+        live_service_tui_decision(&config, config.tui_enabled, takeover)
+    };
+    let takeover = match decision {
         LiveServiceTuiDecision::AttachReadOnly => return run_read_only_tui_attachment(&config),
         LiveServiceTuiDecision::Quit => {
             eprintln!("[info] Leaving the running server untouched.");
@@ -7955,6 +8224,8 @@ fn handle_serve_http(
         LiveServiceTuiDecision::Takeover => true,
         LiveServiceTuiDecision::Proceed => takeover,
     };
+
+    preflight_new_restart_lock(&config)?;
 
     // ts2 (br-bvq1x.4.5): serialize concurrent (re)starts for this storage root
     // so racing `am serve-http` invocations don't kill each other's freshly-bound
@@ -7967,12 +8238,16 @@ fn handle_serve_http(
     // takeover it stops a conflicting managed service via its supervisor and
     // the guard restarts it when this session ends (br-mljnz).
     let _managed_service_restore = ManagedServiceRestoreGuard {
-        kind: maybe_stop_conflicting_managed_service(
-            &config.http_host,
-            config.http_port,
-            config.tui_enabled,
-            takeover,
-        ),
+        kind: if isolated {
+            None
+        } else {
+            maybe_stop_conflicting_managed_service(
+                &config.http_host,
+                config.http_port,
+                config.tui_enabled,
+                takeover,
+            )
+        },
     };
 
     // GH#246: a managed duplicate must CONVERGE instead of crash-looping.
@@ -8042,6 +8317,12 @@ fn handle_serve_http(
             )));
         }
 
+        // Never clear another server from an isolated instance's port,
+        // even if it appeared between preflight and bind.
+        if isolated {
+            _restart_lock = acquired_lock;
+            break;
+        }
         // Kill any existing Agent Mail server on the port FIRST — on macOS
         // we can't find processes by DB file handle (no /proc), but we CAN
         // find them by port.  This also handles Codex-spawned `am serve-http`.
@@ -8891,6 +9172,7 @@ fn run_startup_database_self_heal(config: &Config) -> CliResult<()> {
                 true,
                 false,
                 false,
+                false,
             )
         },
     )
@@ -8905,7 +9187,6 @@ fn run_startup_doctor_repair(
         database_url,
         storage_root,
         backup_dir,
-        None,
         false,
         true,
         DoctorRepairOptions::default(),
@@ -8988,6 +9269,8 @@ pub fn prepare_runtime_server_startup_with_takeover(
 ) -> CliResult<()> {
     config.validate_user_env_authority()?;
     raise_server_fd_soft_limit();
+    mcp_agent_mail_server::startup_checks::preflight_mailbox_recovery(config)
+        .map_err(|failure| CliError::Other(failure.to_string()))?;
     ensure_startup_staging_root(config)?;
     run_runtime_server_startup_prep_with(
         config,
@@ -9065,7 +9348,9 @@ fn run_setup_self_heal_for_server(config: &Config) -> CliResult<()> {
         None
     } else {
         Some(
-            setup::resolve_token_for_save(None, &config_env_file)
+            // Client setup must use the credential this server actually
+            // requires, including one read from HTTP_BEARER_TOKEN_FILE.
+            setup::resolve_token_for_save(config.http_bearer_token.as_deref(), &config_env_file)
                 .map_err(|e| CliError::Other(format!("setup token resolution failed: {e}")))?,
         )
     };
@@ -9565,16 +9850,31 @@ fn sender_identity_key(project_key: &str, agent_name: &str) -> (String, String) 
 }
 
 /// Persist a registered agent's sender token so `mail send` can reuse it without
-/// the operator re-supplying it. Best-effort: failures are logged, not fatal.
+/// the operator re-supplying it. Report save failures before any success output:
+/// a transcript-safe registration must not silently discard its credential.
 fn persist_sender_identity_token(
     config: &Config,
     project_key: &str,
     agent_name: &str,
     sender_token: &str,
-) {
+) -> CliResult<()> {
     if sender_token.is_empty() || project_key.is_empty() || agent_name.is_empty() {
-        return;
+        return Ok(());
     }
+    write_sender_identity_token_record(config, project_key, agent_name, sender_token)
+        .map_err(|error| CliError::Other(format!(
+            "Agent registration completed, but its sender credential could not be saved privately: {error}. Fix the identity-state path and re-register. The credential was not printed."
+        )))
+}
+
+/// Write private credential state, including a tokenless record after revocation.
+/// Keeping the record avoids deleting files and prevents reuse of the old secret.
+fn write_sender_identity_token_record(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    sender_token: &str,
+) -> CliResult<()> {
     let (project, agent) = sender_identity_key(project_key, agent_name);
     let path = sender_identity_state_path(config, &project, &agent);
     let record = SenderIdentityState {
@@ -9582,14 +9882,20 @@ fn persist_sender_identity_token(
         agent_name: agent,
         sender_token: sender_token.to_string(),
     };
-    let Ok(content) = serde_json::to_string(&record) else {
-        return;
-    };
+    let content = serde_json::to_string(&record).map_err(|error| {
+        CliError::Format(format!("could not encode sender identity state: {error}"))
+    })?;
     // The fingerprinted filename can collide across distinct (project, agent)
     // pairs only with a 64-bit hash collision; guard against a stale record for
     // a *different* pair by writing the canonical identity inside the file and
     // verifying it on read.
-    write_cache_file_if_safe(&path, &content, "sender identity state");
+    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state").map_err(
+        |error| {
+            CliError::Other(format!(
+                "could not save private sender identity state: {error}"
+            ))
+        },
+    )
 }
 
 /// Load a previously-persisted sender token for `(project_key, agent_name)`.
@@ -9613,7 +9919,7 @@ fn persist_sender_identity_token_from_agent_payload(
     config: &Config,
     project_key: &str,
     payload: &serde_json::Value,
-) {
+) -> CliResult<()> {
     // The agent object may be the payload itself or under an `agent` key.
     let agent = payload.get("agent").unwrap_or(payload);
     let name = agent
@@ -9625,8 +9931,9 @@ fn persist_sender_identity_token_from_agent_payload(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     if !name.is_empty() && !token.is_empty() {
-        persist_sender_identity_token(config, project_key, name, token);
+        persist_sender_identity_token(config, project_key, name, token)?;
     }
+    Ok(())
 }
 
 /// Resolve the `mail send` sender token without ever requiring it to be echoed
@@ -9885,7 +10192,8 @@ pub fn run_stdio_server(config: &Config) -> std::io::Result<()> {
 }
 
 fn handle_serve_stdio() -> CliResult<()> {
-    let config = Config::from_env();
+    let mut config = Config::from_env();
+    config.isolate_server_mailbox()?;
     apply_release_logging_defaults(false, &config.log_level);
     prepare_runtime_server_startup(&config)?;
     let result = run_stdio_server(&config);
@@ -10132,24 +10440,16 @@ fn handle_mark_all_read(
             &config.http_path,
             local_server_bearer_token(&config),
         );
-        let server_urls = rpc_config.server_urls.clone();
-
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .map_err(|e| CliError::Other(format!("runtime error: {e}")))?;
-        let via_daemon = rt.block_on(async {
-            mark_all_read_via_jsonrpc(&rpc_config, &server_urls, older_than_days, limit).await
-        });
-
-        match via_daemon {
-            Ok(payload) => payload,
-            // The daemon went away between the reachability probe and the
-            // call; honor the co-located `--direct` intent.
-            Err(_) if direct => {
-                mark_all_read_direct(&project_key, &agent_name, older_than_days, limit)?
-            }
-            Err(error) => return Err(error),
-        }
+        // A lost response can follow a committed batch. Replaying against the
+        // local database would then mark the next batch, exceeding --limit.
+        rt.block_on(mark_all_read_via_jsonrpc(
+            &rpc_config,
+            older_than_days,
+            limit,
+        ))?
     } else {
         mark_all_read_direct(&project_key, &agent_name, older_than_days, limit)?
     };
@@ -10186,66 +10486,101 @@ fn build_mark_all_read_jsonrpc_request(
     })
 }
 
-/// Invoke the daemon's `mark_all_read` tool, trying each candidate server URL.
+/// Discover the MCP route with a read-only ping, then issue one bulk mutation.
+/// A retry is unsafe even with identical arguments: each call selects the
+/// next unread batch, and the first call may already have committed.
 async fn mark_all_read_via_jsonrpc(
     config: &CheckInboxRpcConfig,
-    server_urls: &[String],
     older_than_days: Option<i64>,
     limit: usize,
 ) -> CliResult<serde_json::Value> {
-    let mut urls = Vec::with_capacity(config.server_urls.len() + server_urls.len() + 1);
-    urls.push(config.server_url.clone());
-    for url in server_urls.iter().chain(config.server_urls.iter()) {
-        if !urls.iter().any(|existing| existing == url) {
-            urls.push(url.clone());
-        }
-    }
-
+    let client = asupersync::http::h1::HttpClient::builder()
+        .no_redirects()
+        .no_retries()
+        .build();
+    let probe = serde_json::json!({
+        "jsonrpc": "2.0", "id": "mark-all-read-probe", "method": "ping"
+    });
     let request = build_mark_all_read_jsonrpc_request(config, older_than_days, limit);
-    let mut last_error: Option<CliError> = None;
-    for server_url in urls {
-        let payload = match post_jsonrpc_request(
-            &server_url,
+    let candidates = std::iter::once(&config.server_url).chain(
+        config
+            .server_urls
+            .iter()
+            .filter(|url| *url != &config.server_url),
+    );
+    for server_url in candidates {
+        let response = match post_jsonrpc_request_with_client(
+            server_url,
             config.bearer_token.as_deref(),
-            &request,
+            &probe,
             config.timeout_seconds,
+            &client,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
         )
         .await
         {
-            Ok(payload) => payload,
-            Err(error) => {
-                last_error = Some(error);
+            Ok(response) => response,
+            Err(CliError::Other(message))
+                if message.starts_with("unexpected HTTP status 404 ")
+                    || message.starts_with("unexpected HTTP status 405 ") =>
+            {
                 continue;
             }
+            Err(error) => return Err(error),
         };
-        if let Some(error) = parse_jsonrpc_error(&payload) {
-            // A tool-level refusal (bad limit, unknown project/agent) is
-            // authoritative — surface it instead of retrying other URLs.
+        if response["jsonrpc"] != "2.0"
+            || response["id"] != probe["id"]
+            || response.get("error").is_some()
+            || !response["result"].is_object()
+        {
+            return Err(CliError::Other(
+                "invalid MCP ping response before mark-all-read".into(),
+            ));
+        }
+        let payload = post_jsonrpc_request_with_client(
+            server_url,
+            config.bearer_token.as_deref(),
+            &request,
+            config.timeout_seconds,
+            &client,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
+        )
+        .await
+        .map_err(|error| {
+            CliError::Other(format!(
+                "mark-all-read outcome unconfirmed; inspect the inbox before retrying: {error}"
+            ))
+        })?;
+        if payload["jsonrpc"] != "2.0" || payload["id"] != request["id"] {
+            return Err(CliError::Other(
+                "mark-all-read outcome unconfirmed: mismatched JSON-RPC response".into(),
+            ));
+        }
+        if let Some(error) =
+            parse_jsonrpc_error(&payload).or_else(|| parse_tool_result_error(&payload))
+        {
             return Err(CliError::Other(error));
         }
-        let Some(result) = payload.get("result").cloned() else {
-            last_error = Some(CliError::Other(
-                "missing JSON-RPC result payload".to_string(),
-            ));
-            continue;
-        };
-        match coerce_tool_result_json(result) {
-            Some(value) if value.get("marked_count").is_some() => return Ok(value),
-            Some(other) => {
-                last_error = Some(CliError::Other(format!(
-                    "unexpected mark_all_read response shape: {other}"
-                )));
-            }
-            None => {
-                last_error = Some(CliError::Other(
-                    "unexpected mark_all_read response shape".to_string(),
-                ));
-            }
-        }
+        return payload
+            .get("result")
+            .cloned()
+            .and_then(coerce_tool_result_json)
+            .filter(|value| {
+                value["marked_count"]
+                    .as_u64()
+                    .and_then(|count| usize::try_from(count).ok())
+                    .is_some_and(|count| count <= limit.min(MARK_ALL_READ_CLI_MAX_LIMIT))
+                    && value["more"].is_boolean()
+            })
+            .ok_or_else(|| {
+                CliError::Other(
+                    "mark-all-read outcome unconfirmed: invalid bulk-read result".into(),
+                )
+            });
     }
-    Err(last_error.unwrap_or_else(|| {
-        CliError::Other("no server URLs configured for mark-all-read HTTP mode".to_string())
-    }))
+    Err(CliError::Other(
+        "no MCP endpoint found for mark-all-read HTTP mode".into(),
+    ))
 }
 
 /// Direct-SQLite fallback for mark-all-read (no daemon listening).
@@ -10388,6 +10723,7 @@ fn handle_inbox_events(
     after: Option<i64>,
     limit: usize,
     position_now: bool,
+    timeout_seconds: u64,
     direct: bool,
     format: Option<output::CliOutputFormat>,
     json: bool,
@@ -10403,7 +10739,7 @@ fn handle_inbox_events(
             serde_json::json!({ "field": "after" }),
         );
     }
-    if limit > 1000 {
+    if !(1..=1000).contains(&limit) {
         return emit_inbox_events_error(
             fmt,
             "invalid_limit",
@@ -10448,45 +10784,46 @@ fn handle_inbox_events(
         position_now,
     };
     let config = Config::from_env();
+    let explicit_endpoint = host.is_some() || port.is_some();
     let (host, port) = hook_server_host_port(&config, host, port);
-    let daemon_reachable = direct && process_owner_port_reachable(&host, port);
-    let use_daemon = check_inbox_should_use_daemon(direct, daemon_reachable);
-    let result = if use_daemon {
-        let rpc_config = resolve_check_inbox_rpc_config_reader(
-            |key| std::env::var(key).ok(),
-            &project_key,
-            &agent_name,
-            &host,
-            port,
-            &config.http_path,
-            local_server_bearer_token(&config),
-        );
-        let server_urls = rpc_config.server_urls.clone();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .build()
-            .map_err(|error| CliError::Other(format!("runtime error: {error}")));
-        match runtime {
-            Ok(runtime) => {
-                let daemon_result = runtime.block_on(async {
-                    fetch_inbox_events_via_jsonrpc_with_fallback(
-                        &rpc_config,
-                        &server_urls,
-                        after,
-                        limit,
-                        position_now,
-                    )
-                    .await
-                });
-                if direct && daemon_result.is_err() {
-                    inbox_events_direct(&direct_config)
-                } else {
-                    daemon_result
-                }
+    let mut rpc_config = resolve_check_inbox_rpc_config_reader(
+        |key| {
+            if explicit_endpoint && key == "AGENT_MAIL_URL" {
+                None
+            } else {
+                std::env::var(key).ok()
             }
-            Err(error) => Err(InboxEventsReadError::Other(error)),
+        },
+        &project_key,
+        &agent_name,
+        &host,
+        port,
+        &config.http_path,
+        local_server_bearer_token(&config),
+    );
+    rpc_config.timeout_seconds = timeout_seconds;
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .map_err(|error| CliError::Other(format!("runtime error: {error}")));
+    let result = match runtime {
+        Ok(runtime) => {
+            let daemon_result = runtime.block_on(fetch_inbox_events_via_jsonrpc_with_fallback(
+                &rpc_config,
+                direct.then_some(&config),
+                after,
+                limit,
+                position_now,
+            ));
+            match daemon_result {
+                // Only failure to reach the selected local endpoint before
+                // any response permits switching to the same local ledger.
+                Err(InboxEventsReadError::Unavailable(_)) if direct => {
+                    inbox_events_direct(&direct_config)
+                }
+                other => other,
+            }
         }
-    } else {
-        inbox_events_direct(&direct_config)
+        Err(error) => Err(InboxEventsReadError::Other(error)),
     };
 
     let page = match result {
@@ -10513,7 +10850,7 @@ fn handle_inbox_events(
                 serde_json::json!({ "after": after, "tail_cursor": tail_cursor }),
             );
         }
-        Err(InboxEventsReadError::Other(error)) => {
+        Err(InboxEventsReadError::Other(error) | InboxEventsReadError::Unavailable(error)) => {
             return emit_inbox_events_error(
                 fmt,
                 "inbox_events_unavailable",
@@ -10882,7 +11219,7 @@ pub(crate) fn local_server_bearer_token(config: &mcp_agent_mail_core::Config) ->
     config
         .http_bearer_token
         .clone()
-        .or_else(managed_service_bearer_token)
+        .or_else(|| managed_service_bearer_token().ok().flatten())
 }
 
 fn mcp_base_alias_path(path: &str) -> Option<&'static str> {
@@ -10993,6 +11330,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             dry_run,
             yes,
             backup_dir,
+            json,
             prune_orphan_recipients,
             allow_live_owner,
             take_ownership,
@@ -11001,6 +11339,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             dry_run,
             yes,
             backup_dir,
+            json,
             prune_orphan_recipients,
             allow_live_owner,
             take_ownership,
@@ -11014,6 +11353,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
         DoctorCommand::Reconstruct {
             dry_run,
             yes,
+            allow_state_loss,
             json,
             allow_live_owner,
             take_ownership,
@@ -11025,6 +11365,7 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             allow_live_owner,
             take_ownership,
             reseed_receipt_chain,
+            allow_state_loss,
         ),
         DoctorCommand::Drain { format, json } => handle_doctor_drain(format, json),
         DoctorCommand::ArchiveScan { format, json } => handle_doctor_archive_scan(format, json),
@@ -12475,6 +12816,7 @@ fn handle_list_projects_with_database_url(
         database_url,
         Some(&config.storage_root),
         "list-projects",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn();
 
@@ -15892,6 +16234,11 @@ fn recover_sqlite_file_with_storage_root_admitted(
                     );
                     None
                 }
+                DoctorSalvageAttempt::Refused { detail, .. } => {
+                    return Err(CliError::Other(format!(
+                        "automatic archive reconstruction refused; original database is untouched: {detail}"
+                    )));
+                }
             };
             // Reconstruct into a temp file so the original is untouched on failure.
             let temp_reconstruct = next_doctor_artifact_path(path, "reconstruct", "sqlite3");
@@ -15910,7 +16257,15 @@ fn recover_sqlite_file_with_storage_root_admitted(
                     if let DoctorSalvageAttempt::Succeeded(artifact) = &salvage_attempt {
                         stats.warnings.push(artifact.detail.clone());
                     }
+                    if let Err(error) = stats.require_recovery_state() {
+                        preserve_doctor_temp_sqlite_artifact(&temp_reconstruct);
+                        return Err(CliError::Other(format!(
+                            "automatic archive reconstruction refused; original database is untouched at {}: {error}",
+                            path.display()
+                        )));
+                    }
                     ftui_runtime::ftui_println!("Reconstruction complete: {}", stats);
+                    print_doctor_reconstruct_recovery_state(&stats);
                     if !stats.warnings.is_empty() {
                         for warning in &stats.warnings {
                             ftui_runtime::ftui_eprintln!("Warning: {warning}");
@@ -16832,12 +17187,45 @@ enum CanonicalSnapshotSourceKind {
     StagedFamilyCopy,
 }
 
+/// State the required authority before source selection can materialize an
+/// archive fallback. Rebuilt message history cannot preserve a live ledger's
+/// delivery coordinates, even when receipt salvage is complete.
+#[derive(Debug, Clone, Copy)]
+enum CanonicalReadRequirement {
+    ArchiveFallback,
+    DurableDeliveryCursor,
+}
+
+impl CanonicalReadRequirement {
+    fn require_archive_fallback(self) -> CliResult<()> {
+        match self {
+            Self::ArchiveFallback => Ok(()),
+            Self::DurableDeliveryCursor => Err(delivery_cursor_state_unavailable()),
+        }
+    }
+}
+
+fn delivery_cursor_state_unavailable() -> CliError {
+    CliError::Other(
+        "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish durable delivery cursors; recover the mailbox before polling inbox-events. Unfiltered message history remains readable."
+            .to_string(),
+    )
+}
+
 struct CanonicalSnapshotSource {
     actual_path: PathBuf,
     reported_path: PathBuf,
     kind: CanonicalSnapshotSourceKind,
-    _snapshot_dir: Option<tempfile::TempDir>,
+    receipt_state_preserved: bool,
+    _snapshot_dir: Option<mcp_agent_mail_db::pool::EphemeralSnapshotTempDir>,
     _staged_family: Option<mcp_agent_mail_db::pool::SqliteHealthProbeSource>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe real archive materialization entry, before allocation or salvage.
+    static CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl std::fmt::Debug for CanonicalSnapshotSource {
@@ -16846,9 +17234,13 @@ impl std::fmt::Debug for CanonicalSnapshotSource {
             .field("actual_path", &self.actual_path)
             .field("reported_path", &self.reported_path)
             .field("kind", &self.kind)
+            .field("receipt_state_preserved", &self.receipt_state_preserved)
             .field(
                 "snapshot_dir",
-                &self._snapshot_dir.as_ref().map(tempfile::TempDir::path),
+                &self
+                    ._snapshot_dir
+                    .as_ref()
+                    .map(mcp_agent_mail_db::pool::EphemeralSnapshotTempDir::path),
             )
             .field("staged_family", &self._staged_family.is_some())
             .finish()
@@ -16890,12 +17282,29 @@ fn canonical_snapshot_tempdir_in(
         })
 }
 
+fn canonical_mailbox_snapshot_tempdir(
+    kind: mcp_agent_mail_db::pool::EphemeralSnapshotKind,
+    context: &str,
+) -> CliResult<mcp_agent_mail_db::pool::EphemeralSnapshotTempDir> {
+    let temp_root = mcp_agent_mail_db::pool::snapshot_temp_root();
+    mcp_agent_mail_db::pool::EphemeralSnapshotTempDir::new_in(kind, &temp_root).map_err(|error| {
+        CliError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "{context}: TMPDIR unusable at {}: {error}",
+                temp_root.display()
+            ),
+        ))
+    })
+}
+
 impl CanonicalSnapshotSource {
     fn live(path: PathBuf) -> Self {
         Self {
             actual_path: path.clone(),
             reported_path: path,
             kind: CanonicalSnapshotSourceKind::LiveSqlite,
+            receipt_state_preserved: true,
             _staged_family: None,
             _snapshot_dir: None,
         }
@@ -16907,7 +17316,12 @@ impl CanonicalSnapshotSource {
         live_salvage_db_path: Option<&Path>,
         context: &str,
     ) -> CliResult<Self> {
-        let snapshot_dir = canonical_snapshot_tempdir("canonical-mailbox-snapshot-", context)?;
+        #[cfg(test)]
+        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+        let snapshot_dir = canonical_mailbox_snapshot_tempdir(
+            mcp_agent_mail_db::pool::EphemeralSnapshotKind::Mailbox,
+            context,
+        )?;
         let actual_path = snapshot_dir.path().join("mailbox.sqlite3");
         let reconstruct = live_salvage_db_path.map_or_else(
             || mcp_agent_mail_db::reconstruct_from_archive(&actual_path, storage_root),
@@ -16919,7 +17333,7 @@ impl CanonicalSnapshotSource {
                 )
             },
         );
-        reconstruct.map_err(|e| {
+        let stats = reconstruct.map_err(|e| {
             CliError::Other(format!(
                 "{context} archive snapshot reconstruction failed: {e}"
             ))
@@ -16928,6 +17342,7 @@ impl CanonicalSnapshotSource {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::ArchiveSnapshot,
+            receipt_state_preserved: stats.has_receipt_state(),
             _staged_family: None,
             _snapshot_dir: Some(snapshot_dir),
         })
@@ -16938,13 +17353,17 @@ impl CanonicalSnapshotSource {
         source_path: &Path,
         context: &str,
     ) -> CliResult<Self> {
-        let snapshot_dir = canonical_snapshot_tempdir("canonical-mailbox-full-snapshot-", context)?;
+        let snapshot_dir = canonical_mailbox_snapshot_tempdir(
+            mcp_agent_mail_db::pool::EphemeralSnapshotKind::FullMailbox,
+            context,
+        )?;
         let actual_path = snapshot_dir.path().join("mailbox.sqlite3");
         vacuum_live_franken_sqlite_into_snapshot(source_path, &actual_path, context)?;
         Ok(Self {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::LiveSnapshot,
+            receipt_state_preserved: true,
             _staged_family: None,
             _snapshot_dir: Some(snapshot_dir),
         })
@@ -16996,6 +17415,7 @@ impl CanonicalSnapshotSource {
             actual_path,
             reported_path,
             kind: CanonicalSnapshotSourceKind::StagedFamilyCopy,
+            receipt_state_preserved: true,
             _snapshot_dir: None,
             _staged_family: Some(staged),
         })
@@ -17011,6 +17431,32 @@ impl CanonicalSnapshotSource {
 
     fn uses_archive_snapshot(&self) -> bool {
         matches!(self.kind, CanonicalSnapshotSourceKind::ArchiveSnapshot)
+    }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        if !self.receipt_state_preserved {
+            return Err(CliError::Other(
+                "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish read/ack state; unread and pending-ack reads are unavailable until the mailbox is recovered. Unfiltered message history remains readable."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_delivery_cursor_state(&self) -> CliResult<()> {
+        match self.kind {
+            CanonicalSnapshotSourceKind::LiveSqlite
+            | CanonicalSnapshotSourceKind::LiveSnapshot
+            | CanonicalSnapshotSourceKind::StagedFamilyCopy => Ok(()),
+            // Even complete live salvage can append archive-only deliveries
+            // to this private ledger. Their sequences have never belonged to
+            // the live mailbox. Receipt preservation does not prove cursor
+            // continuity, and publishing a rebased archive tail would make
+            // the next fallback rebuild expire the cursor we just returned.
+            CanonicalSnapshotSourceKind::ArchiveSnapshot => {
+                Err(delivery_cursor_state_unavailable())
+            }
+        }
     }
 
     fn create_share_snapshot_context(
@@ -17309,6 +17755,7 @@ fn resolve_canonical_snapshot_source_path(
     storage_root: &Path,
     storage_root_is_explicit: bool,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalSnapshotSource> {
     // br-kp1in.18: every CLI canonical read (robot search, ...) passes here.
     // The full inventory opens and parses every archive message file, so
@@ -17327,6 +17774,7 @@ fn resolve_canonical_snapshot_source_path(
 
     if candidate_display == ":memory:" || !source_candidate.exists() {
         if archive_has_state && archive_authoritative_for_path {
+            requirement.require_archive_fallback()?;
             tracing::warn!(
                 operation = context,
                 source = candidate_display,
@@ -17368,6 +17816,7 @@ fn resolve_canonical_snapshot_source_path(
                         )
                         && let Some(detail) = doctor_archive_db_drift_detail(archive, &db_inventory)
                     {
+                        requirement.require_archive_fallback()?;
                         tracing::warn!(
                             operation = context,
                             source = %opened_path.display(),
@@ -17386,6 +17835,7 @@ fn resolve_canonical_snapshot_source_path(
                     Ok(CanonicalSnapshotSource::live(opened_path))
                 }
                 Err(error) if archive_has_state && archive_authoritative_for_path => {
+                    requirement.require_archive_fallback()?;
                     tracing::warn!(
                         operation = context,
                         source = %opened_path.display(),
@@ -17405,6 +17855,7 @@ fn resolve_canonical_snapshot_source_path(
             }
         }
         Err(error) if archive_has_state && archive_authoritative_for_path => {
+            requirement.require_archive_fallback()?;
             tracing::warn!(
                 operation = context,
                 source = candidate_display,
@@ -17453,6 +17904,7 @@ fn resolve_canonical_snapshot_source_with_database_url(
     storage_root: &Path,
     storage_root_is_explicit: bool,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalSnapshotSource> {
     let source_candidate = resolve_read_only_sqlite_source_path_with_database_url(database_url)?;
     resolve_canonical_snapshot_source_path(
@@ -17460,18 +17912,23 @@ fn resolve_canonical_snapshot_source_with_database_url(
         storage_root,
         storage_root_is_explicit,
         context,
+        requirement,
     )
 }
 
 struct CanonicalReadDb {
     conn: mcp_agent_mail_db::pool::GuardedReadOnlyConn,
-    _source: CanonicalSnapshotSource,
+    source: CanonicalSnapshotSource,
     _mailbox_read_locks: CliMailboxReadLocks,
 }
 
 impl CanonicalReadDb {
     fn conn(&self) -> &mcp_agent_mail_db::pool::GuardedReadOnlyConn {
         &self.conn
+    }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        self.source.require_receipt_state()
     }
 }
 
@@ -17518,6 +17975,7 @@ fn open_canonical_async_read_source_with_database_url(
         &storage_root,
         storage_root_is_explicit,
         context,
+        CanonicalReadRequirement::ArchiveFallback,
     )?
     .materialize_for_async_read_pool(context)?;
     Ok((storage_root, mailbox_read_locks, source))
@@ -17527,6 +17985,7 @@ fn open_db_sync_canonical_read_with_database_url(
     database_url: &str,
     storage_root_override: Option<&Path>,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalReadDb> {
     let storage_root = resolve_mailbox_activity_storage_root(storage_root_override);
     let storage_root_is_explicit =
@@ -17537,11 +17996,12 @@ fn open_db_sync_canonical_read_with_database_url(
         &storage_root,
         storage_root_is_explicit,
         context,
+        requirement,
     )?;
     let conn = source.open_read_only(context)?;
     Ok(CanonicalReadDb {
         conn,
-        _source: source,
+        source,
         _mailbox_read_locks: mailbox_read_locks,
     })
 }
@@ -17560,7 +18020,9 @@ fn open_db_async_canonical_read_with_database_url(
     let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
     pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
     pool_cfg.storage_root = Some(storage_root);
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
+    // The private snapshot and its pool are command-scoped. The runtime
+    // factory retains pools between requests, outliving this directory owner.
+    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
         .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
         .with_search_identity_path(&source.reported_path().display().to_string());
     Ok(CanonicalReadPool {
@@ -17585,7 +18047,9 @@ fn open_db_sync_async_canonical_read_with_database_url(
     let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
     pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
     pool_cfg.storage_root = Some(storage_root);
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
+    // Keep pooled connections under the same command-scoped owner as `conn`
+    // and the snapshot; a process-resident runtime pool would pin its files.
+    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
         .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
         .with_search_identity_path(&source.reported_path().display().to_string());
     Ok(CanonicalReadDbPool {
@@ -17704,7 +18168,7 @@ fn open_atc_explain_read_db_with_database_url(database_url: &str) -> CliResult<C
     let conn = source.open_read_only("ATC explain snapshot")?;
     Ok(CanonicalReadDb {
         conn,
-        _source: source,
+        source,
         _mailbox_read_locks: mailbox_read_locks,
     })
 }
@@ -17717,15 +18181,74 @@ impl CanonicalReadInboxDb {
     fn conn(&self) -> &mcp_agent_mail_db::pool::GuardedReadOnlyConn {
         self.read_db.conn()
     }
+
+    fn require_receipt_state(&self) -> CliResult<()> {
+        self.read_db.require_receipt_state()
+    }
+
+    fn require_delivery_cursor_state(&self) -> CliResult<()> {
+        self.read_db.source.require_delivery_cursor_state()?;
+        require_inbox_events_read_schema(self.conn())
+    }
+}
+
+/// Existing mailboxes remain read-only, including private live copies. Check
+/// the cursor seek schema before the event reader can expose cursor metadata.
+fn require_inbox_events_read_schema(
+    conn: &impl mcp_agent_mail_db::pool::SyncQuery,
+) -> CliResult<()> {
+    const INDEXES: [(&str, &[&str]); 2] = [
+        (
+            "idx_inbox_delivery_events_agent_cursor_seq",
+            &["agent_id", "cursor_seq"],
+        ),
+        (
+            "idx_inbox_delivery_events_project_kind_cursor_seq",
+            &["project_id", "kind", "cursor_seq"],
+        ),
+    ];
+    let unavailable = |detail: String| {
+        read_verb_refused_migrating_open(
+            "inbox-events",
+            &CliError::Other(format!(
+                "inbox event reads require v40_inbox_delivery_cursor_seek ({detail})"
+            )),
+        )
+    };
+    conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events LIMIT 0", &[])
+        .map_err(|error| unavailable(error.to_string()))?;
+    for (index, expected) in INDEXES {
+        let columns = conn
+            .query_sync(&format!("PRAGMA index_info({index})"), &[])
+            .map_err(|error| unavailable(format!("inspect {index}: {error}")))?
+            .iter()
+            .map(|row| {
+                row.get_named::<String>("name")
+                    .map_err(|error| unavailable(format!("decode {index}: {error}")))
+            })
+            .collect::<CliResult<Vec<_>>>()?;
+        if !columns
+            .iter()
+            .map(String::as_str)
+            .eq(expected.iter().copied())
+        {
+            return Err(unavailable(format!(
+                "cursor index {index} has columns {columns:?}, expected {expected:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
     database_url: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalReadInboxDb> {
     let read_db = open_db_sync_canonical_read_with_database_url(
         database_url,
         None,
         "mail inbox sqlite read",
+        requirement,
     )?;
     if sqlite_conn_supports_mail_inbox_reads(read_db.conn())? {
         return Ok(CanonicalReadInboxDb { read_db });
@@ -17738,7 +18261,10 @@ fn open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
 pub(crate) fn open_db_sync_mail_inbox_with_database_url_and_path(
     database_url: &str,
 ) -> CliResult<CanonicalReadInboxDb> {
-    open_db_sync_mail_inbox_best_effort_with_database_url_and_path(database_url)
+    open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
+        database_url,
+        CanonicalReadRequirement::ArchiveFallback,
+    )
 }
 
 fn open_db_sync_robot_best_effort_with_database_url(
@@ -20703,16 +21229,18 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
                 &config,
                 project,
                 active_only,
+                None,
             )?)
         } else {
             reservation_read::try_read_local_mailbox(
                 &config,
                 &message_read::ProjectSelection::Exact(project.to_string()),
                 active_only,
+                None,
             )?
         };
         if let Some(read) = read {
-            render_server_file_reservations(&action, read.reservations)?;
+            render_server_file_reservations(&action, &read.project.human_key, read.reservations)?;
             let attestation = if explicit_server {
                 robot::server_reservation_read_attestation()
             } else {
@@ -20768,6 +21296,7 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
         &config.database_url,
         Some(&config.storage_root),
         "file reservations",
+        CanonicalReadRequirement::ArchiveFallback,
     )
     .map_err(reservation_server_read_error)?;
     let result = handle_file_reservations_with_conn(opened.conn(), action);
@@ -20789,6 +21318,7 @@ fn reservation_server_read_error(error: CliError) -> CliError {
 
 fn render_server_file_reservations(
     action: &FileReservationsCommand,
+    project_root: &str,
     mut rows: Vec<reservation_read::ServerReservation>,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::now_micros();
@@ -20864,8 +21394,9 @@ fn render_server_file_reservations(
             let mut table = output::CliTable::new(vec!["PATH", "HOLDER", "PATTERN", "EXPIRES"]);
             let mut count = 0;
             for path in paths {
+                let pattern = reservation_conflict_query_pattern(project_root, path)?;
                 for row in &rows {
-                    if row.exclusive && reservation_patterns_overlap(path, &row.path_pattern) {
+                    if row.exclusive && reservation_patterns_overlap(&pattern, &row.path_pattern) {
                         count += 1;
                         let expires = mcp_agent_mail_db::micros_to_iso(row.expires_ts);
                         table.add_row(vec![
@@ -21442,6 +21973,24 @@ fn cli_released_reservation_ids(
     Ok(set)
 }
 
+// Anchor CLI conflict probes to the same project key as MCP reservation tools,
+// including when the caller selected that project by slug.
+fn reservation_conflict_query_pattern(project_root: &str, path: &str) -> CliResult<String> {
+    use mcp_agent_mail_tools::reservations::{relativize_path, valid_reservation_conflict_pattern};
+
+    let normalized = relativize_path(project_root, path).ok_or_else(|| {
+        CliError::InvalidArgument(format!(
+            "Reservation path is outside the project root: {path:?}"
+        ))
+    })?;
+    if !valid_reservation_conflict_pattern(&normalized) {
+        return Err(CliError::InvalidArgument(format!(
+            "Invalid reservation conflict pattern: {path:?}"
+        )));
+    }
+    Ok(normalized)
+}
+
 fn reservation_patterns_overlap(left: &str, right: &str) -> bool {
     let left = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(left);
     let right = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(right);
@@ -21734,10 +22283,11 @@ fn handle_file_reservations_with_conn(
                 })
                 .collect::<Vec<_>>();
             for path in &paths {
+                let query_pattern = reservation_conflict_query_pattern(&project.human_key, path)?;
                 for r in &active_rows {
                     let holder: String = r.get_named("agent_name").unwrap_or_default();
                     let pattern: String = r.get_named("path_pattern").unwrap_or_default();
-                    if !reservation_patterns_overlap(path, &pattern) {
+                    if !reservation_patterns_overlap(&query_pattern, &pattern) {
                         continue;
                     }
                     let rid: i64 = r.get_named("id").unwrap_or(0);
@@ -21784,7 +22334,9 @@ fn handle_acks(action: AcksCommand) -> CliResult<()> {
         &cfg.database_url,
         Some(&config.storage_root),
         "acks",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
+    opened.require_receipt_state()?;
     handle_acks_with_conn(opened.conn(), action)
 }
 
@@ -21810,169 +22362,95 @@ fn handle_acks_with_conn(
     action: AcksCommand,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::timestamps::now_micros();
-
-    match action {
+    let (project, agent, limit) = match &action {
         AcksCommand::Pending {
             project,
             agent,
             limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Messages sent TO this agent with ack_required=1 that haven't been acked
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.importance, m.created_ts, \
-                            COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                     ORDER BY m.created_ts DESC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
+        }
+        | AcksCommand::Remind {
+            project,
+            agent,
+            limit,
+            ..
+        }
+        | AcksCommand::Overdue {
+            project,
+            agent,
+            limit,
+            ..
+        } => (project, agent, *limit),
+    };
+    let project_id = crate::context::resolve_project(conn, project)?.id;
+    let agent_id = crate::context::resolve_agent(conn, project_id, agent)?.id;
+    // Preserve SQLite LIMIT semantics: a negative limit asks for all matches.
+    let limit = usize::try_from(if limit < 0 { i64::MAX } else { limit }).unwrap_or(usize::MAX);
+    let (age_minutes, empty_message, heading, age_column) = match action {
+        AcksCommand::Pending { .. } => {
+            let rows = mcp_agent_mail_db::sync::fetch_inbox_metadata_rows_from_conn(
+                conn, project_id, agent_id, false, false, true, None, limit,
+            )
+            .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
             if rows.is_empty() {
                 output::empty_result(false, "No pending acks.");
                 return Ok(());
             }
             let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "IMPORTANCE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let importance: String = r.get_named("importance").unwrap_or_default();
-                let subject_display = subject.get(..40).unwrap_or(&subject).to_string();
-                table.add_row(vec![id.to_string(), sender, subject_display, importance]);
+            for row in rows {
+                let message = row.message;
+                let subject = message.subject.get(..40).unwrap_or(&message.subject);
+                table.add_row(vec![
+                    message.id.unwrap_or_default().to_string(),
+                    row.sender_name,
+                    subject.to_string(),
+                    message.importance,
+                ]);
             }
             table.render();
-            Ok(())
+            return Ok(());
         }
         AcksCommand::Remind {
-            project,
-            agent,
+            min_age_minutes, ..
+        } => (
             min_age_minutes,
-            limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Stale acks: ack_required but not acked, older than min_age_minutes
-            let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(min_age_minutes));
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.created_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                       AND m.created_ts < ? \
-                     ORDER BY m.created_ts ASC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(cutoff),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
-            if rows.is_empty() {
-                output::empty_result(false, "No stale acks needing reminders.");
-                return Ok(());
-            }
-            output::section(&format!("Stale acks (>{min_age_minutes}min old):"));
-            let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "AGE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let age_min = saturating_age_minutes_since(
-                    now_us,
-                    r.get_named::<i64>("created_ts").unwrap_or(now_us),
-                );
-                table.add_row(vec![
-                    id.to_string(),
-                    sender,
-                    subject,
-                    format!("{age_min}min"),
-                ]);
-            }
-            table.render();
-            Ok(())
-        }
-        AcksCommand::Overdue {
-            project,
-            agent,
+            "No stale acks needing reminders.",
+            format!("Stale acks (>{min_age_minutes}min old):"),
+            "AGE",
+        ),
+        AcksCommand::Overdue { ttl_minutes, .. } => (
             ttl_minutes,
-            limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Overdue acks: ack_required, not acked, older than ttl_minutes
-            let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(ttl_minutes));
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.created_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                       AND m.created_ts < ? \
-                     ORDER BY m.created_ts ASC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(cutoff),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
-            if rows.is_empty() {
-                output::empty_result(false, "No overdue acks.");
-                return Ok(());
-            }
-            output::section(&format!("OVERDUE acks (>{ttl_minutes}min TTL):"));
-            let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "OVERDUE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let age_min = saturating_age_minutes_since(
-                    now_us,
-                    r.get_named::<i64>("created_ts").unwrap_or(now_us),
-                );
-                table.add_row(vec![
-                    id.to_string(),
-                    sender,
-                    subject,
-                    format!("{age_min}min"),
-                ]);
-            }
-            table.render();
-            Ok(())
-        }
+            "No overdue acks.",
+            format!("OVERDUE acks (>{ttl_minutes}min TTL):"),
+            "OVERDUE",
+        ),
+    };
+    // The CLI cutoff is strict while the oldest-first reader is inclusive.
+    let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(age_minutes));
+    let rows = if let Some(before_ts) = cutoff.checked_sub(1) {
+        mcp_agent_mail_db::unacked_inbox::read_metadata_from_conn(
+            conn, project_id, agent_id, limit, before_ts,
+        )
+        .map_err(|e| CliError::Other(format!("query failed: {e}")))?
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty() {
+        output::empty_result(false, empty_message);
+        return Ok(());
     }
+    output::section(&heading);
+    let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", age_column]);
+    for row in rows {
+        let age_min = saturating_age_minutes_since(now_us, row.message.created_ts);
+        table.add_row(vec![
+            row.message.id.unwrap_or_default().to_string(),
+            row.sender_name,
+            row.message.subject,
+            format!("{age_min}min"),
+        ]);
+    }
+    table.render();
+    Ok(())
 }
 
 fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
@@ -21993,7 +22471,13 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
         let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
         let _mailbox_mutation_locks = acquire_cli_mailbox_mutation_locks(&cfg.database_url, None)?;
         let conn = open_db_sync_while_holding_mailbox_lock()?;
-        return handle_contacts_with_conn(&conn, action);
+        let root = cfg.resolved_storage_root();
+        let recovery_root = (cfg
+            .sqlite_path()
+            .map_err(|error| CliError::Other(format!("bad database URL: {error}")))?
+            != ":memory:")
+            .then_some(root.as_path());
+        return handle_contacts_with_conn_and_recovery(&conn, action, recovery_root);
     }
 
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -22002,6 +22486,7 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
         &cfg.database_url,
         Some(&config.storage_root),
         "contacts",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn().as_franken().ok_or_else(|| {
         CliError::Other(
@@ -22015,6 +22500,14 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
 fn handle_contacts_with_conn(
     conn: &mcp_agent_mail_db::DbConn,
     action: ContactsCommand,
+) -> CliResult<()> {
+    handle_contacts_with_conn_and_recovery(conn, action, None)
+}
+
+fn handle_contacts_with_conn_and_recovery(
+    conn: &mcp_agent_mail_db::DbConn,
+    action: ContactsCommand,
+    recovery_root: Option<&Path>,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::timestamps::now_micros();
 
@@ -22106,6 +22599,11 @@ fn handle_contacts_with_conn(
                 .and_then(|row| row.get_named::<i64>("expires_ts").ok())
                 .map(mcp_agent_mail_db::timestamps::micros_to_iso);
 
+            if let Some(root) = recovery_root {
+                mcp_agent_mail_db::recovery_state::persist_contact(conn, root, from_id, to_id)
+                    .map_err(|error| CliError::Other(error.to_string()))?;
+            }
+
             let result = serde_json::json!({
                 "from": from_agent.clone(),
                 "to": to_agent.clone(),
@@ -22171,6 +22669,11 @@ fn handle_contacts_with_conn(
                     "no contact request from `{from_agent}` to `{agent_name}` in project \
                      `{project_key}`; nothing to respond to"
                 )));
+            }
+
+            if let Some(root) = recovery_root {
+                mcp_agent_mail_db::recovery_state::persist_contact(conn, root, from_id, to_id)
+                    .map_err(|error| CliError::Other(error.to_string()))?;
             }
 
             let result = serde_json::json!({
@@ -23206,7 +23709,9 @@ fn handle_list_acks(project_key: &str, agent_name: &str, limit: i64) -> CliResul
         &cfg.database_url,
         Some(&config.storage_root),
         "list-acks",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
+    opened.require_receipt_state()?;
     handle_list_acks_with_conn(opened.conn(), project_key, agent_name, limit)
 }
 
@@ -23228,26 +23733,13 @@ fn handle_list_acks_with_conn(
         }
         Err(error) => return Err(error),
     };
-    let rows = conn
-        .query_sync(
-            &format!(
-                "SELECT m.id, m.subject, m.importance, m.created_ts, \
-                    i.ack_ts, i.read_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-             FROM messages m \
-             JOIN message_recipients i ON i.message_id = m.id \
-             JOIN agents recv_a ON recv_a.id = i.agent_id \
-             LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-             WHERE m.project_id = ? AND recv_a.id = ? AND m.ack_required = 1 \
-             ORDER BY m.created_ts DESC \
-             LIMIT ?"
-            ),
-            &[
-                sqlmodel_core::Value::BigInt(project_id),
-                sqlmodel_core::Value::BigInt(agent_id),
-                sqlmodel_core::Value::BigInt(limit),
-            ],
-        )
-        .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
+    // Retain the command's SQLite LIMIT semantics: zero is empty and a
+    // negative limit includes all matching messages.
+    let limit = usize::try_from(if limit < 0 { i64::MAX } else { limit }).unwrap_or(usize::MAX);
+    let rows = mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn(
+        conn, project_id, agent_id, limit,
+    )
+    .map_err(|error| CliError::Other(format!("query failed: {error}")))?;
 
     if rows.is_empty() {
         output::empty_result(
@@ -23257,19 +23749,18 @@ fn handle_list_acks_with_conn(
         return Ok(());
     }
     let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "STATUS", "CREATED"]);
-    for r in &rows {
-        let id: i64 = r.get_named("id").unwrap_or(0);
-        let subject: String = r.get_named("subject").unwrap_or_default();
-        let sender: String = r.get_named("sender_name").unwrap_or_default();
-        let ack_ts: Option<i64> = r.get_named("ack_ts").ok();
-        let created: i64 = r.get_named("created_ts").unwrap_or(0);
-        let status = if ack_ts.is_some() { "acked" } else { "pending" };
-        let created_str = mcp_agent_mail_db::timestamps::micros_to_iso(created);
-        let subject_display = subject.get(..35).unwrap_or(&subject).to_string();
+    for row in &rows {
+        let status = if row.ack_ts.is_some() {
+            "acked"
+        } else {
+            "pending"
+        };
+        let created_str = mcp_agent_mail_db::timestamps::micros_to_iso(row.created_ts);
+        let subject_display = row.subject.get(..35).unwrap_or(&row.subject).to_string();
         let created_display = created_str.get(..19).unwrap_or(&created_str).to_string();
         table.add_row(vec![
-            id.to_string(),
-            sender,
+            row.id.to_string(),
+            row.sender_name.clone(),
             subject_display,
             status.to_string(),
             created_display,
@@ -25672,6 +26163,7 @@ fn verify_install_dir_write_access(install_dir: &Path) -> Result<(), String> {
 /// Strategy: write new → rename old to .old.tmp → rename new to target (atomic).
 #[cfg(unix)]
 fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), String> {
+    refuse_symlink_replacement_target(target_path)?;
     let dir = target_path.parent().ok_or("no parent directory")?;
     let name = target_path
         .file_name()
@@ -25728,6 +26220,7 @@ fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), St
 /// new binary into place.
 #[cfg(windows)]
 fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), String> {
+    refuse_symlink_replacement_target(target_path)?;
     let dir = target_path.parent().ok_or("no parent directory")?;
     let name = target_path
         .file_name()
@@ -25765,32 +26258,115 @@ fn atomic_replace_binary(new_binary: &Path, target_path: &Path) -> Result<(), St
     Ok(())
 }
 
+/// The file self-update must replace for the install path `path`.
+///
+/// A symlinked install (a stable link in a PATH directory pointing at the real
+/// binary) is updated through the link: the link's final target is replaced
+/// and the link itself is left intact. Renaming over the link instead turned
+/// it into a regular file and left the link's old target, which a supervised
+/// service may still run, on the previous version (GH#402). A link whose
+/// target is missing, or is not a regular file, is refused rather than
+/// guessed at.
+fn resolve_self_update_target(path: &Path) -> Result<PathBuf, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(path.to_path_buf());
+        }
+        Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+    };
+    if !metadata.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
+        format!(
+            "{} is a symlink whose target cannot be resolved ({error}); refusing to replace the link itself. Repair the link or reinstall with the installer.",
+            path.display()
+        )
+    })?;
+    let target_metadata = std::fs::symlink_metadata(&resolved)
+        .map_err(|error| format!("inspect symlink target {}: {error}", resolved.display()))?;
+    if !target_metadata.file_type().is_file() {
+        return Err(format!(
+            "{} is a symlink to {}, which is not a regular file; refusing to replace it",
+            path.display(),
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Replace both `am` and `mcp-agent-mail` binaries atomically.
 fn replace_binaries(release: &DownloadedRelease) -> Result<(), String> {
     let install_dir = find_install_dir()?;
+    replace_binaries_in(&install_dir, &release.am_binary, &release.server_binary)
+}
 
-    verify_install_dir_write_access(&install_dir)?;
-
+fn replace_binaries_in(
+    install_dir: &Path,
+    am_binary: &Path,
+    server_binary: &Path,
+) -> Result<(), String> {
     let (am_name, server_name) = if cfg!(windows) {
         ("am.exe", "mcp-agent-mail.exe")
     } else {
         ("am", "mcp-agent-mail")
     };
 
-    let am_target = install_dir.join(am_name);
-    let server_target = install_dir.join(server_name);
+    let am_install_path = install_dir.join(am_name);
+    let server_install_path = install_dir.join(server_name);
+    // Resolve both before replacing either, so a dangling link refuses the
+    // whole update instead of leaving the pair on different versions.
+    let am_target = resolve_self_update_target(&am_install_path)?;
+    let server_target = resolve_self_update_target(&server_install_path)?;
+
+    let mut verified_dirs: Vec<&Path> = Vec::new();
+    for target in [&am_target, &server_target] {
+        let dir = target
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
+        if !verified_dirs.contains(&dir) {
+            verify_install_dir_write_access(dir)?;
+            verified_dirs.push(dir);
+        }
+    }
+
+    for (name, install_path, target) in [
+        (am_name, &am_install_path, &am_target),
+        (server_name, &server_install_path, &server_target),
+    ] {
+        if install_path == target {
+            ftui_runtime::ftui_eprintln!("Replacing {name}...");
+        } else {
+            ftui_runtime::ftui_eprintln!(
+                "{} is a symlink; updating its target {} and keeping the link",
+                install_path.display(),
+                target.display()
+            );
+        }
+    }
 
     // Replace am first
-    ftui_runtime::ftui_eprintln!("Replacing {am_name}...");
-    atomic_replace_binary(&release.am_binary, &am_target)?;
+    atomic_replace_binary(am_binary, &am_target)?;
 
     // Replace mcp-agent-mail
-    ftui_runtime::ftui_eprintln!("Replacing {server_name}...");
-    atomic_replace_binary(&release.server_binary, &server_target).map_err(|e| {
+    atomic_replace_binary(server_binary, &server_target).map_err(|e| {
         format!("{server_name} replacement failed ({e}); {am_name} was already updated")
     })?;
 
     Ok(())
+}
+
+/// Refuse to rename over a symlink: callers resolve install links first
+/// (GH#402), so a link here means it appeared after resolution.
+fn refuse_symlink_replacement_target(target_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(target_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
+            "refusing to replace symlink {} with a regular file; update its target instead",
+            target_path.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Full self-update: check, download, verify, and replace.
@@ -27853,12 +28429,23 @@ fn collect_files_recursive(root: &Path) -> CliResult<Vec<PathBuf>> {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let ty = entry.file_type()?;
+            if entry.file_name() == ".git" || ty.is_symlink() {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption refuses linked paths or nested repositories: {}",
+                    entry.path().display()
+                )));
+            }
             if ty.is_dir() {
                 stack.push(entry.path());
                 continue;
             }
             if ty.is_file() {
                 files.push(entry.path());
+            } else {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption requires regular archive files: {}",
+                    entry.path().display()
+                )));
             }
         }
     }
@@ -27866,12 +28453,59 @@ fn collect_files_recursive(root: &Path) -> CliResult<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn move_archive_files(
+/// Validate existing ancestors without creating a dry-run destination.
+fn validate_adoption_directory(path: &Path) -> CliResult<()> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return validate_real_existing_directory(ancestor, "adoption archive"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate_adoption_project_metadata(path: &Path, project: &ProjectsAdoptRecord) -> CliResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(CliError::InvalidArgument(format!(
+                "adoption project metadata must be a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    let metadata: serde_json::Value = serde_json::from_reader(
+        doctor::platform::open_regular_file_no_follow(path)?,
+    )
+    .map_err(|error| CliError::Other(format!("adoption project metadata failed: {error}")))?;
+    if metadata.get("id").and_then(serde_json::Value::as_i64) != Some(project.id)
+        || metadata.get("slug").and_then(serde_json::Value::as_str) != Some(project.slug.as_str())
+        || metadata
+            .get("human_key")
+            .and_then(serde_json::Value::as_str)
+            != Some(project.human_key.as_str())
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "adoption project metadata has a conflicting identity: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn plan_project_adoption_files(
     src_root: &Path,
     dst_root: &Path,
-    repo_root: &Path,
-) -> CliResult<Vec<String>> {
-    let mut changed_paths: Vec<String> = Vec::new();
+    source: &ProjectsAdoptRecord,
+) -> CliResult<Vec<(PathBuf, PathBuf)>> {
+    use std::io::Read;
+
+    validate_adoption_directory(src_root)?;
+    validate_adoption_directory(dst_root)?;
+    let mut moves = Vec::new();
     for path in collect_files_recursive(src_root)? {
         let skip = path
             .file_name()
@@ -27880,35 +28514,659 @@ fn move_archive_files(
         if skip {
             continue;
         }
-        let Ok(rel) = path.strip_prefix(src_root) else {
-            continue;
-        };
-        let dest_path = dst_root.join(rel);
-        if dest_path.exists() {
+        let rel = path.strip_prefix(src_root).map_err(|error| {
+            CliError::Other(format!("adoption archive path escaped its source: {error}"))
+        })?;
+        // These artifacts bind stable project/agent identities. An aliases.json
+        // file is not reconstruction authority, and moving the bytes would
+        // make the next reconstruction reject the adopted project. Keep this
+        // unsupported history intact until adoption has a durable rekey log.
+        if rel == Path::new("project.json") {
+            validate_adoption_project_metadata(&path, source)?;
+            // The source project itself is not deleted or renamed. Retain its
+            // identity at its original path, including for reconstruction.
             continue;
         }
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if rel == Path::new("aliases.json") {
+            load_project_alias_doc_for_update(&path)?;
+            continue;
         }
-
-        match std::fs::rename(&path, &dest_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                std::fs::copy(&path, &dest_path)?;
-                std::fs::remove_file(&path)?;
+        if rel.file_name().is_some_and(|name| name == "profile.json")
+            || rel.starts_with("file_reservations")
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "project adoption cannot migrate identity-bearing archive history safely: {}; nothing was changed",
+                path.display()
+            )));
+        }
+        if path.extension().is_some_and(|extension| extension == "md") {
+            let mut file = doctor::platform::open_regular_file_no_follow(&path)?;
+            let mut prefix = [0_u8; 3];
+            if file.read(&mut prefix)? == prefix.len() && &prefix == b"---" {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption cannot rewrite immutable message envelopes: {}; nothing was changed",
+                    path.display()
+                )));
             }
-            Err(err) => return Err(err.into()),
         }
-
-        let repo_rel = dest_path
-            .strip_prefix(repo_root)
-            .ok()
-            .unwrap_or(&dest_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        changed_paths.push(repo_rel);
+        let dest_path = dst_root.join(rel);
+        if let Some(parent) = dest_path.parent() {
+            validate_adoption_directory(parent)?;
+        }
+        match std::fs::symlink_metadata(&dest_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption archive conflict: {}; nothing was changed",
+                    dest_path.display()
+                )));
+            }
+        }
+        moves.push((path, dest_path));
     }
-    Ok(changed_paths)
+    Ok(moves)
+}
+
+fn project_adoption_has_rows(
+    conn: &mcp_agent_mail_db::DbConn,
+    sql: &str,
+    params: &[sqlmodel_core::Value],
+) -> CliResult<bool> {
+    conn.query_sync(sql, params)
+        .map(|rows| !rows.is_empty())
+        .map_err(|error| CliError::Other(format!("project adoption preflight failed: {error}")))
+}
+
+/// Admit only state whose scope can be moved without rewriting an opaque
+/// historical identity. A checkpoint belonging solely to other projects does
+/// not block adoption. This deliberately does not claim crash-atomic migration
+/// of the archive and database; that needs a durable adoption journal.
+#[allow(clippy::too_many_lines)]
+fn preflight_project_adoption_state(
+    conn: &mcp_agent_mail_db::DbConn,
+    config: &Config,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+) -> CliResult<std::collections::BTreeSet<String>> {
+    use mcp_agent_mail_db::recovery_state::{ProjectIdentity, RecoveryRecord};
+    use sqlmodel_core::Value;
+
+    let tables = conn
+        .query_sync("SELECT name FROM sqlite_master WHERE type = 'table'", &[])
+        .map_err(|error| CliError::Other(format!("adoption schema inventory failed: {error}")))?
+        .iter()
+        .map(|row| {
+            row.get_named::<String>("name")
+                .map_err(|error| CliError::Other(format!("adoption schema name failed: {error}")))
+        })
+        .collect::<CliResult<std::collections::BTreeSet<_>>>()?;
+    let source_id = [Value::BigInt(source.id)];
+    let source_target = [Value::BigInt(source.id), Value::BigInt(target.id)];
+    let refuse = |reason: &str| {
+        CliError::InvalidArgument(format!(
+            "project adoption refused: {reason}; nothing was changed"
+        ))
+    };
+    for project in [source, target] {
+        if !project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM projects WHERE id = ? AND slug = ? AND human_key = ?",
+            &[
+                Value::BigInt(project.id),
+                Value::Text(project.slug.clone()),
+                Value::Text(project.human_key.clone()),
+            ],
+        )? {
+            return Err(refuse("project identity changed after planning"));
+        }
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM agents s JOIN agents t ON lower(s.name) = lower(t.name) \
+         WHERE s.project_id = ? AND t.project_id = ? LIMIT 1",
+        &source_target,
+    )? {
+        return Err(refuse("source and target contain conflicting agent names"));
+    }
+    let target_archive = config.storage_root.join("projects").join(&target.slug);
+    validate_adoption_directory(&target_archive)?;
+    validate_adoption_project_metadata(&target_archive.join("project.json"), target)?;
+    let target_agents = target_archive.join("agents");
+    validate_adoption_directory(&target_agents)?;
+    match std::fs::read_dir(&target_agents) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if project_adoption_has_rows(
+                    conn,
+                    "SELECT 1 FROM agents WHERE project_id = ? AND lower(name) = lower(?) LIMIT 1",
+                    &[Value::BigInt(source.id), Value::Text(name)],
+                )? && (!entry.file_type()?.is_dir()
+                    || std::fs::read_dir(entry.path())?.next().is_some())
+                {
+                    return Err(refuse(
+                        "target archive already contains history for a source agent",
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if tables.contains("idempotency_keys")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM idempotency_keys WHERE project_id = ? AND expires_ts > ? LIMIT 1",
+            &[
+                Value::BigInt(source.id),
+                Value::BigInt(mcp_agent_mail_db::timestamps::now_micros()),
+            ],
+        )?
+    {
+        return Err(refuse(
+            "source has unexpired idempotency results bound to its original project identity",
+        ));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM messages WHERE project_id = ? \
+         AND archive_metadata_json IS NOT NULL AND archive_metadata_json != '{}' LIMIT 1",
+        &source_id,
+    )? {
+        return Err(refuse("source has identity-bound message archive metadata"));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM messages m JOIN agents a ON a.id = m.sender_id \
+         WHERE a.project_id = ? AND m.project_id != ? LIMIT 1",
+        &[Value::BigInt(source.id), Value::BigInt(source.id)],
+    )? {
+        return Err(refuse("source agents have cross-project sender history"));
+    }
+    if tables.contains("atc_experiences")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM atc_experiences WHERE project_key = ? OR project_key = ? LIMIT 1",
+            &[
+                Value::Text(source.human_key.clone()),
+                Value::Text(source.slug.clone()),
+            ],
+        )?
+    {
+        return Err(refuse("source has identity-bound ATC experience history"));
+    }
+    if tables.contains("embeddings")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM embeddings WHERE project_id = ? AND doc_kind NOT IN ('message', 'agent', 'project') LIMIT 1",
+            &source_id,
+        )?
+    {
+        return Err(refuse(
+            "source has embeddings with a compound project identity",
+        ));
+    }
+    if tables.contains("inbox_delivery_cursor_state")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM inbox_delivery_cursor_state s JOIN inbox_delivery_cursor_state t \
+             ON s.scope = t.scope AND s.scope_id = t.scope_id \
+             WHERE s.project_id = ? AND t.project_id = ? AND s.scope = 'agent' LIMIT 1",
+            &source_target,
+        )?
+    {
+        return Err(refuse(
+            "source and target contain conflicting agent cursor scopes",
+        ));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM agent_links s JOIN agent_links t \
+         ON s.id != t.id AND s.a_agent_id = t.a_agent_id AND s.b_agent_id = t.b_agent_id \
+         AND (CASE WHEN s.a_project_id = ?1 THEN ?2 ELSE s.a_project_id END) = \
+             (CASE WHEN t.a_project_id = ?1 THEN ?2 ELSE t.a_project_id END) \
+         AND (CASE WHEN s.b_project_id = ?1 THEN ?2 ELSE s.b_project_id END) = \
+             (CASE WHEN t.b_project_id = ?1 THEN ?2 ELSE t.b_project_id END) \
+         WHERE s.a_project_id = ?1 OR s.b_project_id = ?1 LIMIT 1",
+        &source_target,
+    )? {
+        return Err(refuse(
+            "source and target contain conflicting contact identities",
+        ));
+    }
+    if tables.contains("recovery_product_outbox") {
+        let product_params = [
+            Value::BigInt(source.id),
+            Value::BigInt(target.id),
+            Value::Text(source.slug.clone()),
+            Value::Text(source.human_key.clone()),
+            Value::Text(target.slug.clone()),
+            Value::Text(target.human_key.clone()),
+        ];
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM recovery_product_outbox r WHERE r.project_id IN (?1,?2) AND (\
+             r.product_id <= 0 OR length(trim(r.product_uid)) = 0 OR length(trim(r.product_name)) = 0 \
+             OR r.project_slug IS NOT CASE WHEN r.project_id = ?1 THEN ?3 ELSE ?5 END \
+             OR r.project_human_key IS NOT CASE WHEN r.project_id = ?1 THEN ?4 ELSE ?6 END \
+             OR EXISTS(SELECT 1 FROM products p WHERE \
+                 (p.id = r.product_id OR p.product_uid = r.product_uid OR p.name = r.product_name) AND \
+                 (p.id IS NOT r.product_id OR p.product_uid IS NOT r.product_uid OR p.name IS NOT r.product_name \
+                  OR p.created_at IS NOT r.product_created_at)) \
+             OR EXISTS(SELECT 1 FROM product_project_links l \
+                 WHERE l.product_id = r.product_id AND l.project_id = r.project_id \
+                   AND l.created_at IS NOT r.link_created_at)) LIMIT 1",
+            &product_params,
+        )? {
+            return Err(refuse(
+                "pending product recovery identity conflicts with live state",
+            ));
+        }
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM recovery_product_outbox s JOIN recovery_product_outbox t \
+             ON s.product_id = t.product_id WHERE s.project_id = ?1 AND t.project_id = ?2 AND (\
+             s.product_uid IS NOT t.product_uid OR s.product_name IS NOT t.product_name \
+             OR s.product_created_at IS NOT t.product_created_at \
+             OR (s.link_created_at IS NOT t.link_created_at AND NOT EXISTS(\
+                 SELECT 1 FROM product_project_links l WHERE l.product_id = t.product_id \
+                 AND l.project_id = t.project_id))) LIMIT 1",
+            &source_target,
+        )? {
+            return Err(refuse(
+                "source and target contain conflicting pending product associations",
+            ));
+        }
+    }
+    if tables.contains("project_sibling_suggestions") {
+        let params = [Value::BigInt(source.id), Value::BigInt(target.id)];
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM project_sibling_suggestions \
+             WHERE project_a_id IN (?1, ?2) AND project_b_id IN (?1, ?2) \
+             AND (project_a_id = ?1 OR project_b_id = ?1) LIMIT 1",
+            &params,
+        )? || project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM project_sibling_suggestions s JOIN project_sibling_suggestions t \
+             ON s.id != t.id \
+             AND MIN(CASE WHEN s.project_a_id = ?1 THEN ?2 ELSE s.project_a_id END, \
+                     CASE WHEN s.project_b_id = ?1 THEN ?2 ELSE s.project_b_id END) = \
+                 MIN(CASE WHEN t.project_a_id = ?1 THEN ?2 ELSE t.project_a_id END, \
+                     CASE WHEN t.project_b_id = ?1 THEN ?2 ELSE t.project_b_id END) \
+             AND MAX(CASE WHEN s.project_a_id = ?1 THEN ?2 ELSE s.project_a_id END, \
+                     CASE WHEN s.project_b_id = ?1 THEN ?2 ELSE s.project_b_id END) = \
+                 MAX(CASE WHEN t.project_a_id = ?1 THEN ?2 ELSE t.project_a_id END, \
+                     CASE WHEN t.project_b_id = ?1 THEN ?2 ELSE t.project_b_id END) \
+             WHERE s.project_a_id = ?1 OR s.project_b_id = ?1 LIMIT 1",
+            &params,
+        )? {
+            return Err(refuse(
+                "adoption would collide with or collapse sibling suggestions",
+            ));
+        }
+    }
+    let affected =
+        |project: &ProjectIdentity| project.id == source.id || project.slug == source.slug;
+    let mut affected_history = false;
+    mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+        affected_history |= match record {
+            // The source project itself remains registered after adoption.
+            RecoveryRecord::Project(_) => false,
+            RecoveryRecord::Product(_) => false,
+            RecoveryRecord::ProductLink(link) => affected(&link.project),
+            RecoveryRecord::Agent(agent) => affected(&agent.project),
+            RecoveryRecord::Receipt(receipt) => {
+                affected(&receipt.message_project) || affected(&receipt.agent.project)
+            }
+            RecoveryRecord::Contact(contact) => {
+                affected(&contact.from.project) || affected(&contact.to.project)
+            }
+            RecoveryRecord::ThreadAssignment(assignment) => {
+                affected(&assignment.message_project) || affected(&assignment.sender.project)
+            }
+        };
+        Ok(())
+    })
+    .map_err(|error| CliError::Other(format!("adoption recovery preflight failed: {error}")))?;
+    if affected_history {
+        return Err(refuse("source has identity-bound archive recovery history"));
+    }
+    if tables.contains("message_thread_assignments") {
+        let mut after = i64::MIN;
+        loop {
+            let rows = conn
+                .query_sync(
+                    "SELECT message_id, assignment_json FROM message_thread_assignments \
+                 WHERE message_id > ? ORDER BY message_id LIMIT 256",
+                    &[Value::BigInt(after)],
+                )
+                .map_err(|error| {
+                    CliError::Other(format!("adoption thread inventory failed: {error}"))
+                })?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                after = row.get_named("message_id").map_err(|error| {
+                    CliError::Other(format!("adoption thread key failed: {error}"))
+                })?;
+                let raw: String = row.get_named("assignment_json").map_err(|error| {
+                    CliError::Other(format!("adoption thread state failed: {error}"))
+                })?;
+                let assignment: mcp_agent_mail_db::recovery_state::ThreadAssignmentRecord =
+                    serde_json::from_str(&raw).map_err(|error| {
+                        CliError::Other(format!("adoption thread identity failed: {error}"))
+                    })?;
+                if affected(&assignment.message_project) || affected(&assignment.sender.project) {
+                    return Err(refuse("source has retained logical thread history"));
+                }
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// Called inside the adoption transaction, before the first archive rename.
+#[allow(clippy::too_many_lines)]
+fn rekey_project_adoption_state(
+    conn: &mcp_agent_mail_db::DbConn,
+    tables: &std::collections::BTreeSet<String>,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+) -> CliResult<()> {
+    use sqlmodel_core::Value;
+    let ids = [Value::BigInt(target.id), Value::BigInt(source.id)];
+    let execute = |sql: &str, params: &[Value]| {
+        conn.execute_sync(sql, params)
+            .map(|_| ())
+            .map_err(|error| CliError::Other(format!("project adoption rekey failed: {error}")))
+    };
+    for table in [
+        "agents",
+        "messages",
+        "file_reservations",
+        "project_mailbox_deliveries",
+        "inbox_delivery_events",
+    ] {
+        if tables.contains(table) {
+            execute(
+                &format!("UPDATE {table} SET project_id = ? WHERE project_id = ?"),
+                &ids,
+            )?;
+        }
+    }
+    // Both endpoints must move together: the recovery trigger validates them
+    // against the already-moved agents and captures a complete new snapshot.
+    execute(
+        "UPDATE agent_links SET \
+         a_project_id = CASE WHEN a_project_id = ?2 THEN ?1 ELSE a_project_id END, \
+         b_project_id = CASE WHEN b_project_id = ?2 THEN ?1 ELSE b_project_id END \
+         WHERE a_project_id = ?2 OR b_project_id = ?2",
+        &ids,
+    )?;
+    if tables.contains("inbox_delivery_cursor_state") {
+        execute(
+            "INSERT INTO inbox_delivery_cursor_state(project_id, scope, scope_id, tail_seq, pruned_through_seq) \
+             SELECT ?1, scope, CASE WHEN scope = 'project' THEN ?1 ELSE scope_id END, tail_seq, pruned_through_seq \
+             FROM inbox_delivery_cursor_state WHERE project_id = ?2 \
+             ON CONFLICT(project_id, scope, scope_id) DO UPDATE SET \
+             tail_seq = MAX(inbox_delivery_cursor_state.tail_seq, excluded.tail_seq), \
+             pruned_through_seq = MAX(inbox_delivery_cursor_state.pruned_through_seq, excluded.pruned_through_seq)",
+            &ids,
+        )?;
+        execute(
+            "DELETE FROM inbox_delivery_cursor_state WHERE project_id = ?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
+    for (table, prefixes) in [
+        ("recovery_receipt_outbox", ["message_project", "project"]),
+        ("recovery_contact_outbox", ["from_project", "to_project"]),
+    ] {
+        if tables.contains(table) {
+            let [first, second] = prefixes;
+            execute(
+                &format!(
+                    "UPDATE {table} SET \
+                     {first}_id = CASE WHEN {first}_id = ?1 THEN ?2 ELSE {first}_id END, \
+                     {first}_slug = CASE WHEN {first}_id = ?1 THEN ?3 ELSE {first}_slug END, \
+                     {first}_human_key = CASE WHEN {first}_id = ?1 THEN ?4 ELSE {first}_human_key END, \
+                     {second}_id = CASE WHEN {second}_id = ?1 THEN ?2 ELSE {second}_id END, \
+                     {second}_slug = CASE WHEN {second}_id = ?1 THEN ?3 ELSE {second}_slug END, \
+                     {second}_human_key = CASE WHEN {second}_id = ?1 THEN ?4 ELSE {second}_human_key END \
+                     WHERE {first}_id = ?1 OR {second}_id = ?1"
+                ),
+                &[
+                    Value::BigInt(source.id),
+                    Value::BigInt(target.id),
+                    Value::Text(target.slug.clone()),
+                    Value::Text(target.human_key.clone()),
+                ],
+            )?;
+        }
+    }
+    if tables.contains("project_sibling_suggestions") {
+        execute(
+            "UPDATE project_sibling_suggestions SET \
+             project_a_id = MIN(CASE WHEN project_a_id = ?2 THEN ?1 ELSE project_a_id END, \
+                                CASE WHEN project_b_id = ?2 THEN ?1 ELSE project_b_id END), \
+             project_b_id = MAX(CASE WHEN project_a_id = ?2 THEN ?1 ELSE project_a_id END, \
+                                CASE WHEN project_b_id = ?2 THEN ?1 ELSE project_b_id END) \
+             WHERE project_a_id = ?2 OR project_b_id = ?2",
+            &ids,
+        )?;
+    }
+    execute(
+        "INSERT OR IGNORE INTO product_project_links(product_id, project_id, created_at) \
+         SELECT product_id, ?, created_at FROM product_project_links WHERE project_id = ?",
+        &ids,
+    )?;
+    execute(
+        "DELETE FROM product_project_links WHERE project_id = ?",
+        &[Value::BigInt(source.id)],
+    )?;
+    if tables.contains("recovery_product_outbox") {
+        // The link insertion trigger has already captured surviving live links.
+        // Move retained debt too, including snapshots whose product/link source
+        // rows were removed. Existing target links keep their creation identity.
+        // Insert under a new version before deleting the old key: a delayed
+        // acknowledgement of source debt must not erase its adopted snapshot.
+        execute(
+            "INSERT INTO recovery_product_outbox \
+             (product_id,product_uid,product_name,product_created_at, \
+              project_id,project_slug,project_human_key,link_created_at) \
+             SELECT s.product_id,s.product_uid,s.product_name,s.product_created_at,?2,?3,?4, \
+                    COALESCE((SELECT l.created_at FROM product_project_links l \
+                              WHERE l.product_id=s.product_id AND l.project_id=?2),s.link_created_at) \
+             FROM recovery_product_outbox s WHERE s.project_id=?1 AND NOT EXISTS(\
+                 SELECT 1 FROM recovery_product_outbox t \
+                 WHERE t.product_id=s.product_id AND t.project_id=?2)",
+            &[
+                Value::BigInt(source.id),
+                Value::BigInt(target.id),
+                Value::Text(target.slug.clone()),
+                Value::Text(target.human_key.clone()),
+            ],
+        )?;
+        execute(
+            "DELETE FROM recovery_product_outbox WHERE project_id=?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
+    for table in ["search_recipes", "query_history"] {
+        if tables.contains(table) {
+            execute(
+                &format!(
+                    "UPDATE {table} SET scope_id = ? WHERE scope_id = ? AND scope_mode IN ('project', 'product')"
+                ),
+                &ids,
+            )?;
+        }
+    }
+    if tables.contains("embeddings") {
+        // The source project row remains registered; its project document must
+        // not be mislabeled as the target project. Message/agent IDs stay stable.
+        execute(
+            "UPDATE embeddings SET project_id = ? WHERE project_id = ? AND doc_kind IN ('message', 'agent')",
+            &ids,
+        )?;
+    }
+    if tables.contains("idempotency_keys") {
+        // Unexpired opaque results were refused; expired results cannot be
+        // replayed and must not become active keys under a different identity.
+        execute(
+            "DELETE FROM idempotency_keys WHERE project_id = ?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type ProjectAdoptionTestHook = Box<dyn FnOnce() -> CliResult<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK: std::cell::RefCell<Option<ProjectAdoptionTestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK: std::cell::RefCell<Option<ProjectAdoptionTestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn replace_project_adoption_aliases(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    use std::io::Write;
+
+    ensure_real_file_target_path(path, "adoption aliases")?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::Other("adoption aliases have no parent".to_string()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    validate_real_file_target_path(path, "adoption aliases")?;
+    staged
+        .persist(path)
+        .map_err(|error| CliError::Io(error.error))?;
+    Ok(())
+}
+
+/// SQL is all-or-nothing. Completed archive renames are reversed on ordinary
+/// pre-commit failures; this is not a cross-filesystem crash-recovery protocol.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_project_adoption(
+    conn: &mcp_agent_mail_db::DbConn,
+    config: &Config,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+    moves: &[(PathBuf, PathBuf)],
+    aliases_path: &Path,
+    alias_doc: &serde_json::Value,
+) -> CliResult<Vec<String>> {
+    let alias_bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(alias_doc).map_err(|error| CliError::Other(format!(
+            "serialize adoption aliases failed: {error}"
+        )))?
+    )
+    .into_bytes();
+    let original_aliases = match std::fs::read(aliases_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    conn.execute_raw("BEGIN IMMEDIATE")
+        .map_err(|error| CliError::Other(format!("begin project adoption failed: {error}")))?;
+    let mut moved = Vec::new();
+    let mut aliases_written = false;
+    let attempt = (|| -> CliResult<()> {
+        // Recheck live scopes under the writer reservation. Cooperative CLI
+        // and runtime writers are also excluded by the outer mailbox locks.
+        let tables = preflight_project_adoption_state(conn, config, source, target)?;
+        rekey_project_adoption_state(conn, &tables, source, target)?;
+        for (from, to) in moves {
+            ensure_real_file_target_path(to, "adoption destination")?;
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(CliError::InvalidArgument(format!(
+                    "adoption destination appeared after preflight: {}",
+                    to.display()
+                )));
+            }
+            // Never turn an EXDEV failure into a lossy copy/delete operation.
+            mcp_agent_mail_db::pool::rename_noreplace_preserving_source(from, to)?;
+            moved.push((from.clone(), to.clone()));
+            #[cfg(test)]
+            if let Some(hook) = PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow_mut(Option::take)
+            {
+                hook()?;
+            }
+        }
+        replace_project_adoption_aliases(aliases_path, &alias_bytes)?;
+        aliases_written = true;
+        #[cfg(test)]
+        if let Some(hook) = PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow_mut(Option::take) {
+            hook()?;
+        }
+        conn.execute_raw("COMMIT")
+            .map_err(|error| CliError::Other(format!("commit project adoption failed: {error}")))?;
+        Ok(())
+    })();
+    if let Err(error) = attempt {
+        if let Err(rollback) = conn.execute_raw("ROLLBACK") {
+            // A failed COMMIT can have an uncertain outcome. Reversing files
+            // without confirming SQL rollback could undo a committed adoption.
+            return Err(CliError::Other(format!(
+                "{error}; adoption rollback could not be confirmed: {rollback}; archive state was preserved for inspection"
+            )));
+        }
+        let mut failures = Vec::new();
+        if aliases_written {
+            let restored = if let Some(bytes) = original_aliases.as_deref() {
+                replace_project_adoption_aliases(aliases_path, bytes)
+            } else {
+                std::fs::remove_file(aliases_path).map_err(CliError::Io)
+            };
+            if let Err(restore) = restored {
+                failures.push(format!("aliases: {restore}"));
+            }
+        }
+        for (from, to) in moved.iter().rev() {
+            if std::fs::symlink_metadata(from).is_ok() {
+                failures.push(format!(
+                    "refused to overwrite {} during rollback",
+                    from.display()
+                ));
+            } else if let Err(restore) =
+                mcp_agent_mail_db::pool::rename_noreplace_preserving_source(to, from)
+            {
+                failures.push(format!("{}: {restore}", from.display()));
+            }
+        }
+        return if failures.is_empty() {
+            Err(error)
+        } else {
+            Err(CliError::Other(format!(
+                "{error}; archive rollback incomplete: {}",
+                failures.join("; ")
+            )))
+        };
+    }
+    let mut changed_paths = std::collections::BTreeSet::new();
+    for path in moves
+        .iter()
+        .flat_map(|(from, to)| [from.as_path(), to.as_path()])
+        .chain(std::iter::once(aliases_path))
+    {
+        let relative = path.strip_prefix(&config.storage_root).map_err(|error| {
+            CliError::Other(format!("adoption Git path escaped archive: {error}"))
+        })?;
+        changed_paths.insert(relative.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(changed_paths.into_iter().collect())
 }
 
 enum GitCommitOutcome {
@@ -27927,14 +29185,65 @@ fn git_add_and_commit(
         return GitCommitOutcome::NothingToCommit;
     }
 
+    // A moved archive file may never have been tracked. Git refuses an absent
+    // pathspec in that case, but tracked source paths must still stage deletions.
+    let mut missing_paths = std::collections::BTreeSet::new();
+    for path in rel_paths {
+        if matches!(std::fs::symlink_metadata(repo_root.join(path)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            missing_paths.insert(path.as_str());
+        }
+    }
+    let mut tracked_missing_paths = std::collections::BTreeSet::new();
+    if !missing_paths.is_empty() {
+        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root)
+            .arg("ls-files")
+            .arg("-z")
+            .arg("--");
+        for path in &missing_paths {
+            cmd = cmd.arg(*path);
+        }
+        let output = match cmd.run() {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                return GitCommitOutcome::Failed(format!(
+                    "git tracked-path lookup failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) => {
+                return GitCommitOutcome::Failed(format!(
+                    "git tracked-path lookup failed: {error}"
+                ));
+            }
+        };
+        for path in output.stdout.split(|byte| *byte == 0) {
+            if !path.is_empty() {
+                tracked_missing_paths.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+    let paths_to_stage: Vec<_> = rel_paths
+        .iter()
+        .filter(|path| {
+            !missing_paths.contains(path.as_str()) || tracked_missing_paths.contains(*path)
+        })
+        .collect();
+    if paths_to_stage.is_empty() {
+        return GitCommitOutcome::NothingToCommit;
+    }
+
     // br-8ujfs.4.1 (D1): route the `add` + `commit` pair through
     // GitCmd so per-repo flock serializes against concurrent writers.
     // Both calls share the same lock acquisition because they run
     // back-to-back in the same thread (ReentrancyGuard would panic if
     // we nested, but we acquire+release between calls).
     let add_output = {
-        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root).arg("add");
-        for p in rel_paths {
+        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root)
+            .arg("add")
+            .arg("--all")
+            .arg("--");
+        for p in paths_to_stage {
             cmd = cmd.arg(p);
         }
         match cmd.run() {
@@ -28052,8 +29361,21 @@ fn handle_project_discovery_init(project_path: &Path, product: Option<String>) -
 }
 
 fn load_project_alias_doc_for_update(path: &Path) -> CliResult<serde_json::Value> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
+    if let Some(parent) = path.parent() {
+        validate_adoption_directory(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({}));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(CliError::InvalidArgument(format!(
+                "{} must be a regular aliases file",
+                path.display()
+            )));
+        }
     }
 
     let text = std::fs::read_to_string(path)
@@ -28063,6 +29385,18 @@ fn load_project_alias_doc_for_update(path: &Path) -> CliResult<serde_json::Value
     if !doc.is_object() {
         return Err(CliError::Other(format!(
             "{} must contain a JSON object",
+            path.display()
+        )));
+    }
+    if doc.get("former_slugs").is_some_and(|value| {
+        value.as_array().is_none_or(|values| {
+            values
+                .iter()
+                .any(|value| value.as_str().is_none_or(str::is_empty))
+        })
+    }) {
+        return Err(CliError::InvalidArgument(format!(
+            "{} former_slugs must be an array of nonempty strings",
             path.display()
         )));
     }
@@ -28084,6 +29418,17 @@ fn handle_projects_adopt_with_conn(
     if source_project.id == target_project.id {
         ftui_runtime::ftui_println!("Source and target refer to the same project; nothing to do.");
         return Ok(());
+    }
+
+    for project in [&source_project, &target_project] {
+        let mut components = Path::new(&project.slug).components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(CliError::InvalidArgument(
+                "project adoption requires single-component archive slugs".to_string(),
+            ));
+        }
     }
 
     let source_common = git_common_dir(Path::new(&source_project.human_key));
@@ -28122,7 +29467,7 @@ fn handle_projects_adopt_with_conn(
         target_archive.display()
     );
     ftui_runtime::ftui_println!(
-        "- Re-key DB rows: source project_id -> target project_id (agents/messages/file_reservations)"
+        "- Re-key DB rows: source project_id -> target project_id (identities, mail, delivery cursors, contacts, products, search scopes)"
     );
     ftui_runtime::ftui_println!(
         "- Write aliases.json under target project archive with former_slugs"
@@ -28179,13 +29524,6 @@ fn handle_projects_adopt_with_conn(
         )));
     }
 
-    // Safety contract: adoption is dry-run by default; --apply is required to mutate.
-    let effective_dry_run = !apply;
-    if effective_dry_run {
-        ftui_runtime::ftui_println!("- Plan status: executable; rerun with --apply to perform it");
-        return Ok(());
-    }
-
     let aliases_path = target_archive.join("aliases.json");
     let mut alias_doc = load_project_alias_doc_for_update(&aliases_path)?;
     let mut former_slugs: std::collections::BTreeSet<String> = alias_doc
@@ -28204,67 +29542,22 @@ fn handle_projects_adopt_with_conn(
             .map(serde_json::Value::String)
             .collect(),
     );
-
-    std::fs::create_dir_all(&source_archive)?;
-    std::fs::create_dir_all(&target_archive)?;
-
-    let mut changed_paths =
-        move_archive_files(&source_archive, &target_archive, &config.storage_root)?;
-
-    conn.execute_sync(
-        "UPDATE agents SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey agents failed: {e}")))?;
-    conn.execute_sync(
-        "UPDATE messages SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey messages failed: {e}")))?;
-    conn.execute_sync(
-        "UPDATE file_reservations SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey file_reservations failed: {e}")))?;
-
-    conn.execute_sync(
-        "INSERT OR IGNORE INTO product_project_links (product_id, project_id, created_at) \
-         SELECT product_id, ?, created_at FROM product_project_links WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey product links failed: {e}")))?;
-    conn.execute_sync(
-        "DELETE FROM product_project_links WHERE project_id = ?",
-        &[sqlmodel_core::Value::BigInt(source_project.id)],
-    )
-    .map_err(|e| CliError::Other(format!("cleanup source product links failed: {e}")))?;
-    std::fs::write(
+    let moves = plan_project_adoption_files(&source_archive, &target_archive, &source_project)?;
+    preflight_project_adoption_state(conn, config, &source_project, &target_project)?;
+    // Dry-run performs the same scope, collision and archive checks as apply.
+    if !apply {
+        ftui_runtime::ftui_println!("- Plan status: executable; rerun with --apply to perform it");
+        return Ok(());
+    }
+    let changed_paths = apply_project_adoption(
+        conn,
+        config,
+        &source_project,
+        &target_project,
+        &moves,
         &aliases_path,
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&alias_doc)
-                .map_err(|e| CliError::Other(format!("serialize aliases.json failed: {e}")))?
-        ),
+        &alias_doc,
     )?;
-    let aliases_rel = aliases_path
-        .strip_prefix(&config.storage_root)
-        .ok()
-        .unwrap_or(&aliases_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    changed_paths.push(aliases_rel);
 
     let commit_message = format!(
         "adopt: move {} into {}",
@@ -28341,6 +29634,7 @@ fn handle_projects_adopt(
         database_url,
         Some(&config.storage_root),
         "projects adopt dry-run",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn().as_franken().ok_or_else(|| {
         CliError::Other(
@@ -29782,6 +31076,15 @@ fn doctor_open_staged_family_copy_canonical(
 ) -> CliResult<DoctorCanonicalDiagnosticOpen> {
     let staged = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(db_path)
         .map_err(|error| match error {
+            // A family that kept changing under a live writer is busy, not
+            // unavailable: report it as an ordinary staging failure so the
+            // selector falls through to the guarded logical snapshot.
+            error if mcp_agent_mail_db::pool::is_health_probe_contention(&error) => {
+                CliError::Other(format!(
+                    "{operation} staged family copy of {} failed: {error}",
+                    db_path.display()
+                ))
+            }
             mcp_agent_mail_db::sqlmodel_core::Error::Io(error) => CliError::Io(error),
             error => CliError::Other(format!(
                 "{operation} staged family copy of {} failed: {error}",
@@ -30119,6 +31422,53 @@ fn doctor_orphaned_message_recipients(
         recipients.push(doctor_orphaned_message_recipient_from_row(&row)?);
     }
     Ok(recipients)
+}
+
+/// Exact rows listed per table by the `recovery_orphans` doctor finding.
+const DOCTOR_RECOVERY_ORPHAN_ROWS_PER_TABLE: usize = 20;
+
+fn doctor_recovery_orphans_check(
+    orphans: &mcp_agent_mail_db::recovery_state::RecoveryOrphans,
+) -> serde_json::Value {
+    let totals = orphans
+        .totals
+        .iter()
+        .map(|(table, count)| format!("{table}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = orphans
+        .rows
+        .iter()
+        .map(|row| format!("{} {} (missing {})", row.table, row.key, row.missing))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let listed = u64::try_from(orphans.rows.len()).unwrap_or(u64::MAX);
+    let more = orphans.total().saturating_sub(listed);
+    let more = if more == 0 {
+        String::new()
+    } else {
+        format!("; {more} more not listed")
+    };
+    serde_json::json!({
+        "check": "recovery_orphans",
+        "status": "warn",
+        "detail": format!(
+            "{} row(s) name an agent, product or project that no longer exists ({totals}). \
+             They stay in the database and nothing was changed, but the recovery checkpoint \
+             leaves them out, so do not rely on an archive-only rebuild to restore them: \
+             {rows}{more}",
+            orphans.total()
+        ),
+        "rows": orphans
+            .rows
+            .iter()
+            .map(|row| serde_json::json!({
+                "table": row.table,
+                "key": row.key,
+                "missing": row.missing,
+            }))
+            .collect::<Vec<_>>(),
+    })
 }
 
 fn doctor_orphaned_message_recipients_canonical(
@@ -34334,6 +35684,8 @@ fn is_reconstruct_promotion_refusal(err: &CliError) -> bool {
     let text = err.to_string();
     text.contains("reconstruction succeeded but final database promotion failed")
         || text.contains("would lose stable coordination keys")
+        || text.contains("reconstruction refused; original database is untouched")
+        || text.contains("automatic archive reconstruction refused")
 }
 
 fn doctor_archive_inventory_suffix(archive: &DoctorArchiveInventory) -> String {
@@ -36964,6 +38316,27 @@ fn handle_doctor_check_with_target(
                     "detail": format!("Foreign-key integrity probe failed: {err}"),
                 })),
             }
+        }
+    }
+
+    // Recovery orphans: rows the archive recovery checkpoint cannot hold
+    // because an identity they name is gone. Startup keeps them, so name the
+    // exact rows here. Emitted only when there is something to report.
+    if database_probe_blocker.is_none() && !db_file_sanity_failed {
+        match open_db_for_doctor_check_read_only_with_context(database_url).and_then(|opened| {
+            mcp_agent_mail_db::recovery_state::recovery_orphan_rows(
+                &opened.conn,
+                DOCTOR_RECOVERY_ORPHAN_ROWS_PER_TABLE,
+            )
+            .map_err(|e| CliError::Other(format!("recovery orphan query failed: {e}")))
+        }) {
+            Ok(orphans) if orphans.total() == 0 => {}
+            Ok(orphans) => checks.push(doctor_recovery_orphans_check(&orphans)),
+            Err(err) => checks.push(serde_json::json!({
+                "check": "recovery_orphans",
+                "status": "warn",
+                "detail": format!("Could not list recovery orphans: {err}"),
+            })),
         }
     }
 
@@ -39619,7 +40992,6 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
                             database_url,
                             storage_root,
                             &backup_dir,
-                            None,
                             false,
                             true,
                             DoctorRepairOptions::default(),
@@ -39890,6 +41262,7 @@ fn handle_mail(action: MailCommand) -> CliResult<()> {
                 &cfg.database_url,
                 Some(&config.storage_root),
                 "mail count",
+                CanonicalReadRequirement::ArchiveFallback,
             )?;
             handle_mail_count_sync(
                 opened.conn(),
@@ -39904,6 +41277,7 @@ fn handle_mail(action: MailCommand) -> CliResult<()> {
                 &cfg.database_url,
                 Some(&config.storage_root),
                 "mail status",
+                CanonicalReadRequirement::ArchiveFallback,
             )?;
             handle_mail_status_sync(opened.conn(), action)
         }
@@ -41719,6 +43093,11 @@ fn build_server_register_agent_arguments(
         ("project_key".to_string(), serde_json::json!(project_key)),
         ("program".to_string(), serde_json::json!(program)),
         ("model".to_string(), serde_json::json!(model)),
+        // The CLI saves this privately before applying its output policy.
+        (
+            "return_registration_token".to_string(),
+            serde_json::json!(true),
+        ),
         (
             "attachments_policy".to_string(),
             serde_json::json!(attachments_policy),
@@ -41745,6 +43124,10 @@ fn build_server_create_agent_identity_arguments(
         ("project_key".to_string(), serde_json::json!(project_key)),
         ("program".to_string(), serde_json::json!(program)),
         ("model".to_string(), serde_json::json!(model)),
+        (
+            "return_registration_token".to_string(),
+            serde_json::json!(true),
+        ),
         (
             "attachments_policy".to_string(),
             serde_json::json!(attachments_policy),
@@ -42104,6 +43487,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             name,
             task,
             attachments_policy,
+            show_token,
             format,
             json,
         } => {
@@ -42140,8 +43524,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                         &server_config,
                         &project_key,
                         &payload,
-                    );
-                    render_agent_payload(&payload, fmt);
+                    )?;
+                    render_agent_registration_payload(payload, fmt, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -42191,6 +43575,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -42199,8 +43584,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
-            render_agent_payload(&payload, fmt);
+            )?;
+            render_agent_registration_payload(payload, fmt, show_token);
             Ok(())
         }
 
@@ -42211,6 +43596,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             name_hint,
             task,
             attachments_policy,
+            show_token,
             format,
             json,
         } => {
@@ -42246,8 +43632,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                         &server_config,
                         &project_key,
                         &payload,
-                    );
-                    render_agent_payload(&payload, fmt);
+                    )?;
+                    render_agent_registration_payload(payload, fmt, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -42306,9 +43692,46 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
-            render_agent_payload(&payload, fmt);
+            )?;
+            render_agent_registration_payload(payload, fmt, show_token);
             Ok(())
+        }
+
+        AgentsCommand::RotateToken {
+            project_key,
+            agent,
+            sender_token_file,
+            show_token,
+            format,
+            json,
+        } => {
+            handle_agent_token_change(
+                &server_config,
+                &project_key,
+                &agent,
+                sender_token_file.as_deref(),
+                AgentTokenChange::Rotate { show_token },
+                output::CliOutputFormat::resolve(format, json),
+            )
+            .await
+        }
+
+        AgentsCommand::RevokeToken {
+            project_key,
+            agent,
+            sender_token_file,
+            format,
+            json,
+        } => {
+            handle_agent_token_change(
+                &server_config,
+                &project_key,
+                &agent,
+                sender_token_file.as_deref(),
+                AgentTokenChange::Revoke,
+                output::CliOutputFormat::resolve(format, json),
+            )
+            .await
         }
 
         AgentsCommand::List {
@@ -42610,6 +44033,192 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             json,
         } => handle_agents_reap(stale_days, project_key.as_deref(), dry_run, format, json).await,
     }
+}
+
+#[derive(Clone, Copy)]
+enum AgentTokenChange {
+    Rotate { show_token: bool },
+    Revoke,
+}
+
+impl AgentTokenChange {
+    const fn tool_name(self) -> &'static str {
+        match self {
+            Self::Rotate { .. } => "rotate_agent_token",
+            Self::Revoke => "revoke_agent_token",
+        }
+    }
+
+    const fn command_name(self) -> &'static str {
+        match self {
+            Self::Rotate { .. } => "agents rotate-token",
+            Self::Revoke => "agents revoke-token",
+        }
+    }
+}
+
+async fn call_agent_token_tool(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    registration_token: &str,
+    change: AgentTokenChange,
+) -> CliResult<serde_json::Value> {
+    let tool_name = change.tool_name();
+    let server_url = local_server_url(config)?;
+    let bearer = local_server_bearer_token(config);
+    let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
+    let mut arguments = serde_json::json!({
+        "project_key": project_key,
+        "agent_name": agent_name,
+        "registration_token": registration_token,
+    });
+    if matches!(change, AgentTokenChange::Rotate { .. }) {
+        // Obtain the replacement for private storage; output is separately opt-in.
+        arguments["return_registration_token"] = serde_json::Value::Bool(true);
+    }
+    match try_call_server_tool(&server_url, bearer.as_deref(), tool_name, arguments).await {
+        ServerToolCall::Success(result) => {
+            return coerce_tool_result_json_or_error(tool_name, result);
+        }
+        ServerToolCall::Unavailable(message) => {
+            reject_local_fallback_if_mailbox_owned(
+                change.command_name(),
+                &server_url,
+                &message,
+                &database_url,
+                &config.storage_root,
+            )?;
+        }
+        ServerToolCall::Rejected(message) => {
+            return Err(CliError::Other(format!(
+                "{tool_name} via server failed: {message}"
+            )));
+        }
+    }
+
+    let _mailbox_mutation_locks =
+        acquire_cli_mailbox_mutation_locks(&database_url, Some(&config.storage_root))?;
+    if !read_verb_mailbox_is_initialized(&database_url) {
+        return Err(CliError::InvalidArgument(format!(
+            "{} requires an existing, initialized mailbox",
+            change.command_name()
+        )));
+    }
+    let cx = asupersync::Cx::current().ok_or_else(|| {
+        CliError::Other(format!(
+            "{} requires an active async context",
+            change.command_name()
+        ))
+    })?;
+    let ctx = McpContext::new(cx, 1);
+    let result = match change {
+        AgentTokenChange::Rotate { .. } => {
+            mcp_agent_mail_tools::identity::rotate_agent_token(
+                &ctx,
+                project_key.to_string(),
+                agent_name.to_string(),
+                registration_token.to_string(),
+                Some(true),
+            )
+            .await
+        }
+        AgentTokenChange::Revoke => {
+            mcp_agent_mail_tools::identity::revoke_agent_token(
+                &ctx,
+                project_key.to_string(),
+                agent_name.to_string(),
+                registration_token.to_string(),
+            )
+            .await
+        }
+    }
+    .map_err(mcp_error_to_cli_error)?;
+    parse_tool_json_payload(tool_name, &result)
+}
+
+async fn handle_agent_token_change(
+    config: &Config,
+    project_key: &str,
+    agent_name: &str,
+    token_file: Option<&Path>,
+    change: AgentTokenChange,
+    format: output::CliOutputFormat,
+) -> CliResult<()> {
+    let project_key = project_key.trim();
+    let agent_name = agent_name.trim();
+    if project_key.is_empty() || agent_name.is_empty() {
+        return Err(CliError::InvalidArgument(
+            "--project and --agent cannot be empty".into(),
+        ));
+    }
+    let token = resolve_sender_token(config, project_key, agent_name, None, token_file)?
+        .ok_or_else(|| CliError::InvalidArgument(format!(
+            "{} requires the current sender token. Use --sender-token-file, {AGENT_MAIL_SENDER_TOKEN_ENV}, or the credential saved by agents register. If the token was lost or revoked, re-register the agent to issue a replacement.",
+            change.command_name()
+        )))?;
+    let mut payload =
+        call_agent_token_tool(config, project_key, agent_name, &token, change).await?;
+    let canonical_name = payload
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| CliError::Other(
+            "The credential change completed, but the response omitted its agent name. Private identity state was not updated; re-register the agent to recover.".into()
+        ))?
+        .to_string();
+    let rotating = matches!(change, AgentTokenChange::Rotate { .. });
+    let expected_status = if rotating { "rotated" } else { "revoked" };
+    if !canonical_name.eq_ignore_ascii_case(agent_name)
+        || payload
+            .get("token_status")
+            .and_then(serde_json::Value::as_str)
+            != Some(expected_status)
+        || payload
+            .get("registration_token_returned")
+            .and_then(serde_json::Value::as_bool)
+            != Some(rotating)
+    {
+        return Err(CliError::Other(
+            "The credential response did not match the requested identity and operation. Private identity state was not changed. Inspect the agent's state before retrying; no token was printed.".into(),
+        ));
+    }
+    let (replacement, status, show_token) = match change {
+        AgentTokenChange::Rotate { show_token } => {
+            let replacement = payload
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str)
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| CliError::Other(
+                    "Token rotation completed, but the response omitted the replacement credential. Re-register the agent to recover; no token was printed.".into()
+                ))?;
+            (replacement, "rotated", show_token)
+        }
+        AgentTokenChange::Revoke => ("", "revoked", false),
+    };
+    write_sender_identity_token_record(config, project_key, &canonical_name, replacement)
+        .map_err(|error| CliError::Other(format!(
+            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Fix the identity-state path and re-register if a new token is needed. No token was printed."
+        )))?;
+    if !show_token && let Some(fields) = payload.as_object_mut() {
+        fields.remove("registration_token");
+        fields.insert(
+            "registration_token_returned".into(),
+            serde_json::Value::Bool(false),
+        );
+    }
+    output::emit_output(&payload, format, || {
+        output::success(&format!("Sender token {status} for agent {canonical_name}"));
+        output::kv("Project", project_key);
+        if show_token
+            && let Some(replacement) = payload
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str)
+        {
+            output::kv("Registration Token", replacement);
+        }
+    });
+    Ok(())
 }
 
 /// Change one operator-owned metadata flag without refreshing agent activity,
@@ -43134,6 +44743,44 @@ fn agent_payload_i64(payload: &serde_json::Value, key: &str) -> i64 {
         .unwrap_or_default()
 }
 
+/// Run after saving private sender state and before selecting any output
+/// format. A macro wraps the registration in an agent object (GH#396).
+fn redact_registration_token(payload: &mut serde_json::Value) {
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("registration_token");
+        if let Some(serde_json::Value::Object(agent)) = object.get_mut("agent") {
+            agent.remove("registration_token");
+            agent.insert("registration_token_returned".into(), false.into());
+        } else {
+            object.insert("registration_token_returned".into(), false.into());
+        }
+    }
+}
+
+fn print_registration_token(agent: &serde_json::Value) {
+    if let Some(token) = agent
+        .get("registration_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        output::kv("Registration Token", token);
+    }
+}
+
+fn render_agent_registration_payload(
+    mut payload: serde_json::Value,
+    format: output::CliOutputFormat,
+    show_token: bool,
+) {
+    if !show_token {
+        redact_registration_token(&mut payload);
+    }
+    render_agent_payload(&payload, format);
+    if show_token && format == output::CliOutputFormat::Table {
+        print_registration_token(&payload);
+    }
+}
+
 fn render_agent_payload(payload: &serde_json::Value, format: output::CliOutputFormat) {
     output::emit_output(payload, format, || {
         output::success(&format!("Agent: {}", agent_payload_string(payload, "name")));
@@ -43191,20 +44838,27 @@ fn json_path_array_len(payload: &serde_json::Value, path: &[&str]) -> usize {
 }
 
 fn render_macro_start_session_payload(
-    payload: &serde_json::Value,
+    mut payload: serde_json::Value,
     format: output::CliOutputFormat,
     program: &str,
     model: &str,
+    show_token: bool,
 ) {
-    output::emit_output(payload, format, || {
+    if !show_token {
+        redact_registration_token(&mut payload);
+    }
+    output::emit_output(&payload, format, || {
         output::success(&format!(
             "Session started for project: {}",
-            json_path_string(payload, &["project", "slug"])
+            json_path_string(&payload, &["project", "slug"])
         ));
-        output::kv("Agent", json_path_string(payload, &["agent", "name"]));
+        output::kv("Agent", json_path_string(&payload, &["agent", "name"]));
+        if show_token {
+            print_registration_token(&payload["agent"]);
+        }
         output::kv("Program", program);
         output::kv("Model", model);
-        let reservation_count = json_path_array_len(payload, &["file_reservations", "granted"]);
+        let reservation_count = json_path_array_len(&payload, &["file_reservations", "granted"]);
         if reservation_count > 0 {
             output::kv(
                 "Reservations",
@@ -43213,21 +44867,28 @@ fn render_macro_start_session_payload(
         }
         output::kv(
             "Inbox",
-            &format!("{} message(s)", json_path_array_len(payload, &["inbox"])),
+            &format!("{} message(s)", json_path_array_len(&payload, &["inbox"])),
         );
     });
 }
 
 fn render_macro_prepare_thread_payload(
-    payload: &serde_json::Value,
+    mut payload: serde_json::Value,
     format: output::CliOutputFormat,
+    show_token: bool,
 ) {
-    output::emit_output(payload, format, || {
+    if !show_token {
+        redact_registration_token(&mut payload);
+    }
+    output::emit_output(&payload, format, || {
         output::success(&format!(
             "Thread prepared: {}",
-            json_path_string(payload, &["thread", "thread_id"])
+            json_path_string(&payload, &["thread", "thread_id"])
         ));
-        output::kv("Agent", json_path_string(payload, &["agent", "name"]));
+        output::kv("Agent", json_path_string(&payload, &["agent", "name"]));
+        if show_token {
+            print_registration_token(&payload["agent"]);
+        }
         output::kv("Messages", &payload["thread"]["total_messages"].to_string());
         if let Some(participants) = payload
             .pointer("/thread/summary/participants")
@@ -43256,7 +44917,7 @@ fn render_macro_prepare_thread_payload(
         }
         output::kv(
             "Inbox",
-            &format!("{} message(s)", json_path_array_len(payload, &["inbox"])),
+            &format!("{} message(s)", json_path_array_len(&payload, &["inbox"])),
         );
     });
 }
@@ -43341,6 +45002,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             reserve_paths,
             reserve_reason,
             reserve_ttl,
+            show_token,
             inbox_limit,
             format,
             json,
@@ -43387,8 +45049,8 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                         &server_config,
                         &human_key,
                         &payload,
-                    );
-                    render_macro_start_session_payload(&payload, fmt, &program, &model);
+                    )?;
+                    render_macro_start_session_payload(payload, fmt, &program, &model, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -43433,12 +45095,13 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
             let payload = parse_tool_json_payload("macro_start_session", &result)?;
-            persist_sender_identity_token_from_agent_payload(&server_config, &human_key, &payload);
-            render_macro_start_session_payload(&payload, fmt, &program, &model);
+            persist_sender_identity_token_from_agent_payload(&server_config, &human_key, &payload)?;
+            render_macro_start_session_payload(payload, fmt, &program, &model, show_token);
             Ok(())
         }
 
@@ -43454,6 +45117,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             examples,
             no_examples,
             inbox_bodies,
+            show_token,
             inbox_limit,
             format,
             json,
@@ -43507,8 +45171,8 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     &server_config,
                     &project_key,
                     &payload,
-                );
-                render_macro_prepare_thread_payload(&payload, fmt);
+                )?;
+                render_macro_prepare_thread_payload(payload, fmt, show_token);
                 return Ok(());
             }
             if should_register {
@@ -43538,6 +45202,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     CliError::InvalidArgument("inbox limit exceeds supported range".into())
                 })?),
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -43546,8 +45211,8 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 &server_config,
                 &project_key,
                 &payload,
-            );
-            render_macro_prepare_thread_payload(&payload, fmt);
+            )?;
+            render_macro_prepare_thread_payload(payload, fmt, show_token);
             Ok(())
         }
 
@@ -43732,8 +45397,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 // This offline command exits immediately after rendering. Drain
                 // its queued welcome archive before the process ends, while the
                 // mailbox mutation locks still protect this operation.
-                mcp_agent_mail_storage::wbq_shutdown();
-                mcp_agent_mail_storage::flush_async_commits();
+                shutdown_cli_archive_writes();
             }
             output::emit_output(&payload, fmt, || {
                 output::success(&format!("Contact handshake: {from} → {to}"));
@@ -43935,7 +45599,7 @@ fn server_message_payload_to_cli_json(payload: serde_json::Value) -> Option<serd
         .and_then(|v| v.as_array())
         .and_then(|items| items.first())
         .and_then(|item| item.get("payload"))?;
-    Some(serde_json::json!({
+    let mut bridged = serde_json::json!({
         "id": delivery_payload.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
         "subject": delivery_payload.get("subject").and_then(|v| v.as_str()).unwrap_or_default(),
         "body_md": delivery_payload.get("body_md").and_then(|v| v.as_str()).unwrap_or_default(),
@@ -43945,7 +45609,17 @@ fn server_message_payload_to_cli_json(payload: serde_json::Value) -> Option<serd
         "created_ts": delivery_payload.get("created_ts").and_then(|v| v.as_str()).unwrap_or_default(),
         "from": delivery_payload.get("from").and_then(|v| v.as_str()).unwrap_or_default(),
         "to": delivery_payload.get("to").cloned().unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
-    }))
+    });
+    // Whether the saved or supplied credential authenticated the sender is
+    // part of the send contract, in full and redacted receipts alike (GH#396).
+    // Carry the tool's verdict through; never infer one it did not report.
+    if let Some(verified) = payload
+        .get("verified_sender")
+        .and_then(serde_json::Value::as_bool)
+    {
+        bridged["verified_sender"] = verified.into();
+    }
+    Some(bridged)
 }
 
 fn format_iso_timestamp(iso: &str) -> String {
@@ -44028,7 +45702,7 @@ mod mail_server_cli_bridge_tests {
         pending_send_discard_receipt_path, pending_send_failure_from_error,
         pending_send_is_consumed, pending_send_queued_age_seconds, pending_send_receipt_path,
         persist_sender_identity_token, persist_sender_identity_token_from_agent_payload,
-        post_jsonrpc_request_blocking_http, product_inbox_row_to_json,
+        post_jsonrpc_request_blocking_http, product_inbox_row_to_json, redact_registration_token,
         reject_local_fallback_with_ownership_probe, reject_local_registration_when_gate,
         resolve_mailbox_activity_sqlite_path, resolve_pending_send_discard_actor,
         resolve_sender_token, server_inbox_payload_to_cli_json, server_message_payload_to_cli_json,
@@ -44602,8 +46276,8 @@ mod mail_server_cli_bridge_tests {
     fn persist_and_load_sender_identity_round_trip_is_scoped_to_pair() {
         let td = tempfile::tempdir().unwrap();
         let config = config_with_storage_root(td.path());
-        persist_sender_identity_token(&config, "/proj-a", "Agent1", "tok-a");
-        persist_sender_identity_token(&config, "/proj-b", "Agent2", "tok-b");
+        persist_sender_identity_token(&config, "/proj-a", "Agent1", "tok-a").unwrap();
+        persist_sender_identity_token(&config, "/proj-b", "Agent2", "tok-b").unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/proj-a", "Agent1").as_deref(),
             Some("tok-a")
@@ -44618,7 +46292,7 @@ mod mail_server_cli_bridge_tests {
             None
         );
         // Empty token is never persisted.
-        persist_sender_identity_token(&config, "/proj-c", "Agent3", "");
+        persist_sender_identity_token(&config, "/proj-c", "Agent3", "").unwrap();
         assert_eq!(
             load_sender_identity_token(&config, "/proj-c", "Agent3"),
             None
@@ -44635,7 +46309,7 @@ mod mail_server_cli_bridge_tests {
         let slug = mcp_agent_mail_core::resolve_project_identity(&path_key).slug;
 
         // `am macros start-session --project /abs/...` persists the token...
-        persist_sender_identity_token(&config, &path_key, "BlueLake", "tok-path");
+        persist_sender_identity_token(&config, &path_key, "BlueLake", "tok-path").unwrap();
         // ...and `am mail send --project <slug> --from bluelake` reuses it.
         assert_eq!(
             load_sender_identity_token(&config, &slug, "bluelake").as_deref(),
@@ -44657,25 +46331,34 @@ mod mail_server_cli_bridge_tests {
         let td = tempfile::tempdir().unwrap();
         let config = config_with_storage_root(td.path());
         // Flat agent object (register_agent shape).
-        let flat = serde_json::json!({ "name": "FlatAgent", "registration_token": "flat-tok" });
-        persist_sender_identity_token_from_agent_payload(&config, "/flat", &flat);
+        let mut flat = serde_json::json!({ "name": "FlatAgent", "registration_token": "flat-tok" });
+        persist_sender_identity_token_from_agent_payload(&config, "/flat", &flat).unwrap();
+        redact_registration_token(&mut flat);
+        assert!(flat.get("registration_token").is_none());
+        assert_eq!(flat["registration_token_returned"], false);
         assert_eq!(
             load_sender_identity_token(&config, "/flat", "FlatAgent").as_deref(),
             Some("flat-tok")
         );
         // Nested under `agent` (macro_start_session shape).
-        let nested = serde_json::json!({
+        let mut nested = serde_json::json!({
             "agent": { "name": "NestedAgent", "registration_token": "nested-tok" },
+            "registration_token": "unexpected-top-level-token",
             "project": { "slug": "x" }
         });
-        persist_sender_identity_token_from_agent_payload(&config, "/nested", &nested);
+        persist_sender_identity_token_from_agent_payload(&config, "/nested", &nested).unwrap();
+        redact_registration_token(&mut nested);
+        assert!(nested.get("registration_token").is_none());
+        assert!(nested["agent"].get("registration_token").is_none());
+        assert_eq!(nested["agent"]["registration_token_returned"], false);
+        assert_eq!(nested["project"]["slug"], "x");
         assert_eq!(
             load_sender_identity_token(&config, "/nested", "NestedAgent").as_deref(),
             Some("nested-tok")
         );
         // Payload without a token persists nothing.
         let no_tok = serde_json::json!({ "name": "NoTok" });
-        persist_sender_identity_token_from_agent_payload(&config, "/notok", &no_tok);
+        persist_sender_identity_token_from_agent_payload(&config, "/notok", &no_tok).unwrap();
         assert_eq!(load_sender_identity_token(&config, "/notok", "NoTok"), None);
     }
 
@@ -45613,6 +47296,26 @@ mod mail_server_cli_bridge_tests {
                 .and_then(|v| v.as_str()),
             Some("GreenStone")
         );
+        assert!(
+            bridged.get("verified_sender").is_none(),
+            "a verdict the tool did not report must not be invented"
+        );
+    }
+
+    #[test]
+    fn server_message_payload_bridge_reports_the_sender_verification_verdict() {
+        // GH#396: a full (non-redacted) send or reply receipt must still say
+        // whether the saved or supplied credential authenticated the sender.
+        for verified in [true, false] {
+            let payload = serde_json::json!({
+                "deliveries": [{ "payload": { "id": 7, "from": "BlueLake", "to": ["BlueLake"] } }],
+                "count": 1,
+                "verified_sender": verified,
+            });
+            let bridged = server_message_payload_to_cli_json(payload).expect("bridge result");
+            assert_eq!(bridged["id"], 7);
+            assert_eq!(bridged["verified_sender"], verified);
+        }
     }
 
     #[test]
@@ -46137,14 +47840,21 @@ fn build_systemd_exec_start(
 }
 
 fn systemd_environment_line(key: &str, value: &str) -> String {
-    let assignment = format!("{key}={value}");
+    // Environment= expands systemd specifiers, but does not expand shell
+    // variables. Keep percent signs literal and never emit a physical newline.
+    let assignment = format!("{key}={}", value.replace('%', "%%"));
     if assignment
         .chars()
-        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\\'))
+        .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
     {
         format!(
             "Environment=\"{}\"",
-            assignment.replace('\\', "\\\\").replace('"', "\\\"")
+            assignment
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+                .replace('\t', "\\t")
         )
     } else {
         format!("Environment={assignment}")
@@ -46248,7 +47958,7 @@ fn build_systemd_unit_content(
     http_host: &str,
     http_port: u16,
     http_path: &str,
-    http_bearer_token: Option<&str>,
+    http_bearer_token_file: Option<&Path>,
 ) -> String {
     // StartLimit* + longer RestartSec: if WorkingDirectory is missing or the
     // binary is broken, systemd would otherwise hammer the journal in a tight
@@ -46264,8 +47974,11 @@ fn build_systemd_unit_content(
         systemd_environment_line("HTTP_PORT", &http_port.to_string()),
         systemd_environment_line("HTTP_PATH", http_path),
     ];
-    if let Some(token) = http_bearer_token.filter(|token| !token.is_empty()) {
-        env_lines.push(systemd_environment_line("HTTP_BEARER_TOKEN", token));
+    if let Some(path) = http_bearer_token_file {
+        env_lines.push(systemd_environment_line(
+            "HTTP_BEARER_TOKEN_FILE",
+            &path.display().to_string(),
+        ));
     }
     let env_lines = env_lines.join("\n");
 
@@ -46331,6 +48044,35 @@ fn setup_endpoint_from(
     )
 }
 
+/// Persist the chosen service credential before publishing manager metadata.
+/// Managers only receive this path: the server reads the raw token itself, so
+/// systemctl/launchctl inspection never exposes it. Reinstall also migrates a
+/// legacy inline credential when no newer configured token is available.
+fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Option<PathBuf>> {
+    if no_auth {
+        return Ok(None);
+    }
+    let token = match config.http_bearer_token.as_ref() {
+        Some(token) => Some(token.clone()),
+        None => managed_service_bearer_token()?,
+    };
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    if token.trim().is_empty() || token.contains(['\n', '\r', '\0']) {
+        return Err(CliError::Other(
+            "service bearer token must be nonempty and contain no newlines or NUL bytes"
+                .to_string(),
+        ));
+    }
+
+    let path = canonical_setup_config_env_path()?.with_file_name("service-token");
+    setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.clone())).map_err(
+        |error| CliError::Other(format!("cannot persist service bearer token: {error}")),
+    )?;
+    Ok(Some(path))
+}
+
 fn service_install_systemd(
     am_bin: &Path,
     host: Option<String>,
@@ -46375,6 +48117,8 @@ fn service_install_systemd(
     // launch can open the DB file without surprise.
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
+    ensure_real_file_target_path(&unit_path, "systemd unit")?;
+    let token_file = prepare_service_token_file(&config, no_auth)?;
     let unit_content = build_systemd_unit_content(
         &exec_args,
         &abs_storage_root,
@@ -46384,13 +48128,17 @@ fn service_install_systemd(
         listen_host,
         listen_port,
         &config.http_path,
-        (!no_auth)
-            .then_some(config.http_bearer_token.as_deref())
-            .flatten(),
+        token_file.as_deref(),
     );
 
-    ensure_real_file_target_path(&unit_path, "systemd unit")?;
-    std::fs::write(&unit_path, &unit_content)?;
+    setup::transform_config_atomic(
+        &unit_path,
+        0o600,
+        false,
+        false,
+        |_| Ok(unit_content.clone()),
+    )
+    .map_err(|error| CliError::Other(format!("cannot write systemd unit: {error}")))?;
     ftui_runtime::ftui_println!("Wrote {}", unit_path.display());
 
     // Reload, enable, and RESTART. On a re-install (which is exactly how
@@ -46423,7 +48171,7 @@ fn build_launchd_plist_content(
     http_host: &str,
     http_port: u16,
     http_path: &str,
-    http_bearer_token: Option<&str>,
+    http_bearer_token_file: Option<&Path>,
 ) -> String {
     // ThrottleInterval=30 mirrors the systemd unit's RestartSec=30 so a
     // crash-looping process doesn't hammer the logs on both macOS and Linux
@@ -46431,6 +48179,10 @@ fn build_launchd_plist_content(
     // genuinely misconfigured WorkingDirectory / binary would flood
     // ~/Library/Logs/agent-mail/ with thousands of entries per minute
     // before the operator noticed.
+    //
+    // ProcessType=Interactive: without it launchd holds the job at priority 20.
+    // On a Mac busy with builds that measured about 1% of one core, and startup
+    // took over half an hour with every client locked out.
     let mut env_entries = vec![
         launchd_env_entry("RUST_LOG", "info"),
         launchd_env_entry("HOME", home),
@@ -46440,8 +48192,11 @@ fn build_launchd_plist_content(
         launchd_env_entry("HTTP_PORT", &http_port.to_string()),
         launchd_env_entry("HTTP_PATH", http_path),
     ];
-    if let Some(token) = http_bearer_token.filter(|token| !token.is_empty()) {
-        env_entries.push(launchd_env_entry("HTTP_BEARER_TOKEN", token));
+    if let Some(path) = http_bearer_token_file {
+        env_entries.push(launchd_env_entry(
+            "HTTP_BEARER_TOKEN_FILE",
+            &path.display().to_string(),
+        ));
     }
     let env_xml = env_entries.join("\n");
 
@@ -46468,6 +48223,8 @@ fn build_launchd_plist_content(
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>SoftResourceLimits</key>
     <dict>
         <key>NumberOfFiles</key>
@@ -46530,6 +48287,8 @@ fn service_install_launchd(
     })?;
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
+    ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
+    let token_file = prepare_service_token_file(&config, no_auth)?;
     let plist_content = build_launchd_plist_content(
         &args_xml,
         &log_dir,
@@ -46540,12 +48299,14 @@ fn service_install_launchd(
         listen_host,
         listen_port,
         &config.http_path,
-        (!no_auth)
-            .then_some(config.http_bearer_token.as_deref())
-            .flatten(),
+        token_file.as_deref(),
     );
 
-    ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
+    setup::transform_config_atomic(&plist_path, 0o600, false, false, |_| {
+        Ok(plist_content.clone())
+    })
+    .map_err(|error| CliError::Other(format!("cannot write LaunchAgent plist: {error}")))?;
+    ftui_runtime::ftui_println!("Wrote {}", plist_path.display());
 
     // Stop existing job first (ignore errors — may not be loaded).
     let _ = run_cmd(
@@ -46556,9 +48317,6 @@ fn service_install_launchd(
             &plist_path.display().to_string(),
         ],
     );
-
-    std::fs::write(&plist_path, &plist_content)?;
-    ftui_runtime::ftui_println!("Wrote {}", plist_path.display());
 
     run_cmd(
         "launchctl",
@@ -48841,7 +50599,7 @@ mod tests {
             "127.0.0.1",
             8765,
             "/mcp/",
-            Some("secret-token"),
+            Some(Path::new("/home/user/.config/mcp-agent-mail/service-token")),
         );
         assert!(
             unit.contains("WorkingDirectory=/home/user/projects/myapp"),
@@ -48868,9 +50626,12 @@ mod tests {
             "unit must preserve configured HTTP path"
         );
         assert!(
-            unit.contains("Environment=HTTP_BEARER_TOKEN=secret-token"),
-            "unit must preserve configured bearer token"
+            unit.contains(
+                "Environment=HTTP_BEARER_TOKEN_FILE=/home/user/.config/mcp-agent-mail/service-token"
+            ),
+            "unit must reference the private credential file"
         );
+        assert!(!unit.contains("HTTP_BEARER_TOKEN="));
     }
 
     #[test]
@@ -48881,7 +50642,9 @@ Environment=HTTP_HOST=127.0.0.1
 Environment=HTTP_BEARER_TOKEN=secret-token
 "#;
         assert_eq!(
-            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN").as_deref(),
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
             Some("secret-token")
         );
     }
@@ -48893,9 +50656,60 @@ Environment=HTTP_BEARER_TOKEN=secret-token
 Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
 "#;
         assert_eq!(
-            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN").as_deref(),
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
             Some("tok&en with spaces")
         );
+    }
+
+    #[test]
+    fn parse_systemd_environment_value_honors_later_assignments_and_resets() {
+        let unit = "Environment=HTTP_BEARER_TOKEN=stale\n\
+                    Environment=HTTP_BEARER_TOKEN=active\n";
+        assert_eq!(
+            parse_systemd_environment_value(unit, "HTTP_BEARER_TOKEN")
+                .unwrap()
+                .as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            parse_systemd_environment_value(&format!("{unit}Environment=\n"), "HTTP_BEARER_TOKEN")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_bearer_token_follows_private_file_and_rejects_missing_authority() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("token % with \"quotes\" and \\slashes");
+        let token = "token with # $ % & < > ' \" and \\slashes";
+        setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.to_string()))
+            .expect("write private token");
+        let reference = systemd_environment_line("HTTP_BEARER_TOKEN_FILE", path.to_str().unwrap());
+        let unit = format!("[Service]\n{reference}\nEnvironment=HTTP_BEARER_TOKEN=stale-inline\n");
+        assert_eq!(
+            systemd_bearer_token_from_unit(&unit).unwrap().as_deref(),
+            Some(token)
+        );
+        assert!(!reference.contains(token));
+        assert!(
+            reference.contains("%%"),
+            "percent specifiers must be escaped"
+        );
+
+        for invalid_path in ["", "/nonexistent/agent-mail-gh405-token"] {
+            let invalid = format!(
+                "{}\nEnvironment=HTTP_BEARER_TOKEN=stale-inline\n",
+                systemd_environment_line("HTTP_BEARER_TOKEN_FILE", invalid_path)
+            );
+            assert!(systemd_bearer_token_from_unit(&invalid).is_err());
+        }
+        let malformed = "Environment=\"HTTP_BEARER_TOKEN_FILE=/tmp/bad\\q\"\n\
+                         Environment=HTTP_BEARER_TOKEN=stale-inline\n";
+        assert!(systemd_bearer_token_from_unit(malformed).is_err());
     }
 
     #[test]
@@ -48949,7 +50763,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/?x=<y>",
-            Some("tok&en with spaces"),
+            Some(Path::new("/home/user name/100%/service-token")),
         );
         assert!(
             unit.contains("Environment=\"HOME=/home/user name\""),
@@ -48962,9 +50776,12 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "unit must quote DATABASE_URL with spaces: {unit}"
         );
         assert!(
-            unit.contains("Environment=\"HTTP_BEARER_TOKEN=tok&en with spaces\""),
-            "unit must quote HTTP_BEARER_TOKEN with spaces: {unit}"
+            unit.contains(
+                "Environment=\"HTTP_BEARER_TOKEN_FILE=/home/user name/100%%/service-token\""
+            ),
+            "unit must quote the credential path and escape percent specifiers: {unit}"
         );
+        assert!(!unit.contains("HTTP_BEARER_TOKEN="));
     }
 
     #[test]
@@ -49036,7 +50853,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/",
-            Some("secret-token"),
+            Some(Path::new("/Users/dev/.config/mcp-agent-mail/service-token")),
         );
         assert!(
             plist.contains("<key>WorkingDirectory</key>"),
@@ -49079,9 +50896,12 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "plist must preserve configured HTTP path"
         );
         assert!(
-            plist.contains("<key>HTTP_BEARER_TOKEN</key>\n        <string>secret-token</string>"),
-            "plist must preserve configured bearer token"
+            plist.contains(
+                "<key>HTTP_BEARER_TOKEN_FILE</key>\n        <string>/Users/dev/.config/mcp-agent-mail/service-token</string>"
+            ),
+            "plist must reference the private credential file"
         );
+        assert!(!plist.contains("<key>HTTP_BEARER_TOKEN</key>"));
     }
 
     #[test]
@@ -49110,6 +50930,10 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "plist must set ThrottleInterval=30 as an adjacent key/value pair: {plist}"
         );
         assert!(
+            plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "plist must opt out of launchd's throttled default tier: {plist}"
+        );
+        assert!(
             !plist.contains("HTTP_BEARER_TOKEN"),
             "plist must omit HTTP_BEARER_TOKEN when auth is disabled or no token is configured"
         );
@@ -49127,7 +50951,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "127.0.0.1",
             8765,
             "/mcp/?x=<y>",
-            Some("tok&en"),
+            Some(Path::new("/Users/dev/config & <private>/service-token")),
         );
         assert!(
             plist.contains("<string>/Users/dev/home &lt;dir&gt;</string>"),
@@ -49144,9 +50968,11 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             "plist must XML-escape HTTP_PATH: {plist}"
         );
         assert!(
-            plist.contains("<string>tok&amp;en</string>"),
-            "plist must XML-escape HTTP_BEARER_TOKEN: {plist}"
+            plist
+                .contains("<string>/Users/dev/config &amp; &lt;private&gt;/service-token</string>"),
+            "plist must XML-escape the credential path: {plist}"
         );
+        assert!(!plist.contains("<key>HTTP_BEARER_TOKEN</key>"));
     }
 
     #[cfg(unix)]
@@ -50756,6 +52582,24 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    fn inbox_events_timeout_preserves_the_default_and_rejects_invalid_deadlines() {
+        let cli = Cli::try_parse_from(["am", "inbox-events"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::InboxEvents {
+                timeout_seconds: 3,
+                ..
+            })
+        ));
+        for invalid in ["0", "-1", "1.5", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["am", "inbox-events", "--timeout-seconds", invalid]).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn inbox_events_response_requires_body_free_page_shape() {
         let page = parse_inbox_events_page(serde_json::json!({
             "events": [{
@@ -50825,6 +52669,276 @@ http_headers = { Authorization = "Bearer secret" }
                 tail_cursor: 12
             })
         ));
+    }
+
+    fn inbox_events_test_page() -> serde_json::Value {
+        serde_json::json!({
+            "events": [{
+                "cursor": 7, "message_id": 123, "kind": "to",
+                "delivered_ts": "2026-08-12T00:00:00Z", "subject": "deploy",
+                "from": "RedHarbor", "importance": "normal", "ack_required": false
+            }],
+            "next_cursor": 7, "has_more": false,
+            "oldest_available_cursor": 7, "tail_cursor": 9
+        })
+    }
+
+    fn inbox_events_test_rpc(config: &Config) -> CheckInboxRpcConfig {
+        resolve_check_inbox_rpc_config_reader(
+            |_| None,
+            "/tmp/inbox-events",
+            "BlueLake",
+            &config.http_host,
+            config.http_port,
+            &config.http_path,
+            config.http_bearer_token.clone(),
+        )
+    }
+
+    fn inbox_events_test_read(
+        rpc: &CheckInboxRpcConfig,
+        local_config: Option<&Config>,
+        after: Option<i64>,
+    ) -> Result<InboxEventsPage, InboxEventsReadError> {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(fetch_inbox_events_via_jsonrpc_with_fallback(
+                rpc,
+                local_config,
+                after,
+                2,
+                false,
+            ))
+    }
+
+    #[test]
+    fn inbox_events_page_rejects_lost_or_reordered_continuations() {
+        let page = parse_inbox_events_page(inbox_events_test_page()).unwrap();
+        validate_inbox_events_page(&page, Some(4), 2, false).unwrap();
+        // Retention may advance over a hole after the last returned event.
+        let mut retained = page.clone();
+        retained.next_cursor = 8;
+        retained.oldest_available_cursor = Some(i64::MIN);
+        validate_inbox_events_page(&retained, Some(4), 2, false).unwrap();
+        for mutation in [
+            "past_tail",
+            "before_event",
+            "before_request",
+            "repeat",
+            "missing_id",
+            "missing_ack",
+            "invalid_date",
+            "unprocessed_body",
+            "empty_more",
+            "position_events",
+        ] {
+            let mut value = inbox_events_test_page();
+            match mutation {
+                "past_tail" => value["next_cursor"] = 10.into(),
+                "before_event" => value["next_cursor"] = 6.into(),
+                "before_request" => value["next_cursor"] = 3.into(),
+                "repeat" => {
+                    value["events"] = serde_json::json!([value["events"][0], value["events"][0]])
+                }
+                "missing_id" => value["events"][0]["message_id"] = serde_json::Value::Null,
+                "missing_ack" => value["events"][0]["ack_required"] = serde_json::Value::Null,
+                "invalid_date" => value["events"][0]["delivered_ts"] = "tomorrow".into(),
+                "unprocessed_body" => value["events"][0]["body"] = "private content".into(),
+                "empty_more" => {
+                    value["events"] = serde_json::json!([]);
+                    value["has_more"] = true.into();
+                }
+                "position_events" => {}
+                _ => unreachable!(),
+            }
+            let page = parse_inbox_events_page(value).unwrap();
+            assert!(
+                validate_inbox_events_page(&page, Some(4), 2, mutation == "position_events")
+                    .is_err(),
+                "{mutation}"
+            );
+        }
+        let tail = InboxEventsPage {
+            events: Vec::new(),
+            next_cursor: 9,
+            has_more: false,
+            oldest_available_cursor: Some(7),
+            tail_cursor: 9,
+        };
+        validate_inbox_events_page(&tail, None, 2, true).unwrap();
+    }
+
+    #[test]
+    fn inbox_events_pins_local_authority_and_preserves_cursor_rejections() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        use serde_json::json;
+
+        for scenario in [
+            "page",
+            "expired",
+            "ahead",
+            "tool_expired",
+            "tool_ahead",
+            "tool_wrong_cursor",
+            "malformed",
+            "changed",
+            "wrong_mailbox",
+        ] {
+            let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.set_nonblocking(true).unwrap();
+            let (result, requests) = with_test_server(
+                |config| {
+                    let mailbox = mailbox_payload(config);
+                    let mut wrong = mailbox.clone();
+                    wrong["storage_root"] = "/different-mailbox".into();
+                    let mut replies = vec![
+                        TestReply::Raw(200, json!({"jsonrpc":"2.0", "result":{}})),
+                        TestReply::Resource(if scenario == "wrong_mailbox" {
+                            wrong.clone()
+                        } else {
+                            mailbox.clone()
+                        }),
+                    ];
+                    if scenario == "wrong_mailbox" {
+                        return replies;
+                    }
+                    replies.push(match scenario {
+                        "expired" | "ahead" => TestReply::Raw(200, json!({
+                            "jsonrpc":"2.0", "error": {"code":-32000, "message":"cursor refused",
+                                "data":{"error":{"type":if scenario == "expired" {"CURSOR_EXPIRED"} else {"CURSOR_AHEAD"},
+                                    "message":"cursor refused", "data":{"after":4, "oldest_available_cursor":7, "tail_cursor":2}}}}
+                        })),
+                        "tool_expired" | "tool_ahead" | "tool_wrong_cursor" => {
+                            let expired = scenario == "tool_expired";
+                            let after = if scenario == "tool_wrong_cursor" { 5 } else { 4 };
+                            let error = json!({"error": {
+                                "type": if expired { "CURSOR_EXPIRED" } else { "CURSOR_AHEAD" },
+                                "message": "cursor refused",
+                                "recoverable": !expired,
+                                "data": {"after": after, "oldest_available_cursor": 7, "tail_cursor": 2}
+                            }});
+                            TestReply::Raw(200, json!({"jsonrpc": "2.0", "result": {
+                                "content": [{"type": "text", "text": error.to_string()}],
+                                "isError": true
+                            }}))
+                        }
+                        "malformed" => { let mut page = inbox_events_test_page(); page["next_cursor"] = 3.into(); TestReply::Tool(page) }
+                        _ => TestReply::Tool(inbox_events_test_page()),
+                    });
+                    if scenario == "tool_wrong_cursor" {
+                        return replies;
+                    }
+                    replies.push(TestReply::Resource(if scenario == "changed" {
+                        wrong
+                    } else {
+                        mailbox
+                    }));
+                    replies
+                },
+                |config| {
+                    let mut rpc = inbox_events_test_rpc(config);
+                    rpc.server_urls
+                        .push(format!("http://{}/mcp/", unused.local_addr().unwrap()));
+                    inbox_events_test_read(&rpc, Some(config), Some(4))
+                },
+            );
+            assert_eq!(
+                unused.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(requests[0]["method"], "ping");
+            assert_eq!(
+                requests.len(),
+                match scenario {
+                    "wrong_mailbox" => 2,
+                    "tool_wrong_cursor" => 3,
+                    _ => 4,
+                }
+            );
+            match scenario {
+                "page" => assert_eq!(result.unwrap().next_cursor, 7),
+                "expired" | "tool_expired" => assert!(matches!(
+                    result,
+                    Err(InboxEventsReadError::CursorExpired {
+                        after: 4,
+                        oldest_available_cursor: 7
+                    })
+                )),
+                "ahead" | "tool_ahead" => assert!(matches!(
+                    result,
+                    Err(InboxEventsReadError::CursorAhead {
+                        after: 4,
+                        tail_cursor: 2
+                    })
+                )),
+                _ => assert!(
+                    matches!(result, Err(InboxEventsReadError::Other(_))),
+                    "{scenario}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_events_never_downgrades_http_or_protocol_failures() {
+        use crate::reservation_read::tests::{TestReply, with_test_server};
+        use serde_json::json;
+        for status in [200, 401, 403, 429, 500] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    vec![TestReply::Raw(
+                        status,
+                        json!({"jsonrpc":"2.0", "error":{"code":-32000,"message":"rejected"}}),
+                    )]
+                },
+                |config| {
+                    let rpc = inbox_events_test_rpc(config);
+                    inbox_events_test_read(&rpc, Some(config), Some(4))
+                },
+            );
+            assert_eq!(requests.len(), 1);
+            assert!(
+                matches!(result, Err(InboxEventsReadError::Other(_))),
+                "HTTP {status}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inbox_events_offline_fallback_requires_connection_refusal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            http_host: "127.0.0.1".into(),
+            http_port: listener.local_addr().unwrap().port(),
+            ..Config::default()
+        };
+        let mut rpc = inbox_events_test_rpc(&config);
+        rpc.timeout_seconds = 1;
+        std::thread::scope(|scope| {
+            let (done, stop) = std::sync::mpsc::channel();
+            let listener_ref = &listener;
+            let peer = scope.spawn(move || {
+                let (_connection, _) = listener_ref.accept().unwrap();
+                stop.recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap();
+            });
+            let result = inbox_events_test_read(&rpc, Some(&config), None);
+            done.send(()).unwrap();
+            peer.join().unwrap();
+            assert!(
+                matches!(result, Err(InboxEventsReadError::Other(_))),
+                "a connected but stalled listener is not offline: {result:?}"
+            );
+        });
+        drop(listener);
+        let result = inbox_events_test_read(&rpc, Some(&config), None);
+        assert!(matches!(result, Err(InboxEventsReadError::Unavailable(_))));
+        let result = inbox_events_test_read(&rpc, None, None);
+        assert!(
+            matches!(result, Err(InboxEventsReadError::Other(_))),
+            "HTTP-only reads never authorize local fallback"
+        );
     }
 
     #[test]
@@ -51235,6 +53349,78 @@ http_headers = { Authorization = "Bearer secret" }
         );
     }
 
+    #[test]
+    fn mark_all_read_negotiates_routes_before_sending_exactly_one_batch() {
+        use crate::reservation_read::tests::{TestReply, with_test_server};
+        use serde_json::json;
+
+        for (reply, expected_error) in [
+            (
+                TestReply::Tool(json!({"marked_count": 2, "more": true})),
+                None,
+            ),
+            (TestReply::Raw(500, json!({})), Some("outcome unconfirmed")),
+            (
+                TestReply::Tool(json!({"marked_count": "2"})),
+                Some("invalid bulk-read result"),
+            ),
+            (
+                TestReply::Raw(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0", "result": {"isError": true, "content": [{"text":"actor refused"}]}
+                    }),
+                ),
+                Some("actor refused"),
+            ),
+        ] {
+            // Another candidate listens but must never receive a connection,
+            // even if the selected daemon's mutation response was lost.
+            let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.set_nonblocking(true).unwrap();
+            let (result, requests) = with_test_server(
+                |_| {
+                    vec![
+                        TestReply::Raw(404, json!({})),
+                        TestReply::Raw(200, json!({"jsonrpc":"2.0", "result":{}})),
+                        reply,
+                    ]
+                },
+                |config| {
+                    let mut rpc = resolve_check_inbox_rpc_config_reader(
+                        |_| None,
+                        "/tmp/p",
+                        "BlueLake",
+                        &config.http_host,
+                        config.http_port,
+                        "/api/",
+                        config.http_bearer_token.clone(),
+                    );
+                    rpc.server_urls
+                        .push(format!("http://{}/mcp/", unused.local_addr().unwrap()));
+                    rpc.timeout_seconds = 1;
+                    asupersync::runtime::RuntimeBuilder::current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(mark_all_read_via_jsonrpc(&rpc, Some(30), 2))
+                },
+            );
+            assert_eq!(requests[0]["method"], "ping");
+            assert_eq!(requests[1]["method"], "ping");
+            assert_eq!(requests[2]["params"]["name"], "mark_all_read");
+            assert_eq!(requests[2]["params"]["arguments"]["limit"], 2);
+            assert_eq!(
+                unused.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            if let Some(expected) = expected_error {
+                assert!(result.unwrap_err().to_string().contains(expected));
+            } else {
+                assert_eq!(result.unwrap()["marked_count"], 2);
+            }
+        }
+    }
+
     /// GH#273 agreement test (the GH#269 lesson applied to the new verb): the
     /// daemon path and the direct-SQLite path must mark the same rows. Two
     /// projects are seeded with identical inboxes; the direct path runs
@@ -51253,6 +53439,9 @@ http_headers = { Authorization = "Bearer secret" }
         let db_path = dir.path().join("mark-all-read-agreement.sqlite3");
         let pool_cfg = mcp_agent_mail_db::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            // Not the process STORAGE_ROOT: a shared root holding another
+            // test's recovery evidence refuses this fresh database (#404).
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -51986,6 +54175,414 @@ http_headers = { Authorization = "Bearer secret" }
             sqlite_message_count(&db_path),
             0,
             "check_inbox_direct should not mutate the live sqlite index"
+        );
+    }
+
+    #[test]
+    fn receipt_filtered_cli_reads_refuse_archive_only_fallback_but_keep_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("missing-mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Retained history",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "Archive cannot establish whether this message was already handled.",
+        );
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                let error = check_inbox_direct(&CheckInboxDirectConfig {
+                    project_key: "ahead-project".to_string(),
+                    agent_name: "Alice".to_string(),
+                    limit: 10,
+                })
+                .expect_err("archive-only history cannot prove unread status");
+                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+
+                for action in [
+                    AcksCommand::Pending {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        limit: 10,
+                    },
+                    AcksCommand::Remind {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        min_age_minutes: 0,
+                        limit: 10,
+                    },
+                    AcksCommand::Overdue {
+                        project: "ahead-project".to_string(),
+                        agent: "Alice".to_string(),
+                        ttl_minutes: 0,
+                        limit: 10,
+                    },
+                ] {
+                    let error = handle_acks(action)
+                        .expect_err("archive-only history cannot prove pending acknowledgements");
+                    assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                }
+
+                let error = handle_list_acks("ahead-project", "Alice", 10)
+                    .expect_err("archive-only history cannot prove acknowledgement status");
+                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+
+                let history = fetch_mail_inbox_direct_with_database_url(
+                    &db_url,
+                    "ahead-project",
+                    "Alice",
+                    false,
+                    None,
+                    10,
+                    true,
+                )
+                .expect("ordinary history remains available");
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0]["subject"], "Retained history");
+                assert_eq!(
+                    history[0]["body_md"],
+                    "Archive cannot establish whether this message was already handled.\n"
+                );
+                assert!(!db_path.exists(), "reads must not promote a fresh mailbox");
+            },
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inbox_events_direct_refuses_archive_cursors_without_publishing_a_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Retained delivery",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "History survives independently of delivery cursor identity.",
+        );
+        let cursor_path = storage_root.join("recovery-state/delivery-cursor.json");
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                for checkpoint_present in [false, true] {
+                    if checkpoint_present {
+                        // A complete receipt checkpoint and issued ceiling
+                        // still cannot identify the lost delivery ledger.
+                        let evidence = dir.path().join("offline-evidence");
+                        std::fs::create_dir_all(&evidence).unwrap();
+                        let source_path = evidence.join("original.sqlite3");
+                        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root)
+                            .unwrap();
+                        let source = mcp_agent_mail_db::CanonicalDbConn::open_file(
+                            source_path.to_str().unwrap(),
+                        )
+                        .unwrap();
+                        mcp_agent_mail_db::recovery_state::ensure_checkpoint(
+                            &source,
+                            &storage_root,
+                        )
+                        .unwrap();
+                        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(
+                            &storage_root,
+                            70_000,
+                        )
+                        .unwrap();
+                        drop(source);
+                    }
+                    let cursor_before = std::fs::read(&cursor_path).ok();
+                    let mailbox_before = std::fs::read(&db_path).ok();
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
+                    // Cover a successful page, position-now, and the expired
+                    // and ahead branches that also publish restart cursors.
+                    for (after, position_now) in [
+                        (None, false),
+                        (None, true),
+                        (Some(0), false),
+                        (Some(i64::MAX), false),
+                    ] {
+                        let error = inbox_events_direct(&InboxEventsDirectConfig {
+                            project_key: "ahead-project".to_string(),
+                            agent_name: "Alice".to_string(),
+                            after,
+                            limit: 10,
+                            position_now,
+                        })
+                        .expect_err("a temporary archive ledger cannot issue durable cursors");
+                        let InboxEventsReadError::Other(error) = error else {
+                            panic!(
+                                "archive fallback exposed synthetic restart coordinates: {error:?}"
+                            );
+                        };
+                        let detail = error.to_string();
+                        assert!(detail.contains("RECOVERY_STATE_UNAVAILABLE"), "{detail}");
+                        assert!(detail.contains("durable delivery cursors"), "{detail}");
+                        assert_eq!(
+                            CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+                            0,
+                            "cursor rejection must precede archive materialization: \
+                             checkpoint={checkpoint_present}, after={after:?}, now={position_now}"
+                        );
+                        assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
+                        assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
+                    }
+                    let history = fetch_mail_inbox_direct_with_database_url(
+                        &db_url,
+                        "ahead-project",
+                        "Alice",
+                        false,
+                        None,
+                        10,
+                        true,
+                    )
+                    .expect("archive history remains readable without issuing a cursor");
+                    assert_eq!(history.len(), 1);
+                    assert_eq!(history[0]["subject"], "Retained delivery");
+                    assert!(
+                        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                        "the ordinary-history control must materialize the real archive"
+                    );
+                    assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
+                    assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
+                }
+            },
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inbox_events_direct_refuses_archive_ahead_even_with_complete_live_salvage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0001.md",
+            1,
+            "Alice",
+            "Live delivery",
+            "normal",
+            "2026-03-22T00:00:00Z",
+            "This delivery already belongs to the live ledger.",
+        );
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&source, &storage_root).unwrap();
+        drop(source);
+        let cursor_path = storage_root.join("recovery-state/delivery-cursor.json");
+        let cursor_before = std::fs::read(&cursor_path).unwrap();
+        write_archive_mailbox_message(
+            &message_dir,
+            "msg-0002.md",
+            2,
+            "Alice",
+            "Archive-only delivery",
+            "normal",
+            "2026-03-22T00:00:01Z",
+            "Its temporary replay sequence has not been committed to the live mailbox.",
+        );
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
+                let opened = open_db_sync_mail_inbox_with_database_url_and_path(&db_url).unwrap();
+                assert!(opened.read_db.source.uses_archive_snapshot());
+                opened
+                    .require_receipt_state()
+                    .expect("complete live salvage preserves receipt state");
+                drop(opened);
+                assert!(
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                    "the receipt-salvage control must materialize the real archive"
+                );
+
+                CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
+                for (after, position_now) in [
+                    (None, false),
+                    (None, true),
+                    (Some(0), false),
+                    (Some(i64::MAX), false),
+                ] {
+                    let error = inbox_events_direct(&InboxEventsDirectConfig {
+                        project_key: "ahead-project".to_string(),
+                        agent_name: "Alice".to_string(),
+                        after,
+                        limit: 10,
+                        position_now,
+                    })
+                    .expect_err("receipt salvage does not authorize replayed delivery cursors");
+                    let InboxEventsReadError::Other(error) = error else {
+                        panic!("expected unavailable delivery state, got {error:?}");
+                    };
+                    assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                    assert_eq!(
+                        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+                        0,
+                        "cursor rejection must precede archive materialization: \
+                         after={after:?}, now={position_now}"
+                    );
+                    assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
+                    assert_eq!(sqlite_message_count(&db_path), 1);
+                }
+
+                let history = fetch_mail_inbox_direct_with_database_url(
+                    &db_url,
+                    "ahead-project",
+                    "Alice",
+                    false,
+                    None,
+                    10,
+                    true,
+                )
+                .expect("ordinary history must retain the archive-only delivery");
+                assert_eq!(history.len(), 2);
+                assert!(
+                    history
+                        .iter()
+                        .any(|message| message["subject"] == "Live delivery")
+                );
+                assert!(
+                    history
+                        .iter()
+                        .any(|message| message["subject"] == "Archive-only delivery")
+                );
+                assert!(
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                    "the ordinary-history control must materialize the real archive"
+                );
+                assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
+                assert_eq!(sqlite_message_count(&db_path), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn inbox_events_direct_preserves_live_cursor_pagination_and_private_copies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mailbox.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let storage_root = dir.path().join("storage-root");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        for id in 1..=2 {
+            write_archive_mailbox_message(
+                &message_dir,
+                &format!("msg-{id:04}.md"),
+                id,
+                "Alice",
+                &format!("Delivery {id}"),
+                "normal",
+                "2026-03-22T00:00:00Z",
+                "A committed live delivery.",
+            );
+        }
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", db_url.as_str()),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+            ],
+            || {
+                let mut config = InboxEventsDirectConfig {
+                    project_key: "ahead-project".to_string(),
+                    agent_name: "Alice".to_string(),
+                    after: None,
+                    limit: 1,
+                    position_now: false,
+                };
+                let first = inbox_events_direct(&config).expect("read first live delivery");
+                assert_eq!(first.events.len(), 1);
+                assert!(first.has_more);
+                config.after = Some(first.next_cursor);
+                let second = inbox_events_direct(&config).expect("resume the same live ledger");
+                assert_eq!(second.events.len(), 1);
+                assert!(!second.has_more);
+                assert_eq!(second.tail_cursor, first.tail_cursor);
+                assert_eq!(second.next_cursor, first.tail_cursor);
+                assert_ne!(
+                    first.events[0]["message_id"],
+                    second.events[0]["message_id"]
+                );
+                config.after = Some(second.next_cursor);
+                let empty = inbox_events_direct(&config).expect("poll the current live tail");
+                assert!(empty.events.is_empty());
+                assert_eq!(empty.next_cursor, first.tail_cursor);
+                config.after = None;
+                config.position_now = true;
+                let now = inbox_events_direct(&config).expect("position at the durable live tail");
+                assert!(now.events.is_empty());
+                assert_eq!(now.next_cursor, first.tail_cursor);
+                let ceiling: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(storage_root.join("recovery-state/delivery-cursor.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(ceiling["issued_through"], first.tail_cursor);
+
+                // Exact private copies retain the source ledger. They must
+                // remain eligible even when the live family needs staging.
+                for snapshot in [
+                    CanonicalSnapshotSource::live_full_sqlite_snapshot(
+                        db_path.clone(),
+                        &db_path,
+                        "inbox-events cursor regression",
+                    )
+                    .unwrap(),
+                    CanonicalSnapshotSource::staged_family_copy(
+                        db_path.clone(),
+                        "inbox-events cursor regression",
+                    )
+                    .unwrap(),
+                ] {
+                    snapshot.require_delivery_cursor_state().unwrap();
+                    let copy = mcp_agent_mail_db::CanonicalDbConn::open_file(
+                        snapshot.actual_path().to_str().unwrap(),
+                    )
+                    .unwrap();
+                    let project = crate::context::resolve_project(&copy, "ahead-project").unwrap();
+                    let agent_id =
+                        resolve_agent_id_for_inbox_check(&copy, project.id, "Alice").unwrap();
+                    let page = mcp_agent_mail_db::sync::inbox_delivery_events_from_conn(
+                        &copy,
+                        project.id,
+                        agent_id,
+                        Some(first.next_cursor),
+                        1,
+                    )
+                    .unwrap();
+                    assert_eq!(page.tail_cursor, first.tail_cursor);
+                    assert_eq!(page.events.len(), 1);
+                    assert_eq!(page.events[0].seq, second.next_cursor);
+                }
+            },
         );
     }
 
@@ -56928,7 +59525,7 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
-    fn doctor_salvage_artifact_candidates_skip_sqlite_sidecars() {
+    fn doctor_salvage_artifact_candidates_skip_sidecars_and_unpromoted_rebuilds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("storage.sqlite3");
         std::fs::write(&db_path, b"live").expect("write db");
@@ -56941,10 +59538,14 @@ http_headers = { Authorization = "Bearer secret" }
             .path()
             .join("storage.sqlite3.reconstruct-20260324_120001_000.sqlite3");
         let reconstruct_shm = sqlite_sidecar_path(&reconstruct, "-shm");
+        let refused = dir
+            .path()
+            .join("storage.sqlite3.reconstruct-failed-20260324_120002_000.sqlite3");
         std::fs::write(&quarantined, b"quarantined").expect("write quarantined");
         std::fs::write(&quarantined_wal, b"wal").expect("write wal sidecar");
         std::fs::write(&reconstruct, b"reconstruct").expect("write reconstruct");
         std::fs::write(&reconstruct_shm, b"shm").expect("write shm sidecar");
+        std::fs::write(&refused, b"refused candidate").expect("write refused rebuild");
 
         let paths: Vec<PathBuf> = doctor_salvage_artifact_candidates(&db_path)
             .into_iter()
@@ -56952,7 +59553,8 @@ http_headers = { Authorization = "Bearer secret" }
             .collect();
 
         assert!(paths.contains(&quarantined));
-        assert!(paths.contains(&reconstruct));
+        assert!(!paths.contains(&reconstruct));
+        assert!(!paths.contains(&refused));
         assert!(!paths.contains(&quarantined_wal));
         assert!(!paths.contains(&reconstruct_shm));
     }
@@ -59981,6 +62583,7 @@ http_headers = { Authorization = "Bearer secret" }
                     &storage_root,
                     true,
                     "archive save",
+                    CanonicalReadRequirement::ArchiveFallback,
                 )
                 .expect("resolve canonical snapshot source");
                 assert!(
@@ -62054,6 +64657,54 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    fn products_local_ensure_preserves_uid_name_binding_and_label_retries() {
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let (db_path, _, _, _) = seed_products_cli_db(&root);
+        let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(root.path().to_path_buf()),
+            min_connections: 1,
+            max_connections: 1,
+            run_migrations: true,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = asupersync::Cx::for_request();
+        runtime.block_on(async {
+            let first = ensure_product_local(&cx, &pool, Some("suite-key"), Some("My   Suite"))
+                .await
+                .unwrap();
+            let again = ensure_product_local(&cx, &pool, Some("suite-key"), Some("My Suite"))
+                .await
+                .unwrap();
+            assert_eq!(again.id, first.id);
+            assert_eq!(again.name, "My Suite");
+            assert!(
+                ensure_product_local(&cx, &pool, Some("abcdef1234"), Some("My Suite"))
+                    .await
+                    .is_err()
+            );
+            let upper = first.product_uid.to_ascii_uppercase();
+            let by_uid = ensure_product_local(&cx, &pool, Some(&upper), None)
+                .await
+                .unwrap();
+            assert_eq!(by_uid.id, first.id);
+            assert!(
+                ensure_product_local(&cx, &pool, Some(&first.product_uid), Some("Another Suite"))
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    #[test]
     fn products_local_parity_smoke_json() {
         let _lock = ARCHIVE_TEST_LOCK
             .lock()
@@ -62554,6 +65205,19 @@ http_headers = { Authorization = "Bearer secret" }
             ],
         )
         .unwrap();
+        // A link must name a live project when it is written (8b32425d), so
+        // make the orphan the way a legacy mailbox has one: link the project,
+        // then lose it.
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(999),
+                Value::Text("removed-project".to_string()),
+                Value::Text(root.path().join("removed_project").display().to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
         conn.execute_sync(
             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
             &[
@@ -62563,6 +65227,8 @@ http_headers = { Authorization = "Bearer secret" }
             ],
         )
         .unwrap();
+        conn.execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+            .unwrap();
         drop(conn);
 
         let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
@@ -62613,6 +65279,184 @@ http_headers = { Authorization = "Bearer secret" }
             partial_failures[0]["remediation_command"].as_str(),
             Some("am doctor reconstruct")
         );
+    }
+
+    #[test]
+    fn startup_keeps_recovery_orphans_and_doctor_lists_them() {
+        use asupersync::runtime::RuntimeBuilder;
+        use mcp_agent_mail_db::recovery_state::visit_records;
+        use mcp_agent_mail_db::sqlmodel::Value;
+
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let root = tempfile::tempdir().unwrap();
+        let (db_path, _proj_alpha_key, _proj_beta_key, created_at_us) = seed_products_cli_db(&root);
+
+        // Two legacy orphans, made the way old mailboxes got them: written
+        // while their identities existed, then the identity went away. A
+        // product link whose project is gone, and a read receipt whose agent is
+        // gone (v24 keeps such recipient rows as message history).
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = OFF")
+            .expect("disable foreign keys for legacy orphan fixture");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(999),
+                Value::Text("removed-project".to_string()),
+                Value::Text(root.path().join("removed_project").display().to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO products (id, product_uid, name, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(101),
+                Value::Text("prod-orphaned-project".to_string()),
+                Value::Text("Orphaned Project Product".to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
+            &[
+                Value::BigInt(101),
+                Value::BigInt(999),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+             inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                Value::BigInt(5),
+                Value::BigInt(1),
+                Value::Text("BlueHeron".to_string()),
+                Value::Text("test".to_string()),
+                Value::Text("test".to_string()),
+                Value::Text(String::new()),
+                Value::BigInt(0),
+                Value::BigInt(0),
+                Value::Text("auto".to_string()),
+                Value::Text("auto".to_string()),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts) \
+             VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(10),
+                Value::BigInt(5),
+                Value::Text("to".to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+            .unwrap();
+        conn.execute_sync("DELETE FROM agents WHERE id = ?", &[Value::BigInt(5)])
+            .unwrap();
+        drop(conn);
+
+        // Startup: a migrating pool writes the recovery checkpoint before its
+        // first checkout, and that used to refuse both orphans.
+        let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(root.path().to_path_buf()),
+            min_connections: 1,
+            max_connections: 1,
+            acquire_timeout_ms: 5_000,
+            max_lifetime_ms: 60_000,
+            run_migrations: true,
+            warmup_connections: 0,
+            cache_budget_kb: mcp_agent_mail_db::schema::DEFAULT_CACHE_BUDGET_KB,
+        })
+        .unwrap();
+        let cx = asupersync::Cx::for_request();
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let (res, out) = run_products_cmd_capture(
+            &runtime,
+            &cx,
+            &pool,
+            ProductsCommand::Status {
+                product_key: "prod-orphaned-project".to_string(),
+                format: None,
+                json: true,
+            },
+        );
+        res.unwrap();
+        let status_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            status_json["projects"][0]["slug"].as_str(),
+            Some("[unknown-project-999]")
+        );
+        drop(pool);
+
+        // The checkpoint was written, and its baseline holds the product but
+        // neither orphan (the seed has no other products, links or read
+        // receipts).
+        let manifest = visit_records(root.path(), |_| Ok(()))
+            .unwrap()
+            .expect("startup must publish the recovery checkpoint");
+        assert_eq!(
+            (manifest.products, manifest.product_links, manifest.receipts),
+            (1, 0, 0)
+        );
+
+        // Doctor names the exact rows.
+        let parsed = {
+            let _guard = stdio_capture_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let storage_root = root.path().display().to_string();
+            with_isolated_doctor_runtime_for_test(&storage_root, || {
+                run_doctor_check_json(&format!("sqlite:///{}", db_path.display()), root.path())
+            })
+        };
+        let orphans = parsed["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["check"].as_str() == Some("recovery_orphans"))
+            .expect("recovery_orphans finding");
+        assert_eq!(orphans["status"].as_str(), Some("warn"));
+        assert_eq!(
+            orphans["rows"],
+            serde_json::json!([
+                {"table": "message_recipients", "key": "message_id=10 agent_id=5", "missing": "agent"},
+                {"table": "product_project_links", "key": "product_id=101 project_id=999", "missing": "project"},
+            ])
+        );
+        let detail = orphans["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.starts_with("2 row(s)") && detail.contains("nothing was changed"),
+            "{detail}"
+        );
+
+        // Nothing was deleted.
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).unwrap();
+        for (sql, what) in [
+            (
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = 101 AND project_id = 999",
+                "orphan product link",
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM message_recipients WHERE message_id = 10 AND agent_id = 5",
+                "orphan receipt",
+            ),
+        ] {
+            let n: i64 = conn.query_sync(sql, &[]).unwrap()[0]
+                .get_named("n")
+                .unwrap();
+            assert_eq!(n, 1, "{what} must stay in the database");
+        }
     }
 
     #[test]
@@ -63133,6 +65977,7 @@ http_headers = { Authorization = "Bearer secret" }
                         dry_run,
                         yes,
                         backup_dir,
+                        json,
                         prune_orphan_recipients,
                         allow_live_owner,
                         take_ownership,
@@ -63142,6 +65987,7 @@ http_headers = { Authorization = "Bearer secret" }
                 assert!(!dry_run);
                 assert!(!yes);
                 assert!(backup_dir.is_none());
+                assert!(!json);
                 assert!(
                     !prune_orphan_recipients,
                     "--prune-orphan-recipients must default off (drops data)"
@@ -63165,11 +66011,12 @@ http_headers = { Authorization = "Bearer secret" }
             "am",
             "doctor",
             "repair",
-            "proj",
+            "demo-project",
             "--dry-run",
             "-y",
             "--backup-dir",
             "/tmp/bak",
+            "--json",
             "--prune-orphan-recipients",
             "--allow-live-owner",
             "--take-ownership",
@@ -63183,20 +66030,46 @@ http_headers = { Authorization = "Bearer secret" }
                         dry_run,
                         yes,
                         backup_dir,
+                        json,
                         prune_orphan_recipients,
                         allow_live_owner,
                         take_ownership,
                     },
             } => {
-                assert_eq!(project.as_deref(), Some("proj"));
+                assert_eq!(project.as_deref(), Some("demo-project"));
                 assert!(dry_run);
                 assert!(yes);
                 assert_eq!(backup_dir.unwrap(), PathBuf::from("/tmp/bak"));
+                assert!(json);
                 assert!(prune_orphan_recipients);
                 assert!(allow_live_owner);
                 assert!(take_ownership);
             }
             _ => panic!("expected Doctor Repair"),
+        }
+    }
+
+    #[test]
+    fn doctor_repair_parses_project_scope_and_preserves_empty_selector_without_widening() {
+        // Explicit project selectors parse into `Some(...)` (including empty/whitespace
+        // values from shell variables so dispatch fails closed instead of widening to `None`).
+        for project in ["demo-project", "", " \t"] {
+            for args in [
+                ["am", "doctor", "repair", project, "--dry-run"],
+                ["am", "doctor", "repair", project, "--yes"],
+                ["am", "doctor", "repair", "--yes", project],
+            ] {
+                let cli = Cli::try_parse_from(args).expect("parse scoped repair selector");
+                match cli.command.expect("expected command") {
+                    Commands::Doctor {
+                        action:
+                            DoctorCommand::Repair {
+                                project: parsed, ..
+                            },
+                    } => assert_eq!(parsed.as_deref(), Some(project), "{args:?}"),
+                    _ => panic!("expected Doctor Repair for {args:?}"),
+                }
+            }
         }
     }
 
@@ -63285,6 +66158,7 @@ http_headers = { Authorization = "Bearer secret" }
                     DoctorCommand::Reconstruct {
                         dry_run,
                         yes,
+                        allow_state_loss,
                         json,
                         allow_live_owner,
                         take_ownership,
@@ -63293,6 +66167,7 @@ http_headers = { Authorization = "Bearer secret" }
             } => {
                 assert!(!dry_run);
                 assert!(!yes);
+                assert!(!allow_state_loss);
                 assert!(!json);
                 assert!(
                     !allow_live_owner,
@@ -63323,6 +66198,7 @@ http_headers = { Authorization = "Bearer secret" }
             "--allow-live-owner",
             "--take-ownership",
             "--reseed-receipt-chain",
+            "--allow-state-loss",
         ])
         .unwrap();
         match cli.command.unwrap() {
@@ -63331,6 +66207,7 @@ http_headers = { Authorization = "Bearer secret" }
                     DoctorCommand::Reconstruct {
                         dry_run,
                         yes,
+                        allow_state_loss,
                         json,
                         allow_live_owner,
                         take_ownership,
@@ -63343,6 +66220,29 @@ http_headers = { Authorization = "Bearer secret" }
                 assert!(allow_live_owner);
                 assert!(take_ownership);
                 assert!(reseed_receipt_chain);
+                assert!(allow_state_loss);
+            }
+            _ => panic!("expected Doctor Reconstruct"),
+        }
+    }
+
+    #[test]
+    fn parse_doctor_reconstruct_yes_does_not_accept_state_loss() {
+        let cli = Cli::try_parse_from(["am", "doctor", "reconstruct", "--yes"]).unwrap();
+        match cli.command.unwrap() {
+            Commands::Doctor {
+                action:
+                    DoctorCommand::Reconstruct {
+                        yes,
+                        allow_state_loss,
+                        ..
+                    },
+            } => {
+                assert!(yes);
+                assert!(
+                    !allow_state_loss,
+                    "confirmation must not imply loss acceptance"
+                );
             }
             _ => panic!("expected Doctor Reconstruct"),
         }
@@ -69733,7 +72633,7 @@ startup_timeout_sec = 42
                             .join("doctor/forensics/startup-fk-doctor-repair")
                             .display()
                     );
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                 },
                 |_| panic!("FK-only startup repair should not reconstruct"),
             )
@@ -69818,7 +72718,7 @@ startup_timeout_sec = 42
         seed_startup_self_heal_fk_orphan(&db_path);
 
         set_repair_maintenance_fault(Some("reindex"));
-        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
         set_repair_maintenance_fault(None);
 
         // (a) Non-silent: a maintenance failure must surface as a non-zero
@@ -69850,7 +72750,7 @@ startup_timeout_sec = 42
 
         // (c) Resumable: re-running repair without the injected fault
         // completes the maintenance phase cleanly.
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
             .expect("fault-free re-run should complete the maintenance phase (resumable)");
 
         // A pre-repair backup was captured as the revert point.
@@ -69920,6 +72820,29 @@ startup_timeout_sec = 42
             !reconstruct_called.get(),
             "healthy db should not trigger reconstruction"
         );
+    }
+
+    #[test]
+    fn prepare_runtime_server_startup_preserves_exclusively_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("storage.sqlite3");
+        let bytes = b"held by an independent writer";
+        std::fs::write(&db, bytes).unwrap();
+        let owner = std::fs::File::open(&db).unwrap();
+        fs2::FileExt::lock_exclusive(&owner).unwrap();
+        let config = Config {
+            storage_root: dir.path().to_owned(),
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&db),
+            ..Config::default()
+        };
+        let error = prepare_runtime_server_startup(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[db-lock]"), "{error}");
+        assert!(error.contains("am doctor locks"), "{error}");
+        assert!(!error.contains("repair"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -69996,6 +72919,7 @@ startup_timeout_sec = 42
             true,
             false,
             false,
+            false,
         );
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -70023,6 +72947,7 @@ startup_timeout_sec = 42
             Some(&linked_storage),
             false,
             true,
+            false,
             false,
             false,
         )
@@ -70058,6 +72983,7 @@ startup_timeout_sec = 42
             Some(&storage_root),
             false,
             true,
+            false,
             false,
             false,
         )
@@ -70103,6 +73029,7 @@ startup_timeout_sec = 42
             true,
             false,
             false,
+            false,
         )
         .expect_err("symlinked destination parent should be rejected");
 
@@ -70133,6 +73060,7 @@ startup_timeout_sec = 42
             false,
             true,
             false,
+            false,
         );
         assert!(result.is_ok());
     }
@@ -70148,8 +73076,16 @@ startup_timeout_sec = 42
         let db_path = tmp.path().join("empty-json.sqlite3");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_reconstruct_with(Some(&db_path), Some(tmp.path()), true, true, true, false)
-            .expect("empty archive should emit a structured skip");
+        handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(tmp.path()),
+            true,
+            true,
+            true,
+            false,
+            false,
+        )
+        .expect("empty archive should emit a structured skip");
         let output = capture.drain_to_string();
         let payload: serde_json::Value =
             serde_json::from_str(output.trim()).expect("skip payload should be JSON");
@@ -70178,8 +73114,16 @@ startup_timeout_sec = 42
         let db_path = tmp.path().join("empty-archive-reconstruct.sqlite3");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_reconstruct_with(Some(&db_path), Some(tmp.path()), false, true, false, false)
-            .expect("empty archive should be a non-mutating skip");
+        handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(tmp.path()),
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .expect("empty archive should be a non-mutating skip");
         let output = capture.drain_to_string();
 
         assert!(
@@ -70190,6 +73134,325 @@ startup_timeout_sec = 42
             !db_path.exists(),
             "empty archive reconstruct should not create or swap a database"
         );
+    }
+
+    #[test]
+    fn doctor_reconstruct_requires_explicit_state_loss_acceptance_across_retries() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "2026-03-22T12-00-00Z__recover__1.md",
+            1,
+            "Alice",
+            "Recovered content",
+            "normal",
+            "2026-03-22T12:00:00Z",
+            "The archive cannot prove whether this message was already consumed.",
+        );
+        let damaged = b"damaged original mailbox; preserve as recovery evidence";
+        std::fs::write(&db_path, damaged).unwrap();
+
+        // The second real attempt must not treat the first rejected rebuild
+        // as readable salvage and thereby bypass the loss-acceptance gate.
+        for dry_run in [true, false, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            let error = handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                false,
+            )
+            .expect_err("--yes alone must refuse recovery without salvage or a checkpoint");
+            let output = capture.drain_to_string();
+            drop(capture);
+            assert!(error.to_string().contains("--allow-state-loss"), "{error}");
+            assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+            let payload: serde_json::Value = serde_json::from_str(
+                output
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .expect("JSON disclosure"),
+            )
+            .unwrap();
+            assert_eq!(payload["requires_lossy_recovery"], true);
+            assert_eq!(payload["allow_state_loss"], false);
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["recovery_checkpoint_present"], false);
+            assert_eq!(payload["archived_receipts"], 0);
+            assert_eq!(payload["archived_contacts"], 0);
+            assert!(payload["delivery_cursor_reset_floor"].is_null());
+            assert!(payload["recovery_state_limitations"].is_array());
+            assert!(payload["state_loss_risks"].as_array().unwrap().len() >= 4);
+            assert_eq!(payload["actions_taken"], 0);
+            if dry_run {
+                assert_eq!(payload["status"], "dry_run");
+                assert_eq!(payload["salvage"]["status"], "not_materializable");
+                assert_eq!(payload["candidate_validation"]["would_refuse"], true);
+            } else {
+                assert_eq!(payload["status"], "refused");
+                assert_eq!(payload["salvage"]["status"], "warn");
+                let candidate = Path::new(payload["candidate_path"].as_str().unwrap());
+                assert!(
+                    candidate.is_file(),
+                    "refused candidate must remain inspectable"
+                );
+                assert!(
+                    candidate
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains(".reconstruct-failed-")
+                );
+            }
+        }
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                true,
+            )
+            .expect("explicit acceptance permits a validated archive-only rebuild");
+            let output = capture.drain_to_string();
+            drop(capture);
+            let payload: serde_json::Value = serde_json::from_str(
+                output
+                    .lines()
+                    .find(|line| line.starts_with('{'))
+                    .expect("JSON disclosure"),
+            )
+            .unwrap();
+            assert_eq!(payload["requires_lossy_recovery"], true);
+            assert_eq!(payload["allow_state_loss"], true);
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["recovery_checkpoint_present"], false);
+            assert_eq!(payload["archived_receipts"], 0);
+            assert_eq!(payload["archived_contacts"], 0);
+            assert!(payload["delivery_cursor_reset_floor"].is_null());
+            assert!(payload["recovery_state_limitations"].is_array());
+            assert!(output.contains("WARNING: --allow-state-loss"));
+            if dry_run {
+                assert_eq!(payload["salvage"]["status"], "not_materializable");
+                assert_eq!(payload["candidate_validation"]["would_refuse"], false);
+                assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+            } else {
+                assert_eq!(payload["status"], "ok");
+                assert_eq!(payload["salvage"]["status"], "warn");
+                assert_eq!(payload["recovered"]["messages"], 1);
+            }
+        }
+        assert!(
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry.file_name().to_string_lossy().contains(".corrupt-")
+                        && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == damaged)
+                }),
+            "explicit recovery must preserve the damaged primary"
+        );
+    }
+
+    #[test]
+    fn doctor_reconstruct_accepts_checkpoint_and_cursor_witness_without_loss_override() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        let message_dir = seed_archive_mailbox_project(&storage_root);
+        write_archive_mailbox_message(
+            &message_dir,
+            "checkpoint-message.md",
+            1,
+            "Alice",
+            "Checkpoint recovery",
+            "normal",
+            "2026-03-22T12:00:00Z",
+            "Read and acknowledgement state must survive without a database source.",
+        );
+        let bob = storage_root.join("projects/ahead-project/agents/Bob");
+        std::fs::create_dir_all(&bob).unwrap();
+        std::fs::write(
+            bob.join("profile.json"),
+            r#"{"name":"Bob","program":"coder","model":"test","inception_ts":"2026-03-22T00:00:00Z","last_active_ts":"2026-03-22T00:00:01Z"}"#,
+        )
+        .unwrap();
+
+        // Keep the original outside salvage discovery. The checkpoint and
+        // cursor witness must be sufficient without reading this database.
+        let evidence = tmp.path().join("offline-evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let source_path = evidence.join("original.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts=100, ack_ts=200 WHERE message_id=1; \
+                 INSERT INTO agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 SELECT a.project_id,a.id,b.project_id,b.id,'approved','retained contact',10,20 \
+                 FROM agents a JOIN agents b ON b.project_id=a.project_id \
+                 WHERE a.name='Alice' AND b.name='Bob';",
+            )
+            .unwrap();
+        let identity = source
+            .query_sync("SELECT id, project_id FROM agents WHERE name='Alice'", &[])
+            .unwrap();
+        let agent_id = identity[0].get_named::<i64>("id").unwrap();
+        let project_id = identity[0].get_named::<i64>("project_id").unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&storage_root, 70_000).unwrap();
+        drop(source);
+        let source_before = std::fs::read(&source_path).unwrap();
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                false,
+            )
+            .expect("validated checkpoint and cursor witness permit default recovery");
+            let output = capture.drain_to_string();
+            drop(capture);
+            let payload: serde_json::Value =
+                serde_json::from_str(output.lines().find(|line| line.starts_with('{')).unwrap())
+                    .unwrap();
+            assert_eq!(payload["salvage_outcome"], "archive_only");
+            assert_eq!(payload["requires_lossy_recovery"], false);
+            assert_eq!(payload["allow_state_loss"], false);
+            assert_eq!(payload["state_loss_risks"], serde_json::json!([]));
+            assert_eq!(payload["recovery_checkpoint_present"], true);
+            assert_eq!(payload["archived_receipts"], 1);
+            assert_eq!(payload["archived_contacts"], 1);
+            assert_eq!(payload["delivery_cursor_reset_floor"], 70_001);
+            assert!(
+                !payload["recovery_state_limitations"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "checkpoint recovery must disclose residual limitations"
+            );
+            assert!(!output.contains("WARNING: --allow-state-loss"));
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            if dry_run {
+                assert_eq!(payload["candidate_validation"]["would_refuse"], false);
+                assert_eq!(payload["salvage"]["status"], "no_candidate");
+                assert!(!db_path.exists(), "preview must not publish the database");
+            } else {
+                assert_eq!(payload["status"], "ok");
+                assert!(payload["salvage"].is_null());
+            }
+        }
+
+        let rebuilt =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        let receipts = rebuilt
+            .query_sync(
+                "SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=1 AND agent_id=?",
+                &[mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id)],
+            )
+            .unwrap();
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 100);
+        assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 200);
+        let contacts = rebuilt
+            .query_sync("SELECT status,reason FROM agent_links", &[])
+            .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(
+            contacts[0].get_named::<String>("status").unwrap(),
+            "approved"
+        );
+        assert_eq!(
+            contacts[0].get_named::<String>("reason").unwrap(),
+            "retained contact"
+        );
+        assert!(matches!(
+            mcp_agent_mail_db::sync::inbox_delivery_events_from_conn(
+                &rebuilt,
+                project_id,
+                agent_id,
+                Some(70_000),
+                10,
+            ),
+            Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorExpired { .. })
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn doctor_reconstruct_state_loss_override_cannot_bypass_source_admission() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::tempdir().unwrap();
+        let storage_root = tmp.path().join("storage");
+        let db_path = tmp.path().join("storage.sqlite3");
+        seed_archive_mailbox_project(&storage_root);
+        let source = tmp
+            .path()
+            .join("storage.sqlite3.corrupt-20260324_120000_000");
+        let alias = tmp.path().join("source-hardlink.sqlite3");
+        let source_bytes = b"source requiring exclusive private admission";
+        std::fs::write(&source, source_bytes).unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+
+        for dry_run in [true, false] {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            let error = handle_doctor_reconstruct_with(
+                Some(&db_path),
+                Some(&storage_root),
+                dry_run,
+                true,
+                true,
+                false,
+                true,
+            )
+            .expect_err("loss acceptance must not weaken salvage source admission");
+            let output = capture.drain_to_string();
+            drop(capture);
+            assert!(error.to_string().contains("hard links"), "{error}");
+            assert!(
+                error.to_string().contains("cannot override source safety"),
+                "{error}"
+            );
+            assert!(
+                !db_path.exists(),
+                "source refusal must not activate a candidate"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+            assert_eq!(std::fs::read(&alias).unwrap(), source_bytes);
+            if dry_run {
+                let payload: serde_json::Value = serde_json::from_str(
+                    output.lines().find(|line| line.starts_with('{')).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(payload["salvage"]["would_refuse"], true);
+                assert!(payload["salvage_outcome"].is_null());
+                assert_eq!(payload["candidate_validation"]["would_refuse"], true);
+                assert_eq!(payload["actions_taken"], 0);
+            }
+        }
     }
 
     #[test]
@@ -70216,7 +73479,17 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", env_db_url.as_str()),
                 ("STORAGE_ROOT", env_storage_root_text.as_str()),
             ],
-            || handle_doctor_reconstruct_locked(&db_url, &storage_root, false, true, true),
+            || {
+                handle_doctor_reconstruct_locked_full(
+                    &db_url,
+                    &storage_root,
+                    false,
+                    true,
+                    true,
+                    false,
+                    true,
+                )
+            },
         );
         let output = capture.drain_to_string();
 
@@ -70385,8 +73658,15 @@ startup_timeout_sec = 42
 
         let db_path = tmp.path().join("reconstructed.db");
 
-        let result =
-            handle_doctor_reconstruct_with(Some(&db_path), Some(storage), false, true, true, false);
+        let result = handle_doctor_reconstruct_with(
+            Some(&db_path),
+            Some(storage),
+            false,
+            true,
+            true,
+            false,
+            true,
+        );
         assert!(result.is_ok(), "reconstruct failed: {result:?}");
         assert!(db_path.exists(), "reconstructed DB file should exist");
 
@@ -70460,6 +73740,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    false,
                 );
                 let output = capture.drain_to_string();
                 assert!(result.is_ok(), "reconstruct failed: {result:?}");
@@ -70472,6 +73753,8 @@ startup_timeout_sec = 42
                 let value: serde_json::Value =
                     serde_json::from_str(payload).expect("parse reconstruct json output");
                 assert_eq!(value["salvage"]["status"], "ok");
+                assert_eq!(value["salvage_outcome"], "merged");
+                assert_eq!(value["requires_lossy_recovery"], false);
                 // A Franken-admitted current database (namespace pair present)
                 // is exported through a guarded private snapshot; a family
                 // without namespace authority is read directly. Either way
@@ -70534,7 +73817,7 @@ startup_timeout_sec = 42
     /// GH#312: the live database still opens and its coordination tables read
     /// cleanly, but full `integrity_check` *raises* "database disk image is
     /// malformed" on a torn page instead of reporting rows. `am doctor
-    /// reconstruct --yes` used to rebuild a clean candidate and then refuse to
+    /// reconstruct --yes --allow-state-loss` used to rebuild a clean candidate and then refuse to
     /// promote it because the promotion receipt could not classify the corrupt
     /// source ("semantic snapshot succeeded but full integrity_check failed"),
     /// leaving a `reconstruct-failed-*` artifact on every retry until the
@@ -70618,6 +73901,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    true,
                 );
                 let output = capture.drain_to_string();
                 assert!(
@@ -70725,6 +74009,7 @@ startup_timeout_sec = 42
                     true,
                     true,
                     false,
+                    false,
                 );
                 let output = capture.drain_to_string();
                 assert!(result.is_ok(), "reconstruct failed: {result:?}");
@@ -70741,6 +74026,8 @@ startup_timeout_sec = 42
                 let value: serde_json::Value =
                     serde_json::from_str(payload).expect("parse reconstruct json output");
                 assert_eq!(value["salvage"]["status"], "ok");
+                assert_eq!(value["salvage_outcome"], "merged");
+                assert_eq!(value["requires_lossy_recovery"], false);
                 assert!(
                     value["salvage"]["detail"]
                         .as_str()
@@ -71387,6 +74674,7 @@ startup_timeout_sec = 42
             false,
             true,
             false,
+            true,
         )
         .expect("dry run should succeed");
         let output = capture.drain_to_string();
@@ -71770,7 +75058,7 @@ startup_timeout_sec = 42
                     .expect("query private salvage snapshot");
                 assert_eq!(rows.len(), 1);
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected readable salvage source, got failure: {detail}");
             }
         }
@@ -71794,7 +75082,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 assert!(
                     detail.contains("could not be opened directly")
                         || detail.contains("failed a direct sqlite probe")
@@ -71876,7 +75164,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -71920,7 +75208,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -71968,7 +75256,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -72016,7 +75304,7 @@ startup_timeout_sec = 42
                     artifact.detail
                 );
             }
-            DoctorSalvageAttempt::Failed(detail) => {
+            DoctorSalvageAttempt::Failed(detail) | DoctorSalvageAttempt::Refused { detail, .. } => {
                 panic!("expected backup salvage fallback, got failure: {detail}");
             }
         }
@@ -72122,35 +75410,6 @@ startup_timeout_sec = 42
     }
 
     #[test]
-    fn doctor_repair_rejects_unimplemented_project_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let __storage_root_str = tmp.path().display().to_string();
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[("STORAGE_ROOT", &__storage_root_str)],
-            || {
-                let db_path = tmp.path().join("repair_scope.sqlite3");
-                let db_url = format!("sqlite:///{}", db_path.display());
-                handle_migrate_with_database_url(&db_url).expect("migrate");
-
-                let result = handle_doctor_repair_with(
-                    &db_url,
-                    tmp.path(),
-                    &tmp.path().join("backups"),
-                    Some("demo-project".to_string()),
-                    true,
-                    false,
-                );
-                assert!(result.is_err());
-                let err = result.expect_err("project-scoped repair should fail fast");
-                assert!(
-                    err.to_string()
-                        .contains("scoped doctor repair is not implemented")
-                );
-            },
-        );
-    }
-
-    #[test]
     fn doctor_repair_handles_empty_valid_sqlite_without_self_lock_contention() {
         let _guard = stdio_capture_lock()
             .lock()
@@ -72176,6 +75435,7 @@ startup_timeout_sec = 42
                     false,
                     true,
                     Some(backup_dir.clone()),
+                    false,
                     false,
                     true,
                     false,
@@ -72226,8 +75486,7 @@ startup_timeout_sec = 42
         let storage_root = tmp.path().join("storage");
         let backup_dir = tmp.path().join("backups");
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -72291,8 +75550,7 @@ startup_timeout_sec = 42
             .then(|| std::fs::read(&wal_path).expect("read wal"));
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
         assert!(result.is_ok(), "dry-run repair should succeed: {output}");
         assert!(
@@ -72335,8 +75593,7 @@ startup_timeout_sec = 42
             .expect("cleanup scoped-label fixture sidecars");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -72377,8 +75634,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -72426,8 +75682,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, bytes).expect("write malformed-page fixture");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -72491,6 +75746,19 @@ startup_timeout_sec = 42
             archive_stats.message_files, 1,
             "fixture should expose one message"
         );
+        // Since #404, automatic archive-only recovery needs the continuity
+        // evidence every live mailbox publishes: a validated recovery
+        // checkpoint and a durable cursor witness. Write both from a
+        // reconstruction kept outside every source the repair can discover.
+        let evidence = tmp.path().join("offline-evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let source_path = evidence.join("original.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&storage_root, 70_000).unwrap();
+        drop(source);
 
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
@@ -72500,7 +75768,7 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", env_db_url.as_str()),
                 ("STORAGE_ROOT", env_storage_root_text.as_str()),
             ],
-            || handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, false, true),
+            || handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, false, true),
         );
         let output = capture.drain_to_string();
         assert!(
@@ -72596,7 +75864,7 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root_text.as_str()),
             ],
-            || handle_doctor_reconstruct(true, true, false, true, false, false),
+            || handle_doctor_reconstruct(true, true, false, true, false, false, false),
         );
         let output = capture.drain_to_string();
 
@@ -75178,39 +78446,39 @@ startup_timeout_sec = 42
 
     #[test]
     fn e2e_release_scorecard_cli_rejects_green_process_without_receipt() {
+        use sha2::Digest as _;
+
         // A real shell child succeeds. Only the release-evidence gate may
         // reject it. The fixture is a CLI contract test, not mailbox evidence.
         let root = tempfile::TempDir::new().unwrap().keep();
         let project = root.join("mail");
-        let sibling = root.join("frankensearch-rel-0332");
-        for dir in [&project, &sibling] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("Cargo.lock"), "fixture lock\n").unwrap();
-            std::fs::write(dir.join("Cargo.toml"), "fixture manifest\n").unwrap();
-            std::fs::write(dir.join("rust-toolchain.toml"), "fixture toolchain\n").unwrap();
-            for args in [
-                vec!["init", "--initial-branch=main"],
-                vec!["add", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"],
-                vec![
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "commit",
-                    "-m",
-                    "Fixture source identity",
-                ],
-            ] {
-                let output = mcp_agent_mail_core::git_cmd::GitCmd::new(dir)
-                    .args(args)
-                    .run()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::create_dir_all(&project).unwrap();
+        for file in ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"] {
+            std::fs::copy(workspace.join(file), project.join(file)).unwrap();
+        }
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec!["add", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "Fixture source identity",
+            ],
+        ] {
+            let output = mcp_agent_mail_core::git_cmd::GitCmd::new(&project)
+                .args(args)
+                .run()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         let suites = project.join("tests/e2e");
         std::fs::create_dir_all(&suites).unwrap();
@@ -75248,6 +78516,14 @@ startup_timeout_sec = 42
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(run.join("release_scorecard.json")).unwrap())
                 .unwrap();
+        let source = &value["evidence"]["source_inputs"];
+        let rev = source["frankensearch_revision"].as_str().unwrap();
+        let lock = std::fs::read_to_string(project.join("Cargo.lock")).unwrap();
+        assert!(lock.contains(&format!("?rev={rev}#{rev}")));
+        assert_eq!(
+            source["Cargo.lock"],
+            hex::encode(sha2::Sha256::digest(lock.as_bytes()))
+        );
         assert_eq!(value["run"]["suites_passed"], 1);
         assert_eq!(value["run"]["suites_failed"], 0);
         assert_eq!(value["release_ready"], false);
@@ -75953,7 +79229,14 @@ startup_timeout_sec = 42
     #[test]
     fn help_doctor_repair_lists_flags() {
         let h = help_text_for(&["am", "doctor", "repair", "--help"]);
-        for flag in ["--dry-run", "--yes", "--backup-dir"] {
+        assert!(h.contains("Repair the mailbox database"), "{h}");
+        assert!(h.contains("[PROJECT]"), "{h}");
+        assert!(
+            h.lines()
+                .any(|line| line == "Usage: am doctor repair [OPTIONS] [PROJECT]"),
+            "{h}"
+        );
+        for flag in ["--dry-run", "--yes", "--backup-dir", "--json"] {
             assert!(
                 h.contains(flag),
                 "doctor repair help missing flag '{flag}'\n{h}"
@@ -78039,6 +81322,74 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn acks_commands_share_one_window_across_direct_and_project_obligations() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, importance,
+                                   ack_required, created_ts, attachments)
+             SELECT 200, project_id, sender_id, 'Shared handoff', '', 'normal', 1,
+                    created_ts - 120000000, '[]' FROM messages WHERE id = 100;
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             SELECT id, project_id, 'to', created_ts FROM messages WHERE id IN (100,200);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let listing = |action| {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_acks_with_conn(&conn, action).unwrap();
+            capture.drain_to_string()
+        };
+        let pending = || AcksCommand::Pending {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            limit: 1,
+        };
+        let remind = || AcksCommand::Remind {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            min_age_minutes: 1,
+            limit: 1,
+        };
+        let overdue = || AcksCommand::Overdue {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            ttl_minutes: 1,
+            limit: 1,
+        };
+        // The direct delivery is newer. A missing lazy receipt is pending.
+        assert!(listing(pending()).contains("Please review PR"));
+        assert!(listing(remind()).contains("Shared handoff"));
+        assert!(listing(overdue()).contains("Shared handoff"));
+
+        conn.execute_raw(
+            "PRAGMA query_only=OFF;
+             UPDATE message_recipients SET ack_ts = 1 WHERE message_id = 100 AND agent_id = 1;
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (200, 1, 5, NULL);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        // Direct ACK wins over the same message's shared delivery, and
+        // reading a shared message still leaves its ACK outstanding.
+        assert!(listing(pending()).contains("Shared handoff"));
+        conn.execute_raw(
+            "PRAGMA query_only=OFF;
+             UPDATE project_mailbox_receipts SET ack_ts = 6 WHERE message_id = 200 AND agent_id = 1;
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        assert!(listing(pending()).contains("No pending acks"));
+        assert!(listing(remind()).contains("No stale acks"));
+        assert!(listing(overdue()).contains("No overdue acks"));
+    }
+
+    #[test]
     fn integration_acks_pending_keeps_orphaned_sender_rows_visible() {
         use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
 
@@ -78162,6 +81513,203 @@ startup_timeout_sec = 42
         assert_eq!(saturating_seconds_to_micros(i64::MAX), i64::MAX);
         assert_eq!(saturating_age_minutes_since(60_000_000, 120_000_000), 0);
         assert_eq!(saturating_age_minutes_since(180_000_000, 60_000_000), 2);
+    }
+
+    #[test]
+    fn integration_list_acks_merges_shared_statuses_before_limit() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             UPDATE messages SET created_ts = 1000, subject = 'Direct acknowledged' WHERE id = 100;
+             UPDATE message_recipients SET read_ts = 8, ack_ts = 9
+                 WHERE message_id = 100 AND agent_id = 1;
+             INSERT INTO messages
+                 (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+             VALUES
+                 (200, 1, 2, 'Shared read pending', '', 'normal', 1, 900, '[]'),
+                 (201, 1, 2, 'Shared acknowledged', '', 'normal', 1, 1000, '[]'),
+                 (202, 1, 2, 'Direct pending collision', '', 'normal', 1, 1100, '[]'),
+                 (203, 1, 2, 'Shared no acknowledgement', '', 'normal', 0, 1200, '[]');
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             VALUES (100, 1, 'to', 9000), (200, 1, 'to', 8000), (201, 1, 'cc', 7000),
+                    (202, 1, 'to', 6000), (203, 1, 'to', 5000);
+             INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (202, 1, 'to');
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (100, 1, NULL, NULL), (200, 1, 5, NULL), (201, 1, 5, 6),
+                    (202, 1, 777, 777);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 20).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read_ts, row.ack_ts))
+                .collect::<Vec<_>>(),
+            vec![
+                (202, None, None),
+                (201, Some(5), Some(6)),
+                (100, Some(8), Some(9)),
+                (200, Some(5), None),
+            ],
+            "direct receipts win both collision directions; read is independent of ACK"
+        );
+        assert!(rows.iter().all(|row| row.sender_name == "RedFox"));
+        assert_eq!(
+            inbox_ack_status_rows_from_conn(&conn, 1, 1, 2)
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![202, 201],
+            "both lanes and ACK states share a creation-time window"
+        );
+        assert!(
+            inbox_ack_status_rows_from_conn(&conn, 1, 1, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        let capture = ftui_runtime::StdioCapture::install().unwrap();
+        handle_list_acks_with_conn(&conn, "test-proj", "BlueLake", 1).unwrap();
+        let bounded = capture.drain_to_string();
+        assert!(bounded.contains("Direct pending collision"), "{bounded}");
+        assert!(!bounded.contains("Shared acknowledged"), "{bounded}");
+        assert!(!bounded.contains("FYI update"), "{bounded}");
+        handle_list_acks_with_conn(&conn, "test-proj", "BlueLake", -1).unwrap();
+        let all = capture.drain_to_string();
+        for subject in [
+            "Direct pending collision",
+            "Shared acknowledged",
+            "Direct acknowledged",
+            "Shared read pending",
+        ] {
+            assert_eq!(all.matches(subject).count(), 1, "{all}");
+        }
+        assert!(all.contains("acked") && all.contains("pending"), "{all}");
+        assert!(!all.contains("Shared no acknowledgement"), "{all}");
+        assert!(!all.contains("FYI update"), "{all}");
+    }
+
+    #[test]
+    fn list_acks_shared_visibility_preserves_direct_history() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+
+        for (change, visible) in [
+            ("UPDATE agents SET inception_ts = 1000 WHERE id = 1", true),
+            (
+                "UPDATE agents SET contact_policy = 'BLOCK_ALL' WHERE id = 1",
+                false,
+            ),
+            ("UPDATE agents SET retired_at = 1 WHERE id = 1", false),
+            (
+                "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (1, 1)",
+                false,
+            ),
+            ("UPDATE agents SET inception_ts = 1001 WHERE id = 1", false),
+            ("UPDATE messages SET sender_id = 1 WHERE id = 200", false),
+            ("UPDATE messages SET project_id = 2 WHERE id = 200", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+            conn.execute_raw(
+                "UPDATE agents SET inception_ts = 1000 WHERE id = 1;
+                 UPDATE messages SET created_ts = 900 WHERE id = 100;
+                 INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (2, 'other-proj', '/tmp/other-proj', 0);
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+                 VALUES (200, 1, 999, 'Shared from orphaned sender', '', 'normal', 1, 1000, '[]');
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES (200, 1, 'to', 1)",
+            )
+            .unwrap();
+            conn.execute_raw(change).unwrap();
+            conn.execute_raw("PRAGMA query_only=ON").unwrap();
+
+            let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 20).unwrap();
+            let expected = if visible { vec![200, 100] } else { vec![100] };
+            assert_eq!(
+                rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                expected,
+                "{change}"
+            );
+            if visible {
+                assert_eq!(rows[0].sender_name, UNKNOWN_SENDER_DISPLAY);
+                assert_eq!((rows[0].read_ts, rows[0].ack_ts), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn list_acks_pages_both_delivery_lanes_and_keeps_timestamp_ties() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "BEGIN IMMEDIATE;
+             UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             UPDATE messages SET created_ts = 0 WHERE id = 100",
+        )
+        .unwrap();
+        for (start, count) in [(1000_i64, 257_i64), (2000, 129)] {
+            for offset in 0..count {
+                let id = start + offset;
+                let created = if offset == count - 1 { 2000 } else { 1000 };
+                conn.execute_sync(
+                    "INSERT INTO messages
+                         (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+                     VALUES (?, 1, 2, 'Paged obligation', '', 'normal', 1, ?, '[]')",
+                    &[SqlValue::BigInt(id), SqlValue::BigInt(created)],
+                )
+                .unwrap();
+                if start == 1000 {
+                    conn.execute_sync(
+                        "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
+                         VALUES (?, 1, 'to', 1, 2)",
+                        &[SqlValue::BigInt(id)],
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute_sync(
+                        "INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                         VALUES (?, 1, 'to', ?)",
+                        &[SqlValue::BigInt(id), SqlValue::BigInt(offset)],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (2128, 1, 5, 6);
+             COMMIT;
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 5).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read_ts, row.ack_ts))
+                .collect::<Vec<_>>(),
+            vec![
+                (2128, Some(5), Some(6)),
+                (1256, Some(1), Some(2)),
+                (2127, None, None),
+                (2126, None, None),
+                (2125, None, None),
+            ],
+            "both last pages participate; creation time and ID determine the global order"
+        );
     }
 
     #[test]
@@ -79412,6 +82960,70 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn absolute_reservation_conflict_probes_use_the_resolved_root_on_both_read_paths() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        let root = "/tmp/test-proj";
+        let mut cases = vec![
+            ("/tmp/test-proj/src/api/file.rs", true),
+            ("/tmp/test-proj-other/src/api/file.rs", false),
+            ("/tmp/test-proj", false),
+            ("src/[unterminated", false),
+        ];
+        cases.extend([
+            ("  /tmp/test-proj/src/api/file.rs  ", true),
+            ("\\tmp\\test-proj\\src\\api\\file.rs", true),
+            ("\\tmp\\test-proj-other\\src\\api\\file.rs", false),
+            ("C:src/api/file.rs", false),
+        ]);
+        #[cfg(not(windows))]
+        cases.extend([
+            ("//tmp/test-proj/src/api/file.rs", true),
+            ("///tmp/test-proj/src/api/file.rs", true),
+            ("///tmp/test-proj-other/src/api/file.rs", false),
+        ]);
+        for (path, valid) in cases {
+            let action = || FileReservationsCommand::Conflicts {
+                project: "test-proj".to_string(),
+                paths: vec![path.to_string()],
+                server: false,
+            };
+            for server in [false, true] {
+                let capture = ftui_runtime::StdioCapture::install().unwrap();
+                let result = if server {
+                    render_server_file_reservations(
+                        &action(),
+                        root,
+                        vec![reservation_read::ServerReservation {
+                            id: 1,
+                            agent: "BlueLake".to_string(),
+                            path_pattern: "src/api/*.rs".to_string(),
+                            exclusive: true,
+                            reason: String::new(),
+                            created_ts: 0,
+                            expires_ts: mcp_agent_mail_db::now_micros() + 3_600_000_000,
+                            released_ts: None,
+                        }],
+                    )
+                } else {
+                    handle_file_reservations_with_conn(&conn, action())
+                };
+                let output = capture.drain_to_string();
+                if valid {
+                    result.unwrap();
+                    assert!(output.contains("BlueLake"), "{output}");
+                } else {
+                    assert!(matches!(result, Err(CliError::InvalidArgument(_))));
+                    assert!(!output.contains("No conflicts"), "{output}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn integration_file_reservations_conflicts_detects_glob_overlap() {
         let _guard = stdio_capture_lock()
             .lock()
@@ -80048,6 +83660,16 @@ startup_timeout_sec = 42
                     db_path.display()
                 )
             });
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("adoption schema runtime")
+            .block_on(async {
+                let cx = asupersync::Cx::current().expect("adoption schema context");
+                mcp_agent_mail_db::schema::migrate_to_latest_base(&cx, &conn)
+                    .await
+                    .into_result()
+                    .expect("current adoption schema and transaction-coupled triggers");
+            });
         // Transaction ensures atomicity: SQLite auto-rollbacks on connection drop if
         // any operation panics before COMMIT.
         conn.execute_raw("BEGIN IMMEDIATE").unwrap_or_else(|e| {
@@ -80166,6 +83788,689 @@ startup_timeout_sec = 42
         });
 
         conn
+    }
+
+    fn project_adoption_fixture(
+        unrelated_checkpoint: bool,
+    ) -> (tempfile::TempDir, mcp_agent_mail_db::DbConn, Config) {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let archive = directory.path().join("archive");
+        for path in [&workspace, &archive] {
+            std::fs::create_dir_all(path).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "main"])
+                    .current_dir(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let source = workspace.join("source");
+        let target = workspace.join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let database = directory.path().join("mailbox.sqlite3");
+        if unrelated_checkpoint {
+            let initial =
+                mcp_agent_mail_db::DbConn::open_file(database.display().to_string()).unwrap();
+            initial
+                .execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            initial.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) VALUES(99,'unrelated','/unrelated',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(99,99,'OtherAgent','test','test',1,1);"
+            ).unwrap();
+            mcp_agent_mail_db::recovery_state::ensure_checkpoint(&initial, &archive).unwrap();
+        }
+        let conn = seed_projects_adopt_db(&database, &source, &target);
+        let config = Config {
+            storage_root: archive,
+            ..Config::default()
+        };
+        (directory, conn, config)
+    }
+
+    fn adoption_scalar(conn: &mcp_agent_mail_db::DbConn, sql: &str) -> i64 {
+        conn.query_sync(sql, &[]).unwrap()[0]
+            .get_named("n")
+            .unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn integration_projects_adopt_preserves_live_scopes_and_committed_archive_moves() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (_directory, conn, config) = project_adoption_fixture(true);
+        let source = find_project_for_adopt(&conn, "src-proj").unwrap();
+        let previous_target = find_project_for_adopt(&conn, "dst-proj").unwrap();
+        conn.execute_sync(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(10,'later-proj',?,1)",
+            &[sqlmodel_core::Value::Text(previous_target.human_key)],
+        )
+        .unwrap();
+        conn.execute_raw(
+            "BEGIN IMMEDIATE; \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(3,1,'SrcPeer','test','test',1,1); \
+             INSERT INTO agent_deregistrations(agent_id,deregistered_at) VALUES(1,50); \
+             INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(1,60); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES(1,3,'to',300,400); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,ack_required) \
+                 VALUES(2,1,1,'shared','body',200,1); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(2,1,'to',200); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(2,3,500,600); \
+             INSERT INTO inbox_delivery_events(seq,project_id,agent_id,message_id,kind,delivered_ts) \
+                 VALUES(100,1,NULL,2,'project',200); \
+             INSERT OR REPLACE INTO inbox_delivery_cursor_state(project_id,scope,scope_id,tail_seq,pruned_through_seq) \
+                 VALUES(1,'project',1,100,40),(10,'project',10,90,20),(1,'agent',3,150,70); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES(1,1,1,1,3,'blocked','retain decision',10,20); \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(1,'product','Product',1); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(1,1,1),(1,10,2); \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(2,'retained-product','Retained product',2); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(2,1,3); \
+             DELETE FROM product_project_links WHERE product_id=2; DELETE FROM products WHERE id=2; \
+             INSERT INTO project_sibling_suggestions(project_a_id,project_b_id,score,status,rationale,created_ts,evaluated_ts) \
+                 VALUES(1,2,0.9,'suggested','same repository',1,1); \
+             INSERT INTO search_recipes(name,scope_mode,scope_id,created_ts,updated_ts) \
+                 VALUES('project','project',1,1,1),('product','product',1,1,1),('global','global',1,1,1); \
+             INSERT INTO query_history(query_text,scope_mode,scope_id,executed_ts) \
+                 VALUES('project','project',1,1),('product','product',1,1),('global','global',1,1); \
+             COMMIT;"
+        ).unwrap();
+        let source_archive = config.storage_root.join("projects/src-proj");
+        let target_archive = config.storage_root.join("projects/later-proj");
+        std::fs::create_dir_all(source_archive.join("messages")).unwrap();
+        let source_file = source_archive.join("messages/legacy.md");
+        std::fs::write(&source_file, "legacy message without an identity envelope").unwrap();
+        let metadata = serde_json::json!({"id":source.id,"slug":source.slug,"human_key":source.human_key,"created_at":1});
+        std::fs::write(
+            source_archive.join("project.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            source_archive.join("aliases.json"),
+            "{\"former_slugs\":[\"older-source\"]}",
+        )
+        .unwrap();
+        assert!(matches!(
+            git_add_and_commit(
+                &config.storage_root,
+                &config,
+                &[
+                    "projects/src-proj/messages/legacy.md".to_string(),
+                    "projects/src-proj/project.json".to_string(),
+                    "projects/src-proj/aliases.json".to_string()
+                ],
+                "seed adoption archive",
+            ),
+            GitCommitOutcome::Committed
+        ));
+        std::fs::write(
+            source_archive.join("messages/untracked.md"),
+            "untracked legacy message",
+        )
+        .unwrap();
+        let event_rows = conn
+            .query_sync(
+                "SELECT seq,cursor_seq FROM inbox_delivery_events ORDER BY seq",
+                &[],
+            )
+            .unwrap();
+        let event_ids: Vec<(i64, i64)> = event_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("seq").unwrap(),
+                    row.get_named("cursor_seq").unwrap(),
+                )
+            })
+            .collect();
+        let rewrite_before = adoption_scalar(
+            &conn,
+            "SELECT rewrite_revision AS n FROM lexical_change_clock WHERE id=1",
+        );
+        let retained_product_version = adoption_scalar(
+            &conn,
+            "SELECT version AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=1",
+        );
+        handle_projects_adopt_with_conn(&conn, &config, "src-proj", "later-proj", true, true)
+            .unwrap();
+        for table in [
+            "agents",
+            "messages",
+            "file_reservations",
+            "project_mailbox_deliveries",
+            "inbox_delivery_events",
+        ] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!("SELECT COUNT(*) AS n FROM {table} WHERE project_id=1")
+                ),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM agents WHERE project_id=10"
+            ),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=2"),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=99"),
+            99
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM agent_links WHERE a_project_id=10 AND b_project_id=10 AND status='blocked' AND updated_ts=20"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_contact_outbox WHERE from_project_id=10 AND to_project_id=10 AND from_project_slug='later-proj' AND to_project_slug='later-proj'"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_receipt_outbox WHERE project_id=10 AND message_project_id=10 AND project_slug='later-proj' AND message_project_slug='later-proj'"
+            ),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT ack_ts AS n FROM project_mailbox_receipts WHERE message_id=2 AND agent_id=3"
+            ),
+            600
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT deregistered_at AS n FROM agent_deregistrations WHERE agent_id=1"
+            ),
+            50
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT released_ts AS n FROM file_reservation_releases WHERE reservation_id=1"
+            ),
+            60
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM inbox_delivery_cursor_state WHERE project_id=10 AND scope='project' AND scope_id=10 AND tail_seq=100 AND pruned_through_seq=40"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM inbox_delivery_cursor_state WHERE project_id=10 AND scope='agent' AND scope_id=3 AND tail_seq=150 AND pruned_through_seq=70"
+            ),
+            1
+        );
+        let after_ids: Vec<(i64, i64)> = conn
+            .query_sync(
+                "SELECT seq,cursor_seq FROM inbox_delivery_events ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("seq").unwrap(),
+                    row.get_named("cursor_seq").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            event_ids, after_ids,
+            "adoption must not regenerate event cursors"
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM project_sibling_suggestions WHERE project_a_id=2 AND project_b_id=10"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id=1 AND project_id=10"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_product_outbox WHERE project_id=1"
+            ),
+            0,
+        );
+        for (product_id, created_at) in [(1, 2), (2, 3)] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM recovery_product_outbox r JOIN projects p ON p.id=r.project_id \
+                     WHERE r.product_id={product_id} AND r.project_id=10 AND r.project_slug='later-proj' \
+                     AND r.project_human_key=p.human_key AND r.link_created_at={created_at}"
+                    )
+                ),
+                1,
+            );
+        }
+        assert!(
+            adoption_scalar(
+                &conn,
+                "SELECT version AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=10"
+            ) > retained_product_version
+        );
+        conn.execute_sync(
+            "DELETE FROM recovery_product_outbox WHERE version=?",
+            &[sqlmodel_core::Value::BigInt(retained_product_version)],
+        )
+        .unwrap();
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=10 AND product_uid='retained-product'"
+            ),
+            1,
+            "late acknowledgement must not erase the remapped retained snapshot"
+        );
+        for table in ["search_recipes", "query_history"] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM {table} WHERE scope_mode IN ('project','product') AND scope_id=10"
+                    )
+                ),
+                2
+            );
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM {table} WHERE scope_mode='global' AND scope_id=1"
+                    )
+                ),
+                1
+            );
+        }
+        assert!(
+            adoption_scalar(
+                &conn,
+                "SELECT rewrite_revision AS n FROM lexical_change_clock WHERE id=1"
+            ) > rewrite_before
+        );
+        assert!(!source_file.exists());
+        assert!(target_archive.join("messages/legacy.md").exists());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(source_archive.join("project.json")).unwrap()
+            )
+            .unwrap(),
+            metadata
+        );
+        assert!(source_archive.join("aliases.json").exists());
+        let tracked = git_output_text(&config.storage_root, &["ls-files"]).unwrap();
+        assert!(
+            !tracked
+                .lines()
+                .any(|path| path == "projects/src-proj/messages/legacy.md")
+        );
+        assert!(
+            tracked
+                .lines()
+                .any(|path| path == "projects/later-proj/messages/legacy.md")
+        );
+        assert!(
+            tracked
+                .lines()
+                .any(|path| path == "projects/later-proj/messages/untracked.md"),
+            "an untracked source must not prevent the adoption commit"
+        );
+        mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+            if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Agent(agent) = record {
+                assert_eq!(
+                    agent.project.id, 99,
+                    "unrelated checkpoint remains unchanged"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn integration_projects_adopt_rolls_back_sql_files_aliases_and_derived_state() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for failure in ["sql", "first_move", "before_commit"] {
+            let (_directory, conn, config) = project_adoption_fixture(false);
+            let source = config.storage_root.join("projects/src-proj/messages");
+            let target = config.storage_root.join("projects/dst-proj");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            for name in ["a.md", "b.md"] {
+                std::fs::write(source.join(name), name).unwrap();
+            }
+            let aliases = b"{\"former_slugs\":[\"existing\"],\"keep\":true}";
+            std::fs::write(target.join("aliases.json"), aliases).unwrap();
+            let clock = adoption_scalar(
+                &conn,
+                "SELECT revision AS n FROM lexical_change_clock WHERE id=1",
+            );
+            match failure {
+                "sql" => conn.execute_raw("CREATE TRIGGER reject_adoption BEFORE UPDATE ON file_reservations BEGIN SELECT RAISE(ABORT, 'injected adoption SQL failure'); END;").unwrap(),
+                "first_move" => PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(|| Err(CliError::Other("injected first move failure".to_string()))))),
+                "before_commit" => PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(|| Err(CliError::Other("injected pre-commit failure".to_string()))))),
+                _ => unreachable!(),
+            }
+            let error =
+                handle_projects_adopt_with_conn(&conn, &config, "src-proj", "dst-proj", true, true)
+                    .expect_err("scheduled failure must abort adoption");
+            assert!(error.to_string().contains("injected"), "{failure}: {error}");
+            assert!(PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow(Option::is_none));
+            assert!(PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow(Option::is_none));
+            for table in ["agents", "messages", "file_reservations"] {
+                assert_eq!(
+                    adoption_scalar(
+                        &conn,
+                        &format!("SELECT COUNT(*) AS n FROM {table} WHERE project_id=1")
+                    ),
+                    1,
+                    "{failure}: {table}"
+                );
+            }
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    "SELECT revision AS n FROM lexical_change_clock WHERE id=1"
+                ),
+                clock,
+                "derived index state rolls back"
+            );
+            for name in ["a.md", "b.md"] {
+                assert_eq!(std::fs::read(source.join(name)).unwrap(), name.as_bytes());
+                assert!(!target.join("messages").join(name).exists());
+            }
+            assert_eq!(std::fs::read(target.join("aliases.json")).unwrap(), aliases);
+            conn.execute_raw("BEGIN IMMEDIATE; ROLLBACK;")
+                .expect("failed adoption releases the transaction");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn integration_projects_adopt_refuses_ambiguous_or_identity_bound_state_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for case in [
+            "archive_collision",
+            "profile",
+            "envelope",
+            "claim",
+            "cursor",
+            "sibling",
+            "recovery",
+            "thread",
+            "project_identity",
+            "target_project_identity",
+            "target_profile",
+            "product_recovery_identity",
+            "product_recovery_reused_uid",
+            "product_recovery_reused_name",
+            "product_recovery_collision",
+            "product_recovery_archive",
+        ] {
+            let (_directory, conn, config) =
+                project_adoption_fixture(case == "product_recovery_archive");
+            let source = config.storage_root.join("projects/src-proj");
+            let target = config.storage_root.join("projects/dst-proj");
+            std::fs::create_dir_all(source.join("messages")).unwrap();
+            std::fs::write(source.join("messages/a.md"), "first source file").unwrap();
+            std::fs::write(source.join("messages/b.md"), "second source file").unwrap();
+            let expected = match case {
+                "archive_collision" => {
+                    std::fs::create_dir_all(target.join("messages")).unwrap();
+                    std::fs::write(target.join("messages/b.md"), "keep target bytes").unwrap();
+                    "archive conflict"
+                }
+                "profile" => {
+                    std::fs::create_dir_all(source.join("agents/SrcAgent")).unwrap();
+                    std::fs::write(
+                        source.join("agents/SrcAgent/profile.json"),
+                        "{\"id\":1,\"project_id\":1,\"deregistered_at\":50}",
+                    )
+                    .unwrap();
+                    "identity-bearing archive"
+                }
+                "envelope" => {
+                    std::fs::write(
+                        source.join("messages/b.md"),
+                        "---json\n{\"project\":1}\n---\nbody",
+                    )
+                    .unwrap();
+                    "immutable message envelopes"
+                }
+                "claim" => {
+                    conn.execute_raw("INSERT INTO idempotency_keys(project_id,tool,idempotency_key,payload_fingerprint,result_json,created_ts,expires_ts) VALUES(1,'send_message','retry','original','{\"project_id\":1}',1,9223372036854775807)").unwrap();
+                    "unexpired idempotency"
+                }
+                "cursor" => {
+                    conn.execute_raw("INSERT INTO inbox_delivery_cursor_state(project_id,scope,scope_id,tail_seq,pruned_through_seq) VALUES(1,'agent',1,80,30),(2,'agent',1,90,40)").unwrap();
+                    "conflicting agent cursor"
+                }
+                "sibling" => {
+                    conn.execute_raw("INSERT INTO projects(id,slug,human_key,created_at) VALUES(3,'third','/third',1); INSERT INTO project_sibling_suggestions(project_a_id,project_b_id,score,status,rationale,created_ts,evaluated_ts) VALUES(1,3,0.8,'suggested','source',1,1),(2,3,0.9,'confirmed','target',2,2);").unwrap();
+                    "sibling suggestions"
+                }
+                "recovery" => {
+                    mcp_agent_mail_db::recovery_state::ensure_checkpoint(
+                        &conn,
+                        &config.storage_root,
+                    )
+                    .unwrap();
+                    "archive recovery history"
+                }
+                "product_recovery_identity" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1); \
+                         UPDATE recovery_product_outbox SET product_uid='reused-product' WHERE project_id=1",
+                    ).unwrap();
+                    "pending product recovery identity"
+                }
+                "product_recovery_reused_uid" | "product_recovery_reused_name" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1); \
+                         DELETE FROM product_project_links WHERE product_id=5; DELETE FROM products WHERE id=5",
+                    ).unwrap();
+                    let (uid, name) = if case == "product_recovery_reused_uid" {
+                        ("product", "Other product")
+                    } else {
+                        ("other-product", "Product")
+                    };
+                    conn.execute_sync(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(6,?,?,1)",
+                        &[
+                            sqlmodel_core::Value::Text(uid.to_string()),
+                            sqlmodel_core::Value::Text(name.to_string()),
+                        ],
+                    )
+                    .unwrap();
+                    "pending product recovery identity"
+                }
+                "product_recovery_collision" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1),(5,2,2); \
+                         DELETE FROM product_project_links WHERE product_id=5 AND project_id=2",
+                    ).unwrap();
+                    "conflicting pending product associations"
+                }
+                "product_recovery_archive" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1)",
+                    ).unwrap();
+                    mcp_agent_mail_db::recovery_state::persist_product(
+                        &conn,
+                        &config.storage_root,
+                        5,
+                    )
+                    .unwrap();
+                    "archive recovery history"
+                }
+                "thread" => {
+                    let project = find_project_for_adopt(&conn, "src-proj").unwrap();
+                    let identity = mcp_agent_mail_db::recovery_state::ProjectIdentity {
+                        id: project.id,
+                        slug: project.slug,
+                        human_key: project.human_key,
+                    };
+                    let assignment = mcp_agent_mail_db::recovery_state::ThreadAssignmentRecord {
+                        message_id: 1,
+                        message_project: identity.clone(),
+                        sender: mcp_agent_mail_db::recovery_state::AgentIdentity {
+                            id: 1,
+                            name: "SrcAgent".to_string(),
+                            project: identity,
+                        },
+                        message_created_ts: 1,
+                        message_subject: "Subject".to_string(),
+                        message_body_sha256: "0".repeat(64),
+                        message_body_prefix: String::new(),
+                        original_thread_id: None,
+                        thread_id: "moved-thread".to_string(),
+                        revision: 1,
+                    };
+                    conn.execute_sync("INSERT INTO message_thread_assignments(message_id,assignment_json) VALUES(1,?)", &[sqlmodel_core::Value::Text(serde_json::to_string(&assignment).unwrap())]).unwrap();
+                    "retained logical thread history"
+                }
+                "project_identity" => {
+                    std::fs::write(
+                        source.join("project.json"),
+                        "{\"id\":900,\"slug\":\"src-proj\",\"human_key\":\"/elsewhere\"}",
+                    )
+                    .unwrap();
+                    "conflicting identity"
+                }
+                "target_project_identity" => {
+                    std::fs::create_dir_all(&target).unwrap();
+                    std::fs::write(
+                        target.join("project.json"),
+                        "{\"id\":900,\"slug\":\"dst-proj\",\"human_key\":\"/elsewhere\"}",
+                    )
+                    .unwrap();
+                    "conflicting identity"
+                }
+                "target_profile" => {
+                    std::fs::create_dir_all(target.join("agents/srcagent")).unwrap();
+                    std::fs::write(
+                        target.join("agents/srcagent/profile.json"),
+                        "{\"id\":900,\"project_id\":2}",
+                    )
+                    .unwrap();
+                    "history for a source agent"
+                }
+                _ => unreachable!(),
+            };
+            let source_files: Vec<(PathBuf, Vec<u8>)> = collect_files_recursive(&source)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            for apply in [false, true] {
+                let error = handle_projects_adopt_with_conn(
+                    &conn, &config, "src-proj", "dst-proj", true, apply,
+                )
+                .expect_err("dry-run and apply must both reject the same unsupported state");
+                assert!(
+                    error.to_string().contains(expected),
+                    "{case}/{apply}: {error}"
+                );
+                assert_eq!(
+                    adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=1"),
+                    1
+                );
+                assert_eq!(
+                    adoption_scalar(&conn, "SELECT project_id AS n FROM messages WHERE id=1"),
+                    1
+                );
+                for (path, bytes) in &source_files {
+                    assert_eq!(&std::fs::read(path).unwrap(), bytes);
+                }
+                assert!(!target.join("messages/a.md").exists());
+                assert!(!target.join("aliases.json").exists());
+                if case == "archive_collision" {
+                    assert_eq!(
+                        std::fs::read(target.join("messages/b.md")).unwrap(),
+                        b"keep target bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_projects_adopt_dry_run_refuses_linked_aliases_without_touching_target() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (directory, conn, config) = project_adoption_fixture(false);
+        let target = config.storage_root.join("projects/dst-proj");
+        std::fs::create_dir_all(&target).unwrap();
+        let external = directory.path().join("external-aliases.json");
+        std::fs::write(&external, "{\"former_slugs\":[\"external\"]}").unwrap();
+        std::os::unix::fs::symlink(&external, target.join("aliases.json")).unwrap();
+        for apply in [false, true] {
+            assert!(
+                handle_projects_adopt_with_conn(
+                    &conn, &config, "src-proj", "dst-proj", true, apply
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read(&external).unwrap(),
+                b"{\"former_slugs\":[\"external\"]}"
+            );
+            assert_eq!(
+                adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=1"),
+                1
+            );
+        }
     }
 
     #[test]
@@ -80988,6 +85293,7 @@ startup_timeout_sec = 42
             "--model",
             "--reserve",
             "--inbox-limit",
+            "--show-token",
             "--json",
         ] {
             assert!(
@@ -81504,6 +85810,63 @@ startup_timeout_sec = 42
     }
 
     // ── Contacts integration tests ───────────────────────────────────────
+
+    #[test]
+    fn gh404_direct_contacts_preserve_the_latest_decision() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        let conn = seed_acks_and_reservations_db(&directory.path().join("mailbox.sqlite3"));
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        let _capture = ftui_runtime::StdioCapture::install().unwrap();
+        handle_contacts_with_conn_and_recovery(
+            &conn,
+            ContactsCommand::Request {
+                project_key: "test-proj".to_string(),
+                from_agent: "BlueLake".to_string(),
+                to_agent: "RedFox".to_string(),
+                reason: "durable direct request".to_string(),
+                ttl_seconds: 3600,
+                format: None,
+                json: true,
+            },
+            Some(&root),
+        )
+        .unwrap();
+        for accept in [true, false] {
+            handle_contacts_with_conn_and_recovery(
+                &conn,
+                ContactsCommand::Respond {
+                    project_key: "test-proj".to_string(),
+                    agent_name: "RedFox".to_string(),
+                    from_agent: "BlueLake".to_string(),
+                    accept,
+                    reject: !accept,
+                    ttl_seconds: 3600,
+                    format: None,
+                    json: true,
+                },
+                Some(&root),
+            )
+            .unwrap();
+        }
+        let mut contacts = Vec::new();
+        mcp_agent_mail_db::recovery_state::visit_records(&root, |record| {
+            if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Contact(contact) = record {
+                contacts.push(contact);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].status, "blocked");
+        assert_eq!(contacts[0].from.name, "BlueLake");
+        assert_eq!(contacts[0].to.name, "RedFox");
+        assert_eq!(contacts[0].reason, "durable direct request");
+        assert!(contacts[0].expires_ts.is_some());
+    }
 
     #[test]
     fn integration_contacts_request_creates_link() {
@@ -82230,6 +86593,202 @@ startup_timeout_sec = 42
         let canonical_tmpdir = real_tmpdir.canonicalize().expect("canonicalize tempdir");
         assert_eq!(snapshot.path().parent(), Some(canonical_tmpdir.as_path()));
         assert!(snapshot.path().is_dir());
+    }
+
+    #[test]
+    fn canonical_mailbox_snapshots_clean_up_after_reads_and_errors() {
+        const CHILD_ENV: &str = "AM_TEST_CANONICAL_SNAPSHOT_CLEANUP_FIXTURE";
+        const CHILD_TEST: &str =
+            "tests::canonical_mailbox_snapshots_clean_up_after_reads_and_errors";
+        const CHILD_COMPLETE: &str = "canonical-snapshot-cleanup-child-complete";
+
+        fn exercise_private_pool(pool: &mcp_agent_mail_db::DbPool) -> PathBuf {
+            let config = mcp_agent_mail_db::DbPoolConfig {
+                database_url: sqlite_url_from_path(Path::new(pool.sqlite_path())),
+                storage_root: Some(pool.storage_root().to_path_buf()),
+                ..mcp_agent_mail_db::DbPoolConfig::from_env()
+            };
+            assert!(
+                mcp_agent_mail_db::get_cached_pool(&config).is_none(),
+                "private snapshot pools must not acquire process-resident ownership"
+            );
+            block_on_async(|cx| async move {
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let rows = conn
+                    .query_sync("SELECT COUNT(*) AS count FROM messages", &[])
+                    .unwrap();
+                assert_eq!(rows[0].get_named::<i64>("count").unwrap(), 1);
+            });
+            Path::new(pool.sqlite_path())
+                .parent()
+                .unwrap()
+                .to_path_buf()
+        }
+
+        fn assert_private_pool_released(directory: &Path) {
+            assert!(
+                !directory.exists(),
+                "the pool owner must remove its snapshot"
+            );
+            #[cfg(target_os = "linux")]
+            {
+                let retained: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                    .filter(|target| {
+                        let target = target.to_string_lossy();
+                        Path::new(target.strip_suffix(" (deleted)").unwrap_or(&target))
+                            .starts_with(directory)
+                    })
+                    .collect();
+                assert!(
+                    retained.is_empty(),
+                    "pool drop must close snapshot descriptors before removing their files: {retained:?}"
+                );
+            }
+        }
+
+        if let Some(fixture) = std::env::var_os(CHILD_ENV) {
+            let fixture = PathBuf::from(fixture);
+            let temp_root = fixture.join("snapshots").canonicalize().unwrap();
+            assert_eq!(mcp_agent_mail_db::pool::snapshot_temp_root(), temp_root);
+            let storage_root = fixture.join("archive");
+            let messages = seed_archive_mailbox_project(&storage_root);
+            write_archive_mailbox_message(
+                &messages,
+                "cleanup__1.md",
+                1,
+                "Alice",
+                "Snapshot cleanup witness",
+                "normal",
+                "2026-03-22T00:00:00Z",
+                "archive snapshot payload",
+            );
+            let source_path = fixture.join("live.sqlite3");
+            let source =
+                mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap())
+                    .expect("create canonical live source");
+            source
+                .execute_raw(
+                    "PRAGMA journal_mode = DELETE;\n\
+                     CREATE TABLE messages(id INTEGER PRIMARY KEY);\n\
+                     INSERT INTO messages(id) VALUES (7);",
+                )
+                .expect("seed readable source with incomplete mailbox schema");
+            drop(source);
+            let source_before = sqlite_family_bytes_for_cli_open_test(&source_path);
+
+            for _ in 0..2 {
+                let archive = CanonicalSnapshotSource::archive_snapshot(
+                    source_path.clone(),
+                    &storage_root,
+                    None,
+                    "snapshot cleanup test",
+                )
+                .expect("reconstruct private archive snapshot");
+                let directory = archive.actual_path().parent().unwrap().to_path_buf();
+                assert_eq!(directory.parent(), Some(temp_root.as_path()));
+                let reader = archive.open_read_only("snapshot cleanup test").unwrap();
+                let rows = reader
+                    .query_sync("SELECT subject FROM messages", &[])
+                    .expect("read archive snapshot");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].get_named::<String>("subject").unwrap(),
+                    "Snapshot cleanup witness"
+                );
+                drop(reader);
+                drop(archive);
+                assert!(!directory.exists(), "completed archive reads must clean up");
+
+                let full = CanonicalSnapshotSource::live_full_sqlite_snapshot(
+                    source_path.clone(),
+                    &source_path,
+                    "snapshot cleanup test",
+                )
+                .expect("materialize a full private snapshot");
+                let directory = full.actual_path().parent().unwrap().to_path_buf();
+                assert_eq!(directory.parent(), Some(temp_root.as_path()));
+                let reader = full.open_read_only("snapshot cleanup test").unwrap();
+                let rows = reader.query_sync("SELECT id FROM messages", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 7);
+                drop(reader);
+                drop(full);
+                assert!(
+                    !directory.exists(),
+                    "completed full snapshots must clean up"
+                );
+
+                // This fails after both the archive directory and a full live
+                // salvage copy exist, matching the degraded CLI error path.
+                let error = CanonicalSnapshotSource::archive_snapshot(
+                    source_path.clone(),
+                    &storage_root,
+                    Some(&source_path),
+                    "snapshot cleanup test",
+                )
+                .expect_err("the incomplete live schema must refuse reconstruction");
+                assert!(
+                    error.to_string().contains("messages schema is incomplete"),
+                    "unexpected reconstruction failure: {error}"
+                );
+                assert!(
+                    std::fs::read_dir(&temp_root).unwrap().next().is_none(),
+                    "failed reads must clean up both salvage and mailbox snapshots"
+                );
+            }
+
+            let missing_source_url = sqlite_url_from_path(&fixture.join("missing-live.sqlite3"));
+            let read_pool = open_db_async_canonical_read_with_database_url(
+                &missing_source_url,
+                Some(&storage_root),
+                "snapshot pool cleanup test",
+            )
+            .expect("open private asynchronous archive reader");
+            let directory = exercise_private_pool(read_pool.pool());
+            drop(read_pool);
+            assert_private_pool_released(&directory);
+
+            let read_db_pool = open_db_sync_async_canonical_read_with_database_url(
+                &missing_source_url,
+                Some(&storage_root),
+                "snapshot pool cleanup test",
+            )
+            .expect("open private synchronous/asynchronous archive reader");
+            let directory = exercise_private_pool(read_db_pool.pool());
+            drop(read_db_pool);
+            assert_private_pool_released(&directory);
+            assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
+            assert_eq!(
+                sqlite_family_bytes_for_cli_open_test(&source_path),
+                source_before,
+                "scratch cleanup must leave the live mailbox bytes unchanged"
+            );
+            println!("{CHILD_COMPLETE}");
+            return;
+        }
+
+        let fixture = tempfile::tempdir().unwrap();
+        let temp_root = fixture.path().join("snapshots");
+        std::fs::create_dir(&temp_root).unwrap();
+        let temp_root = temp_root.canonicalize().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--nocapture"])
+            .env(CHILD_ENV, fixture.path())
+            .env("TMPDIR", &temp_root)
+            .env("TEMP", &temp_root)
+            .env("TMP", &temp_root)
+            .output()
+            .expect("run isolated canonical snapshot cleanup test");
+        assert!(
+            output.status.success(),
+            "canonical snapshot cleanup child failed: {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD_COMPLETE));
+        assert!(std::fs::read_dir(&temp_root).unwrap().next().is_none());
     }
 
     #[test]
@@ -86009,6 +90568,110 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn inbox_events_read_schema_reports_pre_v40_upgrade_without_writes() {
+        fn check(conn: &impl mcp_agent_mail_db::pool::SyncQuery) {
+            conn.execute_raw(
+                "CREATE TABLE inbox_delivery_events(seq INTEGER PRIMARY KEY, \
+                 project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, \
+                 delivered_ts INTEGER); \
+                 INSERT INTO inbox_delivery_events VALUES(7,1,2,3,'to',4); \
+                 PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("v40_inbox_delivery_cursor_seek"), "{error}");
+            assert!(error.contains("cursor_seq"), "{error}");
+            assert!(error.contains("am serve-http"), "{error}");
+            assert!(error.contains("am migrate"), "{error}");
+            assert!(
+                conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events LIMIT 0", &[])
+                    .is_err(),
+                "the read gate must leave the legacy schema unchanged"
+            );
+            assert_eq!(
+                conn.query_sync("SELECT seq FROM inbox_delivery_events", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("seq")
+                    .unwrap(),
+                7
+            );
+        }
+        check(&mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap());
+        check(&mcp_agent_mail_db::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
+    fn inbox_events_read_schema_requires_both_cursor_seek_indexes() {
+        fn check(conn: &impl mcp_agent_mail_db::pool::SyncQuery) {
+            conn.execute_raw(
+                "CREATE TABLE inbox_delivery_events(seq INTEGER PRIMARY KEY, \
+                 project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, \
+                 delivered_ts INTEGER, cursor_seq INTEGER GENERATED ALWAYS AS(seq) VIRTUAL); \
+                 CREATE INDEX idx_inbox_delivery_events_agent_cursor_seq \
+                 ON inbox_delivery_events(agent_id,cursor_seq); \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(project_id,kind,cursor_seq); \
+                 INSERT INTO inbox_delivery_events(seq,project_id,agent_id,message_id,kind,delivered_ts) \
+                 VALUES(7,1,2,3,'to',4); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            require_inbox_events_read_schema(conn).unwrap();
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 DROP INDEX idx_inbox_delivery_events_agent_cursor_seq; PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("idx_inbox_delivery_events_agent_cursor_seq"),
+                "{error}"
+            );
+            assert!(error.contains("am migrate"), "{error}");
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 CREATE INDEX idx_inbox_delivery_events_agent_cursor_seq \
+                 ON inbox_delivery_events(agent_id,cursor_seq); \
+                 DROP INDEX idx_inbox_delivery_events_project_kind_cursor_seq; \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(cursor_seq,project_id,kind); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("idx_inbox_delivery_events_project_kind_cursor_seq"),
+                "{error}"
+            );
+            assert!(error.contains("am migrate"), "{error}");
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 DROP INDEX idx_inbox_delivery_events_project_kind_cursor_seq; \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(project_id,kind,cursor_seq); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            require_inbox_events_read_schema(conn).unwrap();
+            assert_eq!(
+                conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("cursor_seq")
+                    .unwrap(),
+                7
+            );
+        }
+        check(&mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap());
+        check(&mcp_agent_mail_db::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
     fn sqlite_conn_supports_mail_inbox_reads_accepts_minimal_inbox_schema() {
         let conn = mcp_agent_mail_db::DbConn::open_memory().expect("open memory db");
         for sql in [
@@ -86669,6 +91332,7 @@ startup_timeout_sec = 42
             &db_url,
             Some(&storage_root),
             "list-projects under live server",
+            CanonicalReadRequirement::ArchiveFallback,
         )
         .expect("read-only canonical DB open should not conflict with live server lock");
 
@@ -86924,6 +91588,33 @@ startup_timeout_sec = 42
         let (message_count, max_message_id) = sqlite_message_stats(&db_path);
         assert_eq!(message_count, 1);
         assert_eq!(max_message_id, 1);
+    }
+
+    #[test]
+    fn recover_sqlite_file_refuses_archive_only_state_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_root = dir.path().join("storage");
+        let db_path = dir.path().join("storage.sqlite3");
+        seed_archive_mailbox_project(&storage_root);
+        let damaged = b"original unreadable mailbox with unknown DB-only state";
+        std::fs::write(&db_path, damaged).unwrap();
+
+        let error = recover_sqlite_file_with_storage_root(&db_path, Some(&storage_root))
+            .expect_err("automatic recovery must not accept loss of DB-only state");
+        assert!(error.to_string().contains("--allow-state-loss"), "{error}");
+        assert_eq!(std::fs::read(&db_path).unwrap(), damaged);
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".reconstruct-failed-")
+                }),
+            "automatic refusal must retain the unpromoted candidate"
+        );
     }
 
     #[test]
@@ -87494,7 +92185,7 @@ startup_timeout_sec = 42
                 // Run doctor repair (not dry_run)
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
                 let result =
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
                 assert!(result.is_ok(), "repair failed: {result:?}");
 
                 // Verify .bak sibling exists
@@ -87568,7 +92259,7 @@ startup_timeout_sec = 42
                 drop(conn);
 
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair");
 
                 // Verify the .bak is a valid DB that passes quick_check
@@ -87619,7 +92310,7 @@ startup_timeout_sec = 42
 
                 let capture = ftui_runtime::StdioCapture::install().unwrap();
                 let result =
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
                 let output = capture.drain_to_string();
 
                 // Repair should still complete (non-fatal .bak failure)
@@ -87698,7 +92389,7 @@ startup_timeout_sec = 42
                 drop(conn);
 
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair");
 
                 let timestamped_backup =
@@ -87789,7 +92480,7 @@ startup_timeout_sec = 42
         std::fs::write(&shm_path, b"stale-shm").expect("write stale shm");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
             .expect("repair should clean header-only WAL before orphan cleanup");
         let output = capture.drain_to_string();
 
@@ -87864,7 +92555,7 @@ startup_timeout_sec = 42
                 std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("corrupt primary db");
 
                 let capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair should recover from sibling backup");
                 let output = capture.drain_to_string();
 
@@ -87899,7 +92590,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
         let output = capture.drain_to_string();
         let err = result.expect_err("repair should fail closed when no archive or backup exists");
         let err_text = err.to_string();
@@ -87972,8 +92663,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let _capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
 
         let verify =
             mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).expect("reopen db");
@@ -88168,7 +92858,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, true, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, true, true)
             .expect("dry-run repair");
         let output = capture.drain_to_string();
 
@@ -88249,8 +92939,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
         let output = capture.drain_to_string();
 
         let verify =
@@ -88327,11 +93016,11 @@ startup_timeout_sec = 42
             &db_url,
             dir.path(),
             &backup_dir,
-            None,
             false,
             true,
             DoctorRepairOptions {
                 prune_orphan_recipients: true,
+                ..DoctorRepairOptions::default()
             },
         )
         .expect("repair with prune");
@@ -88396,8 +93085,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
         let output = capture.drain_to_string();
 
         let verify =
@@ -90589,35 +95277,6 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
         params.signing_key.as_deref(),
         params.signing_public_out.as_deref(),
     )?;
-    struct SnapshotCleanupGuard {
-        path: PathBuf,
-        cleaned: bool,
-    }
-
-    impl SnapshotCleanupGuard {
-        fn new(path: PathBuf) -> Self {
-            Self {
-                path,
-                cleaned: false,
-            }
-        }
-
-        fn try_cleanup(&mut self) -> std::io::Result<()> {
-            if self.cleaned {
-                return Ok(());
-            }
-            cleanup_sqlite_artifact_family(&self.path)?;
-            self.cleaned = true;
-            Ok(())
-        }
-    }
-
-    impl Drop for SnapshotCleanupGuard {
-        fn drop(&mut self) {
-            let _ = self.try_cleanup();
-        }
-    }
-
     validate_share_archive_options(params.zip, &params.age_recipients)?;
 
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -90630,6 +95289,7 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
         &config.storage_root,
         true,
         "share export",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let source_path = source.reported_path().display().to_string();
 
@@ -90701,17 +95361,39 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
 
     // 1. Snapshot + scope + scrub + finalize
     ftui_runtime::ftui_println!("Creating snapshot...");
-    let snapshot_path = output.join("_snapshot.sqlite3");
-    if snapshot_path.exists() {
-        std::fs::remove_file(&snapshot_path)?;
+    let output_path = std::fs::canonicalize(output)?;
+    let staging_parent = output_path.parent().ok_or_else(|| {
+        CliError::Other("share export requires a bundle directory with a parent".to_string())
+    })?;
+    // The finalizer renames private namespace files into its retention root.
+    // Keep both beside the bundle on one filesystem, even if TMPDIR is elsewhere.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".share-export-private.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let mut snapshot_cleanup = SnapshotCleanupGuard::new(snapshot_path.clone());
-    let snap_ctx = source.create_share_snapshot_context(
+    let snapshot_stage = builder.tempdir_in(staging_parent)?;
+    let snapshot_path = snapshot_stage.path().join("_snapshot.sqlite3");
+    let snap_ctx = match source.create_share_snapshot_context_with_progress(
         &snapshot_path,
         &params.projects,
         params.scrub_preset,
         share::SnapshotPurpose::Publish,
-    )?;
+        staging_parent,
+        &mut |_| Ok(()),
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            let retained = snapshot_stage.keep();
+            return Err(CliError::Other(format!(
+                "{error}; failed private share snapshot retained at {}",
+                retained.display()
+            )));
+        }
+    };
 
     ftui_runtime::ftui_println!("  Projects: {} kept", snap_ctx.scope.projects.len());
     ftui_runtime::ftui_println!(
@@ -90777,7 +95459,7 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
     }
 
     // 11. Clean up snapshot
-    snapshot_cleanup.try_cleanup()?;
+    snapshot_stage.close()?;
 
     let zip_path = if params.zip {
         ensure_share_zip_target_absent(output, !params.age_recipients.is_empty())?
@@ -90826,6 +95508,7 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
         &config.storage_root,
         true,
         "share update",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let source_path = source.reported_path().display().to_string();
 
@@ -93429,6 +98112,7 @@ fn archive_save_state_with_progress(
         storage_root,
         storage_root_is_explicit,
         "archive save",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let timestamp = Utc::now();
     let timestamp = timestamp.with_nanosecond(0).unwrap_or(timestamp);
@@ -94387,6 +99071,7 @@ fn handle_doctor_repair(
     dry_run: bool,
     yes: bool,
     backup_dir: Option<PathBuf>,
+    json: bool,
     prune_orphan_recipients: bool,
     allow_live_owner: bool,
     take_ownership: bool,
@@ -94398,23 +99083,36 @@ fn handle_doctor_repair(
     // mailbox unless the operator drained it first (or passed --allow-live-owner).
     // br-z41ij: --take-ownership performs a supervised takeover of a provably
     // dead owner instead of refusing forever.
-    enforce_supervised_owner_guard(
-        database_url,
-        &config.storage_root,
-        "repair",
-        dry_run,
-        allow_live_owner,
-        take_ownership,
-    )?;
+    if let Some(project_selector) = project.as_deref() {
+        doctor_scoped_repair::enforce_scoped_supervised_owner_guard(
+            database_url,
+            &config.storage_root,
+            project_selector,
+            dry_run,
+            json,
+            allow_live_owner,
+            take_ownership,
+        )?;
+    } else {
+        enforce_supervised_owner_guard(
+            database_url,
+            &config.storage_root,
+            "repair",
+            dry_run,
+            allow_live_owner,
+            take_ownership,
+        )?;
+    }
     let bak_dir = backup_dir.unwrap_or_else(|| config.storage_root.join("backups"));
     handle_doctor_repair_with_options(
         database_url,
         &config.storage_root,
         &bak_dir,
-        project,
         dry_run,
         yes,
         DoctorRepairOptions {
+            project,
+            json,
             prune_orphan_recipients,
         },
     )
@@ -94425,8 +99123,14 @@ fn handle_doctor_repair(
 /// Kept on its own struct so callers and tests cannot silently drift the flag
 /// surface as new options land.  All fields default to safe (data-preserving)
 /// behavior.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DoctorRepairOptions {
+    /// Optional single-project selector (`am doctor repair <PROJECT>`).
+    /// When `Some(_)`, repair is strictly confined to that canonical project
+    /// and never widens to the entire store (empty/whitespace selectors fail closed).
+    pub project: Option<String>,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
     /// Issue #113: also delete `message_recipients` rows whose `agent_id` no
     /// longer exists.  Off by default — see the CLI flag docs for context.
     pub prune_orphan_recipients: bool,
@@ -94437,7 +99141,6 @@ fn handle_doctor_repair_with(
     database_url: &str,
     storage_root: &Path,
     backup_dir: &Path,
-    project: Option<String>,
     dry_run: bool,
     yes: bool,
 ) -> CliResult<()> {
@@ -94445,7 +99148,6 @@ fn handle_doctor_repair_with(
         database_url,
         storage_root,
         backup_dir,
-        project,
         dry_run,
         yes,
         DoctorRepairOptions::default(),
@@ -94596,24 +99298,26 @@ fn handle_doctor_repair_with_options(
     database_url: &str,
     storage_root: &Path,
     backup_dir: &Path,
-    project: Option<String>,
     dry_run: bool,
     yes: bool,
     options: DoctorRepairOptions,
 ) -> CliResult<()> {
+    if let Some(project_selector) = options.project.as_deref() {
+        return doctor_scoped_repair::run_project_scoped_doctor_repair(
+            database_url,
+            storage_root,
+            backup_dir,
+            project_selector,
+            dry_run,
+            yes,
+            &options,
+        );
+    }
+
     let _mailbox_storage_root_lock =
         acquire_doctor_mailbox_activity_lock_for_storage_root(storage_root, dry_run)?;
     let _mailbox_sqlite_lock =
         acquire_doctor_mailbox_activity_lock_for_database_url(database_url, dry_run)?;
-    if let Some(project) = project
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Err(CliError::InvalidArgument(format!(
-            "scoped doctor repair is not implemented; rerun without a project selector (received {project:?})"
-        )));
-    }
 
     let repair_cfg = mcp_agent_mail_db::DbPoolConfig {
         database_url: database_url.to_string(),
@@ -94779,6 +99483,7 @@ fn handle_doctor_repair_with_options(
                 yes,
                 false,
                 false,
+                false,
             );
         }
         if dry_run {
@@ -94833,6 +99538,7 @@ fn handle_doctor_repair_with_options(
                     Some(storage_root),
                     false,
                     yes,
+                    false,
                     false,
                     false,
                 );
@@ -94914,6 +99620,7 @@ fn handle_doctor_repair_with_options(
                         yes,
                         false,
                         false,
+                        false,
                     );
                 }
                 ftui_runtime::ftui_println!(
@@ -94942,6 +99649,7 @@ fn handle_doctor_repair_with_options(
                         Some(storage_root),
                         false,
                         yes,
+                        false,
                         false,
                         false,
                     );
@@ -95033,6 +99741,7 @@ fn handle_doctor_repair_with_options(
                 yes,
                 false,
                 false,
+                false,
             );
         }
         Err(error) => {
@@ -95081,6 +99790,7 @@ fn handle_doctor_repair_with_options(
                 Some(storage_root),
                 false,
                 yes,
+                false,
                 false,
                 false,
             );
@@ -95189,10 +99899,6 @@ fn handle_doctor_repair_with_options(
                 return Err(CliError::ExitCode(1));
             }
         }
-    }
-
-    if let Some(ref slug) = project {
-        ftui_runtime::ftui_println!("  Scoped to project: {slug}");
     }
 
     // #122: a completed (non-dry-run) repair is the operator's
@@ -95383,6 +100089,7 @@ fn handle_doctor_reconstruct(
     allow_live_owner: bool,
     take_ownership: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     if reseed_receipt_chain && !dry_run && !yes {
         return Err(CliError::InvalidArgument(
@@ -95412,6 +100119,7 @@ fn handle_doctor_reconstruct(
         yes,
         json,
         reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -95444,7 +100152,15 @@ fn handle_doctor_reconstruct_locked(
     yes: bool,
     json: bool,
 ) -> CliResult<()> {
-    handle_doctor_reconstruct_locked_full(database_url, storage_root, dry_run, yes, json, false)
+    handle_doctor_reconstruct_locked_full(
+        database_url,
+        storage_root,
+        dry_run,
+        yes,
+        json,
+        false,
+        false,
+    )
 }
 
 fn handle_doctor_reconstruct_locked_full(
@@ -95454,6 +100170,7 @@ fn handle_doctor_reconstruct_locked_full(
     yes: bool,
     json: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     let db_path = doctor_reconstruct_db_path_from_database_url(database_url)?;
     handle_doctor_reconstruct_locked_with_path(
@@ -95463,6 +100180,7 @@ fn handle_doctor_reconstruct_locked_full(
         yes,
         json,
         reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -95473,6 +100191,7 @@ fn handle_doctor_reconstruct_locked_with_path(
     yes: bool,
     json: bool,
     reseed_receipt_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     let config = Config::from_env();
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -95522,6 +100241,7 @@ fn handle_doctor_reconstruct_locked_with_path(
         yes,
         json,
         dry_run && reseed_receipt_chain,
+        allow_state_loss,
     )
 }
 
@@ -95887,13 +100607,59 @@ struct DoctorSalvageArtifact {
     db_path: PathBuf,
     reported_path: PathBuf,
     detail: String,
-    _snapshot_source: Option<CanonicalSnapshotSource>,
+    // Boxed: the leased snapshot guard is large, and it would otherwise make
+    // `DoctorSalvageAttempt::Succeeded` several times the other variants.
+    _snapshot_source: Option<Box<CanonicalSnapshotSource>>,
 }
 
 #[derive(Debug)]
 enum DoctorSalvageAttempt {
+    /// Unrecoverable data permits an explicitly accepted archive-only rebuild.
     Failed(String),
+    /// Admission failures never authorize replacement, including with an override.
+    Refused {
+        source: PathBuf,
+        detail: String,
+    },
     Succeeded(DoctorSalvageArtifact),
+}
+
+fn doctor_salvage_source_error(
+    source: &Path,
+    operation: &str,
+    error: impl std::fmt::Display,
+) -> DoctorSalvageAttempt {
+    DoctorSalvageProbeFailure::from_error(operation, error).into_attempt(source)
+}
+
+#[derive(Debug)]
+enum DoctorSalvageProbeFailure {
+    Unrecoverable(String),
+    Refused(String),
+}
+
+impl DoctorSalvageProbeFailure {
+    fn from_error(operation: &str, error: impl std::fmt::Display) -> Self {
+        let message = error.to_string();
+        let detail = format!("{operation}: {message}");
+        if is_sqlite_corruption_error_message(&message) {
+            Self::Unrecoverable(detail)
+        } else {
+            Self::Refused(detail)
+        }
+    }
+
+    fn into_attempt(self, source: &Path) -> DoctorSalvageAttempt {
+        match self {
+            Self::Unrecoverable(detail) => {
+                DoctorSalvageAttempt::Failed(format!("{}: {detail}", source.display()))
+            }
+            Self::Refused(detail) => DoctorSalvageAttempt::Refused {
+                source: source.to_path_buf(),
+                detail,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95990,10 +100756,13 @@ fn attempt_readable_sqlite_salvage_source(
             ) {
                 Ok(source) => Some(source),
                 Err(error) => {
-                    return DoctorSalvageAttempt::Failed(format!(
-                        "{label} {} could not be materialized through guarded live FrankenSQLite access: {error}",
-                        sqlite_path.display()
-                    ));
+                    return doctor_salvage_source_error(
+                        sqlite_path,
+                        &format!(
+                            "{label} could not be materialized through guarded live FrankenSQLite access"
+                        ),
+                        error,
+                    );
                 }
             }
         }
@@ -96012,10 +100781,11 @@ fn attempt_readable_sqlite_salvage_source(
                 ) {
                     Ok(source) => Some(source),
                     Err(error) => {
-                        return DoctorSalvageAttempt::Failed(format!(
-                            "{label} {} could not be staged as a private family copy: {error}",
-                            sqlite_path.display()
-                        ));
+                        return doctor_salvage_source_error(
+                            sqlite_path,
+                            &format!("{label} could not be staged as a private family copy"),
+                            error,
+                        );
                     }
                 }
             }
@@ -96030,60 +100800,66 @@ fn attempt_readable_sqlite_salvage_source(
         match std::fs::symlink_metadata(readable_path) {
             Ok(metadata) if metadata.file_type().is_file() && metadata.nlink() == 1 => {}
             Ok(metadata) => {
-                return DoctorSalvageAttempt::Failed(format!(
-                    "{label} {} has {} hard links or is not a regular file and cannot be proven private",
-                    readable_path.display(),
-                    metadata.nlink()
-                ));
+                return DoctorSalvageAttempt::Refused {
+                    source: sqlite_path.to_path_buf(),
+                    detail: format!(
+                        "{label} {} has {} hard links or is not a regular file and cannot be proven private",
+                        readable_path.display(),
+                        metadata.nlink()
+                    ),
+                };
             }
             Err(error) => {
-                return DoctorSalvageAttempt::Failed(format!(
-                    "{label} {} could not be inspected before private canonical salvage: {error}",
-                    readable_path.display()
-                ));
+                return DoctorSalvageAttempt::Refused {
+                    source: sqlite_path.to_path_buf(),
+                    detail: format!(
+                        "{label} {} could not be inspected before private canonical salvage: {error}",
+                        readable_path.display()
+                    ),
+                };
             }
         }
     }
     let Some(readable_path_text) = readable_path.to_str() else {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} cannot be represented as an exact UTF-8 SQLite path",
-            sqlite_path.display()
-        ));
+        return DoctorSalvageAttempt::Refused {
+            source: sqlite_path.to_path_buf(),
+            detail: format!(
+                "{label} {} cannot be represented as an exact UTF-8 SQLite path",
+                sqlite_path.display()
+            ),
+        };
     };
     let config = sqlmodel_sqlite::SqliteConfig::file(readable_path_text.to_string())
         .flags(sqlmodel_sqlite::OpenFlags::read_only());
     let conn = match mcp_agent_mail_db::CanonicalDbConn::open(&config) {
         Ok(conn) => conn,
         Err(error) => {
-            return DoctorSalvageAttempt::Failed(format!(
-                "{label} {} could not be opened for private canonical salvage read: {error}",
-                readable_path.display()
-            ));
+            return doctor_salvage_source_error(
+                sqlite_path,
+                &format!("{label} could not be opened for private canonical salvage read"),
+                error,
+            );
         }
     };
     if let Err(error) = conn.execute_raw("PRAGMA query_only = ON;") {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} could not enforce private canonical query-only mode: {error}",
-            readable_path.display()
-        ));
+        return doctor_salvage_source_error(
+            sqlite_path,
+            &format!("{label} could not enforce private canonical query-only mode"),
+            error,
+        );
     }
     if let Err(error) = conn.query_sync("SELECT COUNT(*) AS cnt FROM sqlite_master", &[]) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a private canonical salvage probe: {error}",
-            readable_path.display()
-        ));
+        return doctor_salvage_source_error(
+            sqlite_path,
+            &format!("{label} failed a private canonical salvage probe"),
+            error,
+        );
     }
     if let Err(error) = probe_doctor_salvage_quick_check(&conn, sqlite_path) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a canonical salvage quick_check: {error}",
-            sqlite_path.display()
-        ));
+        return error.into_attempt(sqlite_path);
     }
     if let Err(error) = probe_doctor_salvage_tables(&conn, sqlite_path) {
-        return DoctorSalvageAttempt::Failed(format!(
-            "{label} {} failed a canonical salvage table scan: {error}",
-            sqlite_path.display()
-        ));
+        return error.into_attempt(sqlite_path);
     }
 
     let detail = match source_kind {
@@ -96100,45 +100876,49 @@ fn attempt_readable_sqlite_salvage_source(
         db_path: readable_path.to_path_buf(),
         reported_path: sqlite_path.to_path_buf(),
         detail,
-        _snapshot_source: snapshot_source,
+        _snapshot_source: snapshot_source.map(Box::new),
     })
 }
 
 fn probe_doctor_salvage_quick_check(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
     sqlite_path: &Path,
-) -> Result<(), String> {
-    #[cfg(not(test))]
-    let _ = sqlite_path;
-
+) -> Result<(), DoctorSalvageProbeFailure> {
     #[cfg(test)]
     if should_fail_doctor_salvage_quick_check(sqlite_path) {
-        return Err("simulated quick_check corruption".to_string());
+        return Err(DoctorSalvageProbeFailure::Unrecoverable(
+            "simulated quick_check corruption".to_string(),
+        ));
     }
 
     match sqlite_conn_quick_check_ok_canonical(conn) {
         Ok(true) => Ok(()),
-        Ok(false) => Err("PRAGMA quick_check did not return ok".to_string()),
-        Err(error) => Err(error.to_string()),
+        Ok(false) => Err(DoctorSalvageProbeFailure::Unrecoverable(format!(
+            "{} failed a canonical salvage quick_check: PRAGMA quick_check did not return ok",
+            sqlite_path.display()
+        ))),
+        Err(error) => Err(DoctorSalvageProbeFailure::from_error(
+            "canonical salvage quick_check failed",
+            error,
+        )),
     }
 }
 
 fn probe_doctor_salvage_tables(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
     sqlite_path: &Path,
-) -> Result<(), String> {
+) -> Result<(), DoctorSalvageProbeFailure> {
     #[cfg(not(test))]
     let _ = sqlite_path;
-
     let mut found_salvage_table = false;
     for table in DOCTOR_SALVAGE_PROBE_TABLES {
         let exists_sql = format!(
             "SELECT 1 AS exists_flag FROM sqlite_master \
              WHERE type = 'table' AND name = '{table}' LIMIT 1"
         );
-        let exists = conn
-            .query_sync(&exists_sql, &[])
-            .map_err(|error| format!("check {table} existence: {error}"))?;
+        let exists = conn.query_sync(&exists_sql, &[]).map_err(|error| {
+            DoctorSalvageProbeFailure::from_error(&format!("check {table} existence"), error)
+        })?;
         if exists.is_empty() {
             continue;
         }
@@ -96146,17 +100926,20 @@ fn probe_doctor_salvage_tables(
 
         #[cfg(test)]
         if should_fail_doctor_salvage_table_scan(sqlite_path, table) {
-            return Err(format!(
+            return Err(DoctorSalvageProbeFailure::Unrecoverable(format!(
                 "scan {table}: Query error: database disk image is malformed"
-            ));
+            )));
         }
 
         let scan_sql = format!("SELECT COUNT(*) AS row_count FROM {table}");
-        conn.query_sync(&scan_sql, &[])
-            .map_err(|error| format!("scan {table}: {error}"))?;
+        conn.query_sync(&scan_sql, &[]).map_err(|error| {
+            DoctorSalvageProbeFailure::from_error(&format!("scan {table}"), error)
+        })?;
     }
     if !found_salvage_table {
-        return Err("no expected Agent Mail salvage tables were present".to_string());
+        return Err(DoctorSalvageProbeFailure::Unrecoverable(
+            "no expected Agent Mail salvage tables were present".to_string(),
+        ));
     }
     Ok(())
 }
@@ -96259,11 +101042,10 @@ fn doctor_salvage_artifact_candidates(
             "standalone salvage artifact",
             os_string_with_suffix(file_name, ".salvage-"),
         ),
-        (
-            "reconstruct artifact",
-            os_string_with_suffix(file_name, ".reconstruct-"),
-        ),
     ];
+    // Unpromoted .reconstruct-* files, including .reconstruct-failed-*,
+    // cannot attest prior database-only state. Reusing a refused archive-only
+    // candidate as salvage would otherwise authorize the same loss on retry.
     let sidecar_suffixes = SQLITE_RECOVERY_SIDECAR_SUFFIXES.map(OsString::from);
 
     for (label, prefix) in prefixed_groups {
@@ -96316,6 +101098,7 @@ fn attempt_best_doctor_salvage_artifact_from_candidates(
             DoctorSalvageAttempt::Failed(detail) => {
                 failures.push(detail);
             }
+            refusal @ DoctorSalvageAttempt::Refused { .. } => return refusal,
         }
     }
 
@@ -96375,8 +101158,8 @@ enum DoctorReconstructSalvagePreview {
     NotMaterializable(String),
     /// The candidate validates and its DB-only rows would be merged.
     WouldMerge(PathBuf),
-    /// The candidate is corrupt/unreadable; the rebuild degrades to
-    /// archive-only and still promotes.
+    /// The candidate is corrupt/unreadable; archive-only promotion needs
+    /// validated checkpoint authority or explicit acceptance of unprotected state.
     WouldDegradeToArchiveOnly { source: PathBuf, detail: String },
     /// The real command would refuse on this candidate.
     WouldRefuse { source: PathBuf, detail: String },
@@ -96450,6 +101233,12 @@ fn doctor_reconstruct_salvage_preview(
         Some(DoctorSalvageAttempt::Failed(detail)) => {
             DoctorReconstructSalvagePreview::NotMaterializable(detail.clone())
         }
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => {
+            DoctorReconstructSalvagePreview::WouldRefuse {
+                source: source.clone(),
+                detail: detail.clone(),
+            }
+        }
         Some(DoctorSalvageAttempt::Succeeded(artifact)) => {
             let source = artifact.reported_path.clone();
             match mcp_agent_mail_db::classify_salvage_source(&artifact.db_path) {
@@ -96467,6 +101256,29 @@ fn doctor_reconstruct_salvage_preview(
     }
 }
 
+/// Keep the legacy source description separate from the completed merge outcome.
+fn doctor_reconstruct_salvage_result_json(
+    attempt: Option<&DoctorSalvageAttempt>,
+) -> serde_json::Value {
+    match attempt {
+        Some(DoctorSalvageAttempt::Succeeded(artifact)) => serde_json::json!({
+            "status": "ok",
+            "detail": artifact.detail,
+            "db_path": artifact.reported_path.display().to_string(),
+        }),
+        Some(DoctorSalvageAttempt::Failed(detail)) => serde_json::json!({
+            "status": "warn",
+            "detail": detail,
+        }),
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => serde_json::json!({
+            "status": "refused",
+            "detail": detail,
+            "db_path": source.display().to_string(),
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// Build the actual archive/salvage candidate in both preview and repair modes.
 /// The caller chooses a fresh scratch path; this never promotes a generation.
 fn build_doctor_reconstruct_candidate(
@@ -96474,10 +101286,16 @@ fn build_doctor_reconstruct_candidate(
     storage_root: &Path,
     salvage_attempt: Option<&DoctorSalvageAttempt>,
 ) -> CliResult<mcp_agent_mail_db::ReconstructStats> {
-    let salvage_db_path = salvage_attempt.and_then(|attempt| match attempt {
-        DoctorSalvageAttempt::Succeeded(artifact) => Some(artifact.db_path.as_path()),
-        DoctorSalvageAttempt::Failed(_) => None,
-    });
+    let salvage_db_path = match salvage_attempt {
+        Some(DoctorSalvageAttempt::Succeeded(artifact)) => Some(artifact.db_path.as_path()),
+        Some(DoctorSalvageAttempt::Refused { source, detail }) => {
+            return Err(CliError::Other(format!(
+                "salvage source {} failed admission; --allow-state-loss cannot override source safety: {detail}",
+                source.display()
+            )));
+        }
+        Some(DoctorSalvageAttempt::Failed(_)) | None => None,
+    };
     let reconstruct = salvage_db_path.map_or_else(
         || mcp_agent_mail_db::reconstruct_from_archive(candidate_path, storage_root),
         |private_salvage_db_path| {
@@ -96514,6 +101332,53 @@ fn build_doctor_reconstruct_candidate(
     Ok(stats)
 }
 
+fn doctor_reconstruct_state_policy(
+    stats: &mcp_agent_mail_db::ReconstructStats,
+    allow_state_loss: bool,
+) -> CliResult<()> {
+    if !allow_state_loss {
+        stats
+            .require_recovery_state()
+            .map_err(|error| CliError::Other(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn warn_doctor_reconstruct_state_loss(stats: &mcp_agent_mail_db::ReconstructStats) {
+    ftui_runtime::ftui_eprintln!(
+        "WARNING: --allow-state-loss accepts unavailable or incomplete recovery state."
+    );
+    for risk in stats.recovery_state_loss_risks() {
+        ftui_runtime::ftui_eprintln!("  State loss risk: {risk}");
+    }
+}
+
+fn print_doctor_reconstruct_recovery_state(stats: &mcp_agent_mail_db::ReconstructStats) {
+    ftui_runtime::ftui_println!(
+        "  Recovery checkpoint: {}",
+        if stats.recovery_checkpoint_complete {
+            "validated and complete"
+        } else if stats.recovery_checkpoint_present {
+            "baseline validated; publication incomplete"
+        } else {
+            "absent"
+        }
+    );
+    ftui_runtime::ftui_println!(
+        "  Archived state restored: {} receipt record(s), {} contact record(s)",
+        stats.archived_receipts,
+        stats.archived_contacts
+    );
+    if let Some(floor) = stats.delivery_cursor_reset_floor {
+        ftui_runtime::ftui_println!(
+            "  Delivery cursor reset floor: {floor}; older cursors expire and require resynchronization"
+        );
+    }
+    for limitation in stats.recovery_state_limitations() {
+        ftui_runtime::ftui_println!("  Recovery limitation: {limitation}");
+    }
+}
+
 fn handle_doctor_reconstruct_with(
     db_path_override: Option<&Path>,
     storage_root_override: Option<&Path>,
@@ -96521,6 +101386,7 @@ fn handle_doctor_reconstruct_with(
     yes: bool,
     json: bool,
     preview_reseed_broken_chain: bool,
+    allow_state_loss: bool,
 ) -> CliResult<()> {
     // Caller must acquire mailbox activity locks before invoking this helper
     // because it can replace the live SQLite file and reconcile archive state.
@@ -96643,28 +101509,31 @@ fn handle_doctor_reconstruct_with(
         let candidate_path = scratch.path().join("candidate.sqlite3");
         let salvage_attempt = doctor_reconstruct_salvage_attempt(&db_path);
         let salvage_preview = doctor_reconstruct_salvage_preview(salvage_attempt.as_ref());
-        let candidate = build_doctor_reconstruct_candidate(
+        let recovered = build_doctor_reconstruct_candidate(
             &candidate_path,
             &storage_root,
             salvage_attempt.as_ref(),
-        )
-        .and_then(|recovered| {
-            let continuity = mcp_agent_mail_db::forensics::validate_recovery_candidate_continuity(
-                &storage_root,
-                &db_path,
-                path_is_real_file(&db_path).then_some(db_path.as_path()),
-                &candidate_path,
-                preview_reseed_broken_chain,
-            )
-            .map_err(|error| CliError::Other(error.to_string()))?;
-            Ok((recovered, continuity))
-        });
+        );
+        let candidate = recovered
+            .as_ref()
+            .map_err(|error| CliError::Other(error.to_string()))
+            .and_then(|stats| {
+                doctor_reconstruct_state_policy(stats, allow_state_loss)?;
+                mcp_agent_mail_db::forensics::validate_recovery_candidate_continuity(
+                    &storage_root,
+                    &db_path,
+                    path_is_real_file(&db_path).then_some(db_path.as_path()),
+                    &candidate_path,
+                    preview_reseed_broken_chain,
+                )
+                .map_err(|error| CliError::Other(error.to_string()))
+            });
         let validation = match &candidate {
-            Ok((recovered, continuity)) => serde_json::json!({
+            Ok(continuity) => serde_json::json!({
                 "status": "valid", "would_refuse": false,
                 "recovered": continuity,
-                "parse_errors": recovered.parse_errors,
-                "warnings": recovered.warnings,
+                "parse_errors": recovered.as_ref().ok().map(|stats| stats.parse_errors),
+                "warnings": recovered.as_ref().ok().map(|stats| &stats.warnings),
             }),
             Err(error) => serde_json::json!({
                 "status": "would_refuse", "would_refuse": true, "detail": error.to_string(),
@@ -96688,6 +101557,16 @@ fn handle_doctor_reconstruct_with(
                         "unparseable_canonical_message_files": stats.unparseable_canonical_message_files,
                     },
                     "salvage": salvage_preview.to_json(),
+                    "salvage_outcome": recovered.as_ref().ok().map(|stats| &stats.salvage),
+                    "recovery_checkpoint_present": recovered.as_ref().ok().map(|stats| stats.recovery_checkpoint_present),
+                    "recovery_checkpoint_complete": recovered.as_ref().ok().map(|stats| stats.recovery_checkpoint_complete),
+                    "archived_receipts": recovered.as_ref().ok().map(|stats| stats.archived_receipts),
+                    "archived_contacts": recovered.as_ref().ok().map(|stats| stats.archived_contacts),
+                    "delivery_cursor_reset_floor": recovered.as_ref().ok().and_then(|stats| stats.delivery_cursor_reset_floor),
+                    "recovery_state_limitations": recovered.as_ref().ok().map(|stats| stats.recovery_state_limitations()),
+                    "requires_lossy_recovery": recovered.as_ref().ok().map(|stats| stats.requires_lossy_recovery()),
+                    "state_loss_risks": recovered.as_ref().ok().map(|stats| stats.recovery_state_loss_risks()),
+                    "allow_state_loss": allow_state_loss,
                     "candidate_validation": validation,
                     "would_reseed_receipt_chain": preview_reseed_broken_chain,
                     "actions_taken": 0,
@@ -96717,6 +101596,9 @@ fn handle_doctor_reconstruct_with(
             }
             ftui_runtime::ftui_println!("  Database path: {}", db_path.display());
             ftui_runtime::ftui_println!("  Salvage:       {}", salvage_preview.summary());
+            if let Ok(recovered) = &recovered {
+                print_doctor_reconstruct_recovery_state(recovered);
+            }
             match &candidate {
                 Ok(_) => ftui_runtime::ftui_println!(
                     "  Candidate:     passed full integrity and promotion continuity checks"
@@ -96724,6 +101606,12 @@ fn handle_doctor_reconstruct_with(
                 Err(error) => ftui_runtime::ftui_println!("  Candidate:     WOULD REFUSE: {error}"),
             }
             ftui_runtime::ftui_println!("No mailbox changes made; no candidate promoted.");
+        }
+        if allow_state_loss
+            && let Ok(stats) = &recovered
+            && stats.requires_lossy_recovery()
+        {
+            warn_doctor_reconstruct_state_loss(stats);
         }
         return candidate.map(|_| ());
     }
@@ -96794,6 +101682,53 @@ fn handle_doctor_reconstruct_with(
     let stats =
         build_doctor_reconstruct_candidate(&temp_db_path, &storage_root, salvage_attempt.as_ref())?;
 
+    // Judge the completed candidate, not the source preview: a source can
+    // become unreadable or its merge can roll back after initial admission.
+    if let Err(error) = doctor_reconstruct_state_policy(&stats, allow_state_loss) {
+        let quarantine = quarantine_refused_reconstruct_candidate(&db_path, &temp_db_path);
+        let candidate_path = match &quarantine {
+            Ok(Some(path)) => path.as_path(),
+            _ => temp_db_path.as_path(),
+        };
+        let quarantine_error = quarantine.as_ref().err();
+        if json {
+            ftui_runtime::ftui_println!(
+                "{}",
+                serde_json::json!({
+                    "status": "refused",
+                    "detail": error.to_string(),
+                    "db_path": db_path.display().to_string(),
+                    "candidate_path": candidate_path.display().to_string(),
+                    "quarantine_error": quarantine_error,
+                    "salvage": doctor_reconstruct_salvage_result_json(salvage_attempt.as_ref()),
+                    "salvage_outcome": stats.salvage,
+                    "recovery_checkpoint_present": stats.recovery_checkpoint_present,
+                    "recovery_checkpoint_complete": stats.recovery_checkpoint_complete,
+                    "archived_receipts": stats.archived_receipts,
+                    "archived_contacts": stats.archived_contacts,
+                    "delivery_cursor_reset_floor": stats.delivery_cursor_reset_floor,
+                    "recovery_state_limitations": stats.recovery_state_limitations(),
+                    "requires_lossy_recovery": stats.requires_lossy_recovery(),
+                    "state_loss_risks": stats.recovery_state_loss_risks(),
+                    "allow_state_loss": allow_state_loss,
+                    "actions_taken": 0,
+                })
+            );
+        } else {
+            print_doctor_reconstruct_recovery_state(&stats);
+        }
+        return Err(CliError::Other(format!(
+            "reconstruction refused; original database is untouched; candidate preserved at {}{}: {error}",
+            candidate_path.display(),
+            quarantine_error.map_or_else(String::new, |detail| format!(
+                " (quarantine failed: {detail})"
+            ))
+        )));
+    }
+    if stats.requires_lossy_recovery() {
+        warn_doctor_reconstruct_state_loss(&stats);
+    }
+
     mcp_agent_mail_db::promote_recovery_candidate(&db_path, &temp_db_path, &storage_root).map_err(
         |err| {
             // br-fx7sx: a refused promotion errors strictly pre-receipt-commit,
@@ -96862,18 +101797,6 @@ fn handle_doctor_reconstruct_with(
     };
 
     if json {
-        let salvage_json = match &salvage_attempt {
-            Some(DoctorSalvageAttempt::Succeeded(artifact)) => serde_json::json!({
-                "status": "ok",
-                "detail": artifact.detail,
-                "db_path": artifact.reported_path.display().to_string(),
-            }),
-            Some(DoctorSalvageAttempt::Failed(detail)) => serde_json::json!({
-                "status": "warn",
-                "detail": detail,
-            }),
-            None => serde_json::Value::Null,
-        };
         ftui_runtime::ftui_println!(
             "{}",
             serde_json::json!({
@@ -96893,7 +101816,17 @@ fn handle_doctor_reconstruct_with(
                     "salvaged_messages": stats.salvaged_messages,
                     "salvaged_recipients": stats.salvaged_recipients,
                 },
-                "salvage": salvage_json,
+                "salvage": doctor_reconstruct_salvage_result_json(salvage_attempt.as_ref()),
+                "salvage_outcome": stats.salvage,
+                "recovery_checkpoint_present": stats.recovery_checkpoint_present,
+                "recovery_checkpoint_complete": stats.recovery_checkpoint_complete,
+                "archived_receipts": stats.archived_receipts,
+                "archived_contacts": stats.archived_contacts,
+                "delivery_cursor_reset_floor": stats.delivery_cursor_reset_floor,
+                "recovery_state_limitations": stats.recovery_state_limitations(),
+                "requires_lossy_recovery": stats.requires_lossy_recovery(),
+                "state_loss_risks": stats.recovery_state_loss_risks(),
+                "allow_state_loss": allow_state_loss,
                 "warning_count": stats.warnings.len(),
                 "warning_report_path": warning_report_path,
                 "warnings": stats.warnings,
@@ -96901,6 +101834,7 @@ fn handle_doctor_reconstruct_with(
         );
     } else {
         ftui_runtime::ftui_println!("Reconstruction complete: {stats}");
+        print_doctor_reconstruct_recovery_state(&stats);
         if let Some(DoctorSalvageAttempt::Succeeded(artifact)) = &salvage_attempt {
             ftui_runtime::ftui_println!("Salvage: {}", artifact.detail);
         }
@@ -97977,6 +102911,8 @@ struct InboxEventsPage {
 
 #[derive(Debug)]
 enum InboxEventsReadError {
+    /// Every connection to the selected local endpoint was refused.
+    Unavailable(CliError),
     CursorExpired {
         after: i64,
         oldest_available_cursor: i64,
@@ -98366,6 +103302,14 @@ fn read_blocking_http_chunk<R: std::io::Read>(
     deadline: std::time::Instant,
 ) -> CliResult<usize> {
     loop {
+        // A peer can keep every read successful by sending a byte before
+        // each socket poll expires. Progress must not renew the deadline.
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::Other(format!(
+                "request to {server_url} timed out after the response deadline expired \
+                 (the server may still be processing the request)"
+            )));
+        }
         match stream.read(chunk) {
             Ok(read) => return Ok(read),
             Err(error)
@@ -98738,11 +103682,22 @@ fn connect_blocking_http(
             CliError::Other(format!("transport failure calling {server_url}: {error}"))
         })?;
     let mut last_error = None;
+    let mut all_refused = true;
     for addr in addrs {
         match std::net::TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                all_refused &= error.kind() == std::io::ErrorKind::ConnectionRefused;
+                last_error = Some(error);
+            }
         }
+    }
+
+    // Retain positive evidence that no listener accepted the request. Reads
+    // with durable cursor semantics must distinguish this from a response
+    // timeout or a reset after connecting to a live daemon.
+    if all_refused && let Some(error) = last_error.take() {
+        return Err(CliError::Io(error));
     }
 
     Err(CliError::Other(format!(
@@ -98965,6 +103920,19 @@ mod blocking_http_chunk_tests {
             read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", far_deadline())
                 .expect_err("connection reset must be fatal");
         assert!(matches!(err, CliError::Other(msg) if msg.contains("transport failure calling")));
+    }
+
+    #[test]
+    fn available_bytes_do_not_extend_an_expired_response_deadline() {
+        let mut reader = ScriptedReader::new(vec![Ok(b"a"), Ok(b"b")]);
+        let mut chunk = [0; 1];
+        read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", far_deadline())
+            .expect("first response fragment");
+        let expired = std::time::Instant::now();
+        let error = read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", expired)
+            .expect_err("a slow stream must not extend the response deadline");
+        assert!(error.to_string().contains("response deadline expired"));
+        assert_eq!(reader.steps.len(), 1, "no further read after the deadline");
     }
 
     #[test]
@@ -99490,7 +104458,14 @@ fn parse_inbox_events_page(
 }
 
 fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxEventsReadError> {
-    let tool_error = payload.pointer("/error/data/error")?;
+    // Native MCP domain rejections arrive as an isError tool result.
+    // Also accept the existing top-level JSON-RPC error form.
+    let tool_result_error =
+        crate::reservation_read::ServerResourceSession::tool_error_payload(payload).ok()?;
+    let tool_error = match &tool_result_error {
+        Some(result) => result.get("error")?,
+        None => payload.pointer("/error/data/error")?,
+    };
     let error_type = tool_error.get("type")?.as_str()?;
     let details = tool_error.get("data").unwrap_or(&serde_json::Value::Null);
     let message = tool_error
@@ -99511,6 +104486,7 @@ fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxE
             .get("oldest_available_cursor")
             .and_then(serde_json::Value::as_i64)
             .or_else(|| inbox_events_cursor_number(message, "oldest_available_cursor"))
+            .filter(|oldest| *oldest > after)
             .map(
                 |oldest_available_cursor| InboxEventsReadError::CursorExpired {
                     after,
@@ -99521,9 +104497,86 @@ fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxE
             .get("tail_cursor")
             .and_then(serde_json::Value::as_i64)
             .or_else(|| inbox_events_cursor_number(message, "tail_cursor"))
+            .filter(|tail| *tail >= 0 && *tail < after)
             .map(|tail_cursor| InboxEventsReadError::CursorAhead { after, tail_cursor }),
         _ => None,
     }
+}
+
+/// Refuse cursor regressions or structurally incomplete pages before a monitor
+/// can persist their continuation. Gaps are legitimate: sequence numbers also
+/// belong to other recipients, and retention can advance a resume floor.
+fn validate_inbox_events_page(
+    page: &InboxEventsPage,
+    after: Option<i64>,
+    limit: usize,
+    position_now: bool,
+) -> Result<(), InboxEventsReadError> {
+    let invalid = || {
+        InboxEventsReadError::Other(CliError::Other(
+            "invalid inbox-events page or continuation; no cursor accepted".into(),
+        ))
+    };
+    if page.tail_cursor < 0
+        || page.next_cursor < after.unwrap_or(0)
+        || page.next_cursor > page.tail_cursor
+        || page.events.len() > limit
+        || page
+            .oldest_available_cursor
+            .is_some_and(|cursor| cursor > page.tail_cursor)
+        || (page.has_more && (page.events.len() != limit || page.next_cursor >= page.tail_cursor))
+    {
+        return Err(invalid());
+    }
+    if position_now {
+        return if page.events.is_empty() && !page.has_more && page.next_cursor == page.tail_cursor {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    let mut previous = after.unwrap_or(0);
+    for event in &page.events {
+        let cursor = event
+            .get("cursor")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(invalid)?;
+        if cursor <= previous
+            || cursor > page.next_cursor
+            || page
+                .oldest_available_cursor
+                .is_some_and(|oldest| cursor < oldest)
+            || event.get("body_md").is_some()
+            || event.get("body").is_some()
+            || event
+                .get("message_id")
+                .and_then(serde_json::Value::as_i64)
+                .is_none_or(|id| id <= 0)
+            || ["kind", "from", "importance"].iter().any(|key| {
+                event
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+            || event
+                .get("subject")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            || event
+                .get("ack_required")
+                .and_then(serde_json::Value::as_bool)
+                .is_none()
+            || event
+                .get("delivered_ts")
+                .and_then(serde_json::Value::as_str)
+                .and_then(mcp_agent_mail_core::timestamps::iso_to_micros)
+                .is_none()
+        {
+            return Err(invalid());
+        }
+        previous = cursor;
+    }
+    Ok(())
 }
 
 fn inbox_events_cursor_number(message: &str, key: &str) -> Option<i64> {
@@ -99538,91 +104591,187 @@ fn inbox_events_cursor_number(message: &str, key: &str) -> Option<i64> {
 
 async fn fetch_inbox_events_via_jsonrpc_with_fallback(
     config: &CheckInboxRpcConfig,
-    server_urls: &[String],
+    local_config: Option<&Config>,
     after: Option<i64>,
     limit: usize,
     position_now: bool,
 ) -> Result<InboxEventsPage, InboxEventsReadError> {
-    let mut urls = Vec::with_capacity(config.server_urls.len() + server_urls.len() + 1);
+    use crate::reservation_read::ServerResourceSession;
+
+    let mut urls = Vec::with_capacity(config.server_urls.len() + 1);
     urls.push(config.server_url.clone());
-    for url in server_urls.iter().chain(config.server_urls.iter()) {
+    for url in &config.server_urls {
         if !urls.iter().any(|existing| existing == url) {
             urls.push(url.clone());
         }
     }
-
-    let mut last_error = None;
+    let client = asupersync::http::h1::HttpClient::builder()
+        .no_redirects()
+        .no_retries()
+        .build();
+    let probe = serde_json::json!({
+        "jsonrpc": "2.0", "id": "inbox-events-probe", "method": "ping"
+    });
+    let mut observed_response = false;
     for server_url in urls {
-        let payload = match post_jsonrpc_request(
+        let session =
+            ServerResourceSession::at_endpoint(server_url.clone(), config.bearer_token.clone())
+                .map_err(InboxEventsReadError::Other)?;
+        let payload = match post_jsonrpc_request_with_client(
             &server_url,
             config.bearer_token.as_deref(),
-            &build_fetch_inbox_events_jsonrpc_request(config, after, limit, position_now),
+            &probe,
             config.timeout_seconds,
+            &client,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
         )
         .await
         {
             Ok(payload) => payload,
-            Err(error) => {
-                last_error = Some(InboxEventsReadError::Other(error));
+            // Negotiate aliases only while discovering the route. A tool
+            // rejection or a malformed response never selects another source.
+            Err(CliError::Other(message))
+                if message.starts_with("unexpected HTTP status 404 ")
+                    || message.starts_with("unexpected HTTP status 405 ") =>
+            {
+                observed_response = true;
                 continue;
             }
+            Err(error) => {
+                let local_endpoint =
+                    asupersync::http::h1::ParsedUrl::parse(&server_url).is_ok_and(|url| {
+                        let host = url.host.trim_start_matches('[').trim_end_matches(']');
+                        host.eq_ignore_ascii_case("localhost")
+                            || host
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|address| address.is_loopback())
+                    });
+                // HTTP errors prove there is a listener; even a 5xx must not
+                // be reclassified by the ordinary tool fallback heuristic.
+                let unavailable = !observed_response
+                    && local_config.is_some()
+                    && local_endpoint
+                    && matches!(&error, CliError::Io(error)
+                        if error.kind() == std::io::ErrorKind::ConnectionRefused);
+                return Err(if unavailable {
+                    InboxEventsReadError::Unavailable(error)
+                } else {
+                    InboxEventsReadError::Other(crate::reservation_read::sanitize_transport_error(
+                        error,
+                    ))
+                });
+            }
         };
-        if let Some(cursor_error) = parse_inbox_events_cursor_error(&payload) {
-            return Err(cursor_error);
-        }
-        if let Some(error) = parse_jsonrpc_error(&payload) {
-            last_error = Some(InboxEventsReadError::Other(CliError::Other(error)));
-            continue;
-        }
-        let Some(result) = payload.get("result").cloned() else {
-            last_error = Some(InboxEventsReadError::Other(CliError::Other(
-                "missing JSON-RPC result payload".to_string(),
+        if payload["jsonrpc"] != "2.0"
+            || payload["id"] != probe["id"]
+            || payload.get("error").is_some()
+            || !payload["result"].is_object()
+        {
+            return Err(InboxEventsReadError::Other(CliError::Other(
+                "invalid MCP ping response before inbox-events; no cursor accepted".into(),
             )));
-            continue;
-        };
-        match parse_inbox_events_page(result) {
-            Ok(page) => return Ok(page),
-            Err(error) => last_error = Some(error),
         }
+
+        return fetch_pinned_inbox_events(
+            &session,
+            config,
+            local_config,
+            after,
+            limit,
+            position_now,
+        )
+        .await;
     }
-    Err(last_error.unwrap_or_else(|| {
-        InboxEventsReadError::Other(CliError::Other(
-            "no server URLs configured for inbox-events HTTP mode".to_string(),
-        ))
-    }))
+    Err(InboxEventsReadError::Other(CliError::Other(
+        "no MCP endpoint found for inbox-events HTTP mode".into(),
+    )))
+}
+
+async fn fetch_pinned_inbox_events(
+    session: &crate::reservation_read::ServerResourceSession,
+    config: &CheckInboxRpcConfig,
+    local_config: Option<&Config>,
+    after: Option<i64>,
+    limit: usize,
+    position_now: bool,
+) -> Result<InboxEventsPage, InboxEventsReadError> {
+    use crate::reservation_read::ServerResourceSession;
+
+    if let Some(local_config) = local_config {
+        // A numeric cursor from another mailbox is not a valid fallback
+        // for the locally selected SQLite/archive pair.
+        session
+            .verify_local_mailbox(local_config)
+            .await
+            .map_err(InboxEventsReadError::Other)?;
+    }
+    let request = build_fetch_inbox_events_jsonrpc_request(config, after, limit, position_now);
+    let response = session
+        .call_tool_response(
+            "fetch_inbox_events",
+            request["params"]["arguments"].clone(),
+            config.timeout_seconds,
+        )
+        .await
+        .map_err(InboxEventsReadError::Other)?;
+    let result = if let Some(error) = parse_inbox_events_cursor_error(&response) {
+        let returned_after = match &error {
+            InboxEventsReadError::CursorExpired { after, .. }
+            | InboxEventsReadError::CursorAhead { after, .. } => *after,
+            _ => return Err(error),
+        };
+        if Some(returned_after) != after || position_now {
+            return Err(InboxEventsReadError::Other(CliError::Other(
+                "inbox-events cursor error does not match the requested cursor".into(),
+            )));
+        }
+        Err(error)
+    } else if response.get("error").is_some() {
+        return Err(InboxEventsReadError::Other(
+            session.tool_rejection(&response),
+        ));
+    } else {
+        let payload =
+            ServerResourceSession::tool_payload(&response).map_err(InboxEventsReadError::Other)?;
+        parse_inbox_events_page(payload).and_then(|page| {
+            validate_inbox_events_page(&page, after, limit, position_now)?;
+            Ok(page)
+        })
+    };
+    // Bind both successful pages and cursor-error restart coordinates to
+    // the same authority. A failure after the ping never reads locally.
+    if let Some(local_config) = local_config {
+        session
+            .verify_local_mailbox(local_config)
+            .await
+            .map_err(InboxEventsReadError::Other)?;
+    }
+    result
 }
 
 fn inbox_events_page_from_direct(
     page: mcp_agent_mail_db::sync::InboxDeliveryEventPage,
-    position_now: bool,
 ) -> InboxEventsPage {
-    let events = if position_now {
-        Vec::new()
-    } else {
-        page.events
-            .into_iter()
-            .map(|event| {
-                serde_json::json!({
-                    "cursor": event.seq,
-                    "message_id": event.message_id,
-                    "kind": event.kind,
-                    "delivered_ts": format_micros_as_iso(event.delivered_ts),
-                    "subject": event.subject,
-                    "from": event.sender_name,
-                    "importance": event.importance,
-                    "ack_required": event.ack_required,
-                })
+    let events = page
+        .events
+        .into_iter()
+        .map(|event| {
+            serde_json::json!({
+                "cursor": event.seq,
+                "message_id": event.message_id,
+                "kind": event.kind,
+                "delivered_ts": format_micros_as_iso(event.delivered_ts),
+                "subject": event.subject,
+                "from": event.sender_name,
+                "importance": event.importance,
+                "ack_required": event.ack_required,
             })
-            .collect()
-    };
+        })
+        .collect();
     InboxEventsPage {
         events,
-        next_cursor: if position_now {
-            page.tail_cursor
-        } else {
-            page.next_cursor
-        },
-        has_more: !position_now && page.has_more,
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
         oldest_available_cursor: page.oldest_available_cursor,
         tail_cursor: page.tail_cursor,
     }
@@ -99631,8 +104780,17 @@ fn inbox_events_page_from_direct(
 fn inbox_events_direct(
     config: &InboxEventsDirectConfig,
 ) -> Result<InboxEventsPage, InboxEventsReadError> {
-    let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
-    let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&database_url)
+    let pool_config = mcp_agent_mail_db::DbPoolConfig::from_env();
+    let read_db = open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
+        &pool_config.database_url,
+        CanonicalReadRequirement::DurableDeliveryCursor,
+    )
+    .map_err(InboxEventsReadError::Other)?;
+    // Validate the ledger before exposing either events or cursor-error
+    // restart coordinates. Keep the read handle and its existing mailbox
+    // activity lock alive through cursor publication.
+    read_db
+        .require_delivery_cursor_state()
         .map_err(InboxEventsReadError::Other)?;
     let project = crate::context::resolve_project(read_db.conn(), &config.project_key)
         .map_err(InboxEventsReadError::Other)?;
@@ -99643,22 +104801,39 @@ fn inbox_events_direct(
         project.id,
         agent_id,
         if config.position_now {
-            None
+            mcp_agent_mail_db::sync::InboxEventPosition::Now
         } else {
-            config.after
+            mcp_agent_mail_db::sync::InboxEventPosition::After(config.after)
         },
         config.limit,
     );
+    let protect_cursor = |cursor| {
+        let storage_root = pool_config.storage_root.as_deref().ok_or_else(|| {
+            InboxEventsReadError::Other(CliError::Other(
+                "inbox-events requires the configured archive root to protect its cursor"
+                    .to_string(),
+            ))
+        })?;
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(storage_root, cursor)
+            .map_err(|error| InboxEventsReadError::Other(CliError::Other(error.to_string())))
+    };
     match page {
-        Ok(page) => Ok(inbox_events_page_from_direct(page, config.position_now)),
+        Ok(page) => {
+            protect_cursor(page.tail_cursor)?;
+            Ok(inbox_events_page_from_direct(page))
+        }
         Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorExpired {
             after,
             oldest_available,
-        }) => Err(InboxEventsReadError::CursorExpired {
-            after,
-            oldest_available_cursor: oldest_available,
-        }),
+        }) => {
+            protect_cursor(oldest_available)?;
+            Err(InboxEventsReadError::CursorExpired {
+                after,
+                oldest_available_cursor: oldest_available,
+            })
+        }
         Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => {
+            protect_cursor(tail)?;
             Err(InboxEventsReadError::CursorAhead {
                 after,
                 tail_cursor: tail,
@@ -99771,6 +104946,7 @@ pub fn check_inbox_direct(config: &CheckInboxDirectConfig) -> CliResult<CheckInb
 
     let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
     let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&database_url)?;
+    read_db.require_receipt_state()?;
     let project_id = crate::context::resolve_project(read_db.conn(), &config.project_key)?.id;
     let agent_id =
         resolve_agent_id_for_inbox_check(read_db.conn(), project_id, &config.agent_name)?;
@@ -100679,15 +105855,15 @@ async fn ensure_product_local(
         return Err(CliError::ExitCode(2));
     }
 
-    if let Some(existing) = get_product_by_key(cx, pool, key_raw).await? {
-        return Ok(existing);
-    }
-
+    let requested_uid = product_key
+        .filter(|key| is_hex_uid(key))
+        .map(|key| key.trim().to_ascii_lowercase());
+    let lookup_key = requested_uid.as_deref().unwrap_or(key_raw);
+    let existing_by_key = get_product_by_key(cx, pool, lookup_key).await?;
     let now = mcp_agent_mail_db::now_micros();
-    let uid = match product_key {
-        Some(pk) if is_hex_uid(pk) => pk.trim().to_ascii_lowercase(),
-        _ => generate_product_uid(now),
-    };
+    let mut uid = requested_uid
+        .clone()
+        .unwrap_or_else(|| generate_product_uid(now));
     let display_name_raw = name.unwrap_or(key_raw);
     let mut display_name = collapse_whitespace(display_name_raw)
         .chars()
@@ -100695,6 +105871,27 @@ async fn ensure_product_local(
         .collect::<String>();
     if display_name.is_empty() {
         display_name = uid.clone();
+    }
+
+    let existing_by_name = if existing_by_key.is_none() && display_name != lookup_key {
+        get_product_by_key(cx, pool, &display_name).await?
+    } else {
+        None
+    };
+    if let Some(existing) = existing_by_key.or(existing_by_name) {
+        if requested_uid
+            .as_deref()
+            .is_some_and(|requested| requested != existing.product_uid)
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "requested product uid {uid:?} conflicts with product {:?} ({:?})",
+                existing.product_uid, existing.name
+            )));
+        }
+        uid = existing.product_uid;
+        if name.is_none() {
+            display_name = existing.name;
+        }
     }
 
     let out = mcp_agent_mail_db::queries::ensure_product(
@@ -106261,6 +111458,16 @@ fn run_share_export_removes_snapshot_when_signing_fails() {
 
     assert!(result.is_err(), "missing signing key should fail export");
     assert!(
+        std::fs::read_dir(temp.path())
+            .expect("list export staging parent")
+            .all(|entry| !entry
+                .expect("read staging entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".share-export-private.")),
+        "successful snapshot handoff should clean up the private stage after a signing failure"
+    );
+    assert!(
         !output.join("_snapshot.sqlite3").exists(),
         "snapshot should be removed after export failure"
     );
@@ -107005,6 +112212,121 @@ fn atomic_replace_binary_creates_new_file() {
 
     let content = std::fs::read(&target).unwrap();
     assert_eq!(content, b"fresh-binary");
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_binaries_in_writes_through_symlinked_installs() {
+    use std::os::unix::fs::symlink;
+
+    // GH#402: `am` and `mcp-agent-mail` are stable links in a PATH directory
+    // pointing at real binaries elsewhere. The update must replace the real
+    // binaries and leave both links in place.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real_dir = tmp.path().join("real");
+    let link_dir = tmp.path().join("link");
+    let staging = tmp.path().join("staging");
+    for dir in [&real_dir, &link_dir, &staging] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+    std::fs::write(real_dir.join("am"), b"old-am").expect("write old am");
+    std::fs::write(real_dir.join("mcp-agent-mail"), b"old-server").expect("write old server");
+    symlink(real_dir.join("am"), link_dir.join("am")).expect("link am");
+    symlink(
+        real_dir.join("mcp-agent-mail"),
+        link_dir.join("mcp-agent-mail"),
+    )
+    .expect("link server");
+    std::fs::write(staging.join("am"), b"new-am").expect("stage am");
+    std::fs::write(staging.join("mcp-agent-mail"), b"new-server").expect("stage server");
+
+    replace_binaries_in(
+        &link_dir,
+        &staging.join("am"),
+        &staging.join("mcp-agent-mail"),
+    )
+    .expect("replace through links");
+
+    for (name, expected) in [
+        ("am", b"new-am".as_slice()),
+        ("mcp-agent-mail", b"new-server"),
+    ] {
+        let link = link_dir.join(name);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("stat link")
+                .file_type()
+                .is_symlink(),
+            "{name} must stay a symlink"
+        );
+        assert_eq!(
+            std::fs::read(real_dir.join(name)).expect("read target"),
+            expected
+        );
+        assert_eq!(std::fs::read(&link).expect("read through link"), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_binaries_in_refuses_dangling_symlink_before_replacing_anything() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("bin");
+    let staging = tmp.path().join("staging");
+    std::fs::create_dir_all(&install_dir).expect("create install dir");
+    std::fs::create_dir_all(&staging).expect("create staging");
+    std::fs::write(install_dir.join("am"), b"old-am").expect("write old am");
+    symlink(
+        tmp.path().join("missing-server"),
+        install_dir.join("mcp-agent-mail"),
+    )
+    .expect("dangling server link");
+    std::fs::write(staging.join("am"), b"new-am").expect("stage am");
+    std::fs::write(staging.join("mcp-agent-mail"), b"new-server").expect("stage server");
+
+    let error = replace_binaries_in(
+        &install_dir,
+        &staging.join("am"),
+        &staging.join("mcp-agent-mail"),
+    )
+    .expect_err("a dangling install link must refuse the update");
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(
+        std::fs::read(install_dir.join("am")).expect("read am"),
+        b"old-am",
+        "nothing may be replaced when one install path cannot be resolved"
+    );
+    assert!(
+        std::fs::symlink_metadata(install_dir.join("mcp-agent-mail"))
+            .expect("stat link")
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_replace_binary_refuses_symlink_target() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let real = tmp.path().join("real-am");
+    std::fs::write(&real, b"old").expect("write real");
+    let link = tmp.path().join("am");
+    symlink(&real, &link).expect("link");
+    let new_binary = tmp.path().join("new-am");
+    std::fs::write(&new_binary, b"new").expect("write new");
+
+    assert!(atomic_replace_binary(&new_binary, &link).is_err());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .expect("stat link")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read(&real).expect("read real"), b"old");
 }
 
 #[test]

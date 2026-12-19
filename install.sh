@@ -439,7 +439,9 @@ detect_platform() {
   # though the host CPU is ARM64. Prefer the native aarch64 release binary
   # whenever macOS reports Apple Silicon hardware.
   if [ "$OS" = "darwin" ] && [ "$ARCH" = "x86_64" ] && command -v sysctl >/dev/null 2>&1; then
-    if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then
+    local is_apple_silicon
+    is_apple_silicon="$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)"
+    if [ "$is_apple_silicon" = "1" ]; then
       verbose "detect_platform:rosetta_override detected Apple Silicon hardware (hw.optional.arm64=1); preferring aarch64"
       ARCH="aarch64"
     fi
@@ -5115,10 +5117,35 @@ write_launchd_service_plist() {
   local http_path="$9"
 
   local log_dir="$home/Library/Logs/agent-mail"
-  local args_xml env_xml tmp_plist
+  local args_xml env_xml rust_env token_path worktree_root worktree_rc
   ensure_real_file_target_path "$plist_path" "LaunchAgent plist" || return 1
   ensure_real_directory_tree "$log_dir" "LaunchAgent log directory" || return 1
   ensure_real_directory_tree "$storage_root" "Agent Mail storage root" || return 1
+
+  # Keep credentials out of launchd's service metadata (#405). The server
+  # reads this private file directly and refuses startup if it is unavailable.
+  # Persist before publishing the plist so no service points at an unwritten
+  # credential. Reinstallation always repairs permissions and hard links.
+  if [ -z "$(trim_ascii_whitespace "$bearer_token")" ] \
+    || [[ "$bearer_token" == *$'\n'* || "$bearer_token" == *$'\r'* ]]; then
+    warn "Refusing to write a service credential that is empty or contains newlines."
+    return 1
+  fi
+  rust_env="$(HOME="$home" rust_config_env_path)" || return 1
+  token_path="${rust_env%/*}/service-token"
+  ensure_private_file_target_path "$token_path" "service bearer token" || return 1
+  if worktree_root=$(git_worktree_root_for_path "$token_path" || exit "$?"); then
+    warn "Refusing to write a service bearer token inside a Git worktree: $worktree_root"
+    return 1
+  else
+    worktree_rc=$?
+  fi
+  if [ "$worktree_rc" -ne 1 ]; then
+    warn "Cannot establish Git authority for the service bearer-token file: $token_path"
+    return 1
+  fi
+  printf '%s' "$bearer_token" \
+    | write_private_file_atomic "$token_path" "service bearer token" || return 1
 
   args_xml="$(
     plist_string_entry "$am_bin"
@@ -5135,14 +5162,13 @@ write_launchd_service_plist() {
     plist_env_entry "HOME" "$home"
     plist_env_entry "DATABASE_URL" "$database_url"
     plist_env_entry "STORAGE_ROOT" "$storage_root"
-    plist_env_entry "HTTP_BEARER_TOKEN" "$bearer_token"
+    plist_env_entry "HTTP_BEARER_TOKEN_FILE" "$token_path"
     plist_env_entry "HTTP_HOST" "$host"
     plist_env_entry "HTTP_PORT" "$port"
     plist_env_entry "HTTP_PATH" "$http_path"
   )"
 
-  tmp_plist="$(mktemp "${plist_path}.tmp.XXXXXX")" || return 1
-  if ! cat > "$tmp_plist" <<EOF
+  write_private_file_atomic "$plist_path" "LaunchAgent plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -5165,6 +5191,8 @@ ${args_xml}
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>$(plist_xml_escape "$log_dir")/stdout.log</string>
     <key>StandardErrorPath</key>
@@ -5176,13 +5204,6 @@ ${env_xml}
 </dict>
 </plist>
 EOF
-  then
-    return 1
-  fi
-  # The plist embeds the HTTP bearer token, so it is a credential file even
-  # though launchd also treats it as service metadata.
-  chmod 600 "$tmp_plist" || return 1
-  mv -f "$tmp_plist" "$plist_path" || return 1
 }
 
 repair_launchd_service_env_from_rust_config() {
@@ -5201,6 +5222,19 @@ repair_launchd_service_env_from_rust_config() {
     return 1
   fi
   [ -f "$plist_path" ] || return 0
+
+  # The installer may target an older tagged binary. Do not give a token-file
+  # reference to one that ignores it and would start without authentication.
+  # This read-only command must reject an explicitly invalid credential path
+  # through the same config guard used before server startup. An unrelated
+  # failure is not evidence of support, and probe output may contain secrets.
+  local credential_probe
+  if credential_probe="$(HTTP_BEARER_TOKEN_FILE=relative-service-token-probe \
+      "$DEST/$BIN_CLI" config show-port 2>&1)" \
+    || [[ "$credential_probe" != *'HTTP_BEARER_TOKEN_FILE must name an absolute path'* ]]; then
+    warn "Refusing to rewrite LaunchAgent: the installed am binary cannot validate private service credentials. Upgrade am before retrying service installation."
+    return 1
+  fi
 
   local rust_env
   rust_env="$(rust_config_env_path)"
@@ -7405,6 +7439,7 @@ sync_codex_http_configs() {
 update_mcp_configs() {
   local binary_path="$1"
   local am_cli="${2:-}"
+  local remote_targets="${3:-}"
 
   # Resolve am CLI path: prefer explicit, then adjacent, then PATH
   if [ -z "$am_cli" ]; then
@@ -7447,18 +7482,29 @@ update_mcp_configs() {
   local setup_rc
   local setup_token
   setup_token="$(resolve_setup_http_bearer_token)"
-  if [ -n "$setup_token" ]; then
-    if setup_out=$(AM_INTERFACE_MODE=cli HTTP_BEARER_TOKEN="$setup_token" "$am_cli" setup run --yes --no-hooks 7<&- 8<&- 2>&1); then
-      setup_rc=0
-    else
-      setup_rc=$?
+  # Automatic native detection can omit a project-config-only target. Give
+  # both native passes the same credential, even if the first pass has no
+  # agents and never persists a token.
+  if [ -n "$remote_targets" ] && [ -z "$setup_token" ]; then
+    if ! setup_token="$(generate_bearer_token)"; then
+      warn "Refusing to update MCP clients without a cryptographically secure bearer token."
+      return 1
     fi
+  fi
+  if setup_out=$(
+    exec 7<&- 8<&- 2>&1
+    export AM_INTERFACE_MODE=cli
+    if [ -n "$setup_token" ]; then
+      export HTTP_BEARER_TOKEN="$setup_token"
+    fi
+    "$am_cli" setup run --yes --no-hooks || exit "$?"
+    if [ -n "$remote_targets" ]; then
+      "$am_cli" setup run --agent "${remote_targets//$'\n'/,}" --yes --no-hooks || exit "$?"
+    fi
+  ); then
+    setup_rc=0
   else
-    if setup_out=$(AM_INTERFACE_MODE=cli "$am_cli" setup run --yes --no-hooks 7<&- 8<&- 2>&1); then
-      setup_rc=0
-    else
-      setup_rc=$?
-    fi
+    setup_rc=$?
   fi
 
   verbose "update_mcp_configs:result rc=${setup_rc}"
@@ -7501,7 +7547,7 @@ update_mcp_configs() {
 
     # Parse counts from output (e.g., "7 config files processed: 2 created, 1 updated, 4 unchanged")
     local counts_line created updated
-    counts_line=$(echo "$setup_out" | command grep "config files processed" 2>/dev/null || true)
+    counts_line=$(echo "$setup_out" | command grep "config files processed" | tail -n 1 || true)
     created="0"
     updated="0"
     if [ -n "$counts_line" ]; then
@@ -7527,8 +7573,9 @@ update_mcp_configs() {
 configure_mcp_clients() {
   local binary_path="$1"
   local am_cli="$2"
+  local remote_targets="${3:-}"
 
-  if ! update_mcp_configs "$binary_path" "$am_cli"; then
+  if ! update_mcp_configs "$binary_path" "$am_cli" "$remote_targets"; then
     warn "Skipping shell MCP fallback writers because native setup did not prove durable token continuity."
     return 1
   fi
@@ -7563,7 +7610,7 @@ configure_mcp_clients_for_install() {
     return "$targets_rc"
   fi
 
-  if configure_mcp_clients "$binary_path" "$am_cli"; then
+  if configure_mcp_clients "$binary_path" "$am_cli" "$targets"; then
     return 0
   fi
   if [ -n "$targets" ]; then
@@ -8395,8 +8442,9 @@ require_minisign() {
   MINISIGN_BIN=$(type -P minisign 2>/dev/null || true)
   if [ -z "$MINISIGN_BIN" ] || [ ! -x "$MINISIGN_BIN" ]; then
     err "minisign is required to verify release authenticity but was not found."
-    err "Install it (Debian/Ubuntu: apt install minisign; macOS: brew install minisign;"
-    err "other: https://jedisct1.github.io/minisign/), or use --no-verify only for a trusted local artifact."
+    err "Install it (macOS: brew install minisign; Debian 12+ and Ubuntu 24.04+: apt install minisign;"
+    err "Ubuntu 22.04, Debian 10 and other systems without a package: the static binary from"
+    err "https://github.com/jedisct1/minisign/releases), or use --no-verify only for a trusted local artifact."
     return 1
   fi
   verbose "require_minisign:bin=${MINISIGN_BIN}"
@@ -11086,7 +11134,8 @@ if [ "$QUIET" -eq 0 ]; then
       gum style --foreground 245 "  am              CLI operator tool + TUI"
       echo ""
       gum style --foreground 245 "Quick start:"
-      gum style --foreground 39  "  am                    # Auto-detect agents, start server + TUI"
+      gum style --foreground 39  "  am                    # Start the server and TUI"
+      gum style --foreground 39  "  am setup run          # Configure detected MCP clients"
       gum style --foreground 39  "  am serve-http         # HTTP transport"
       gum style --foreground 39  "  mcp-agent-mail        # stdio transport (MCP client integration)"
       gum style --foreground 39  "  am --help             # Full operator CLI"
@@ -11100,7 +11149,8 @@ if [ "$QUIET" -eq 0 ]; then
       "  am              CLI operator tool + TUI" \
       "" \
       "Quick start:" \
-      "  am                    # Auto-detect agents, start server + TUI" \
+      "  am                    # Start the server and TUI" \
+      "  am setup run          # Configure detected MCP clients" \
       "  am serve-http         # HTTP transport" \
       "  mcp-agent-mail        # stdio transport (MCP client integration)" \
       "  am --help             # Full operator CLI"

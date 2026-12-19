@@ -177,7 +177,7 @@ async fn evicted_fixture(cx: &Cx, root: &std::path::Path) -> EvictedFixture {
         .await
         .expect("initial owned send");
     assert_eq!(sent["sender_verification"], "session");
-    let original_id = stored_agent(cx, &first_project, &original).await.id;
+    let original_row = stored_agent(cx, &first_project, &original).await;
 
     // Exercise the shipped 32-proof boundary through actual registrations.
     // Assert eviction rather than allowing a changed limit to hide coverage.
@@ -186,7 +186,7 @@ async fn evicted_fixture(cx: &Cx, root: &std::path::Path) -> EvictedFixture {
         retained = create_identity(&actor, &second_project).await;
     }
     assert_eq!(session_identity::session_bindings(&actor).len(), 32);
-    assert!(!session_identity::holds(&actor, original_id));
+    assert!(!session_identity::holds(&actor, &original_row));
     EvictedFixture {
         actor,
         actor_state,
@@ -203,7 +203,7 @@ async fn evicted_fixture(cx: &Cx, root: &std::path::Path) -> EvictedFixture {
 #[test]
 fn real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         let before = stored_agent(&cx, &fixture.first_project, &fixture.victim).await;
         for sender in [&fixture.original, &fixture.victim] {
             let recipient = if sender == &fixture.original {
@@ -230,6 +230,7 @@ fn real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction() {
             "codex-cli".to_string(),
             "gpt-5".to_string(),
             Some(fixture.victim.clone()),
+            None,
             None,
             None,
             None,
@@ -278,7 +279,7 @@ fn real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction() {
 #[test]
 fn shared_session_with_no_remaining_proofs_keeps_its_evicted_project_restricted() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         // Explicitly drop all remaining proofs. This is the public session
         // lifecycle helper used by retirement, not a private-state overwrite.
         for binding in session_identity::session_bindings(&fixture.actor) {
@@ -379,7 +380,7 @@ async fn handshake(
 #[test]
 fn auto_accept_preflights_evicted_target_before_any_handshake_writes() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         for binding in session_identity::session_bindings(&fixture.actor) {
             session_identity::unbind(&fixture.actor, binding.agent_id);
         }

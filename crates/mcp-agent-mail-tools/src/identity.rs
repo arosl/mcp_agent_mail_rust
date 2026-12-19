@@ -76,17 +76,16 @@ fn register_agent_retry_sleep_ms(attempt: u32, now_ns: u64) -> u64 {
 async fn persist_agent_registration_token_with_retry(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
-    agent_id: i64,
-    agent_name: &str,
+    agent: &mcp_agent_mail_db::AgentRow,
     registration_token: &str,
 ) -> Outcome<(), mcp_agent_mail_db::DbError> {
     const UPDATE_TOKEN_TOOL_RETRIES: u32 = 4;
     let mut attempt: u32 = 0;
     loop {
-        let out = mcp_agent_mail_db::queries::update_agent_registration_token(
+        let out = mcp_agent_mail_db::queries::update_agent_registration_token_guarded(
             ctx.cx(),
             pool,
-            agent_id,
+            agent,
             registration_token,
         )
         .await;
@@ -99,7 +98,7 @@ async fn persist_agent_registration_token_with_retry(
         tracing::warn!(
             attempt,
             max = UPDATE_TOKEN_TOOL_RETRIES,
-            agent = %agent_name,
+            agent = %agent.name,
             "update_agent_registration_token: tool-layer retry on RESOURCE_BUSY"
         );
         let now_ns = std::time::SystemTime::now()
@@ -135,11 +134,12 @@ async fn register_agent_db_with_retry(
     task_description: Option<&str>,
     policy: &str,
     reaper_exempt: Option<bool>,
+    expected_identity: Option<&mcp_agent_mail_db::AgentRow>,
 ) -> Outcome<mcp_agent_mail_db::AgentRow, mcp_agent_mail_db::DbError> {
     const REGISTER_AGENT_TOOL_RETRIES: u32 = 4;
     let mut attempt: u32 = 0;
     loop {
-        let out = mcp_agent_mail_db::queries::register_agent(
+        let out = mcp_agent_mail_db::queries::register_agent_guarded(
             ctx.cx(),
             pool,
             project_id,
@@ -149,6 +149,7 @@ async fn register_agent_db_with_retry(
             task_description,
             Some(policy),
             reaper_exempt,
+            expected_identity,
         )
         .await;
 
@@ -179,11 +180,16 @@ async fn register_agent_db_with_retry(
     }
 }
 
-/// Maximum fresh-name draws for a no-name `register_agent` before giving up.
+/// Maximum short adjective+noun draws before using the extended namespace.
 ///
-/// The adjective+noun namespace has tens of thousands of combinations, so 16
-/// consecutive collisions only happens when a project's registry is heavily
-/// saturated — at that point a clear error beats an unbounded loop.
+/// Keep readable short names for lightly used projects, but bound the work
+/// spent searching a finite vocabulary that includes retired identities.
+pub const AUTO_NAME_SHORT_DRAWS: u32 = 4;
+
+/// Maximum total candidate draws, including names with a 128-bit random suffix.
+///
+/// The extended namespace keeps allocation practical after every short name
+/// has been used (GH#415). A total budget still bounds pathological collisions.
 pub const AUTO_NAME_MAX_DRAWS: u32 = 16;
 
 /// Claim a FRESH auto-generated agent name (GH#213).
@@ -200,8 +206,11 @@ pub const AUTO_NAME_MAX_DRAWS: u32 = 16;
 /// `DbError::Duplicate` both when the pre-check sees the row and when a
 /// concurrent writer wins the unique `(project_id, name)` constraint — a
 /// SELECT-based/constraint-based detection, deliberately not `changes()`,
-/// which reports 0 under FrankenSQLite). On collision it redraws, bounded by
-/// [`AUTO_NAME_MAX_DRAWS`].
+/// which reports 0 under FrankenSQLite). After [`AUTO_NAME_SHORT_DRAWS`] short
+/// draws, it uses adjective+noun names with independent 128-bit random suffixes.
+/// Both live and retired rows retain their names, credentials and history;
+/// allocation never un-retires or adopts a collided identity. The whole search
+/// remains bounded by [`AUTO_NAME_MAX_DRAWS`].
 ///
 /// The registration proof gate is enforced per candidate name, before any row
 /// is written, preserving the "proof is checked against the final agent name"
@@ -225,7 +234,25 @@ pub async fn claim_fresh_auto_named_agent(
     const CREATE_AGENT_TOOL_RETRIES: u32 = 4;
     let mut tried: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut candidate = first_candidate;
-    for _draw in 0..AUTO_NAME_MAX_DRAWS {
+    for draw in 0..AUTO_NAME_MAX_DRAWS {
+        ctx.checkpoint()?;
+        if draw >= AUTO_NAME_SHORT_DRAWS {
+            candidate =
+                mcp_agent_mail_core::models::generate_extended_agent_name().map_err(|error| {
+                    McpError::internal_error(format!(
+                        "Could not generate random agent name suffix: {error}"
+                    ))
+                })?;
+        } else if draw > 0 {
+            candidate = draw_name();
+        }
+        // Case-insensitive uniqueness also applies to candidates within this
+        // request. Repeated draws consume the finite draw budget, not another
+        // database transaction or proof nonce, and cannot delay overflow.
+        if !tried.insert(candidate.to_ascii_lowercase()) {
+            continue;
+        }
+
         // Proof gate per candidate: no-op when disabled, fail-closed (before
         // any DB write) when enabled.
         crate::proof_gate::enforce(
@@ -287,16 +314,6 @@ pub async fn claim_fresh_auto_named_agent(
                     "register_agent: auto-generated name collided with an existing agent; \
                      redrawing instead of merging (GH#213)"
                 );
-                tried.insert(candidate);
-                // Redraw, skipping names this call already saw collide.
-                let mut next = draw_name();
-                for _ in 0..32 {
-                    if !tried.contains(&next) {
-                        break;
-                    }
-                    next = draw_name();
-                }
-                candidate = next;
             }
             Outcome::Err(other) => return Err(db_error_to_mcp_error(other)),
             Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
@@ -312,8 +329,8 @@ pub async fn claim_fresh_auto_named_agent(
     Err(legacy_tool_error(
         "CONFLICT",
         format!(
-            "Could not auto-generate an unused agent name after {AUTO_NAME_MAX_DRAWS} draws; \
-             this project's adjective+noun namespace is heavily used. \
+            "Could not auto-generate an unused agent name after {AUTO_NAME_MAX_DRAWS} draws \
+             across the short and extended namespaces. \
              Retry, or pass an explicit unused `name`."
         ),
         true,
@@ -545,9 +562,10 @@ fn timeout_diagnostics_response(
 }
 
 fn coalescer_latency_health_level(
-    coalescer_p99_us: u64,
+    storage: &mcp_agent_mail_core::metrics::StorageMetricsSnapshot,
     configured_bound_ms: u64,
 ) -> mcp_agent_mail_core::HealthLevel {
+    let coalescer_p99_us = storage.commit_queue_latency_recent_us.p99;
     let client_deadline_us =
         mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS.saturating_mul(1_000);
     let degraded_bound_us = configured_bound_ms
@@ -1831,6 +1849,8 @@ pub fn agent_archive_profile_json(
     deregistered_at: Option<i64>,
 ) -> serde_json::Value {
     json!({
+        "id": agent.id,
+        "project_id": agent.project_id,
         "name": agent.name,
         "program": agent.program,
         "model": agent.model,
@@ -1845,23 +1865,18 @@ pub fn agent_archive_profile_json(
     })
 }
 
-/// If the project root is ephemeral and the current storage root is the
-/// default global mailbox, compute an isolated storage root and return a
-/// rerouted clone of `config`.  Returns `None` when no reroute is needed
-/// (production path, or operator already set a custom `STORAGE_ROOT`).
-fn maybe_reroute_ephemeral_storage(config: &Config, human_key: &str) -> Option<Config> {
-    let isolated =
-        mcp_agent_mail_core::config::compute_ephemeral_storage_root(Path::new(human_key), config)?;
-
-    tracing::info!(
-        human_key,
-        isolated_root = %isolated.display(),
-        "Auto-rerouting ephemeral project to isolated storage root",
-    );
-
-    let mut rerouted = config.clone();
-    rerouted.storage_root = isolated;
-    Some(rerouted)
+/// The server owns a single DB, index and worker set. Routing just the
+/// metadata write elsewhere would leave all subsequent mail in this DB.
+pub(crate) fn require_project_mailbox(config: &Config, human_key: &str) -> McpResult<()> {
+    if config.project_requires_isolation(Path::new(human_key)) {
+        return Err(legacy_tool_error(
+            "CONFIGURATION_ERROR",
+            "Temporary project requires an isolated mailbox. Start a separate server from the project directory or set a private STORAGE_ROOT and DATABASE_URL together.",
+            false,
+            json!({"field": "human_key", "reason": "ephemeral_mailbox_required"}),
+        ));
+    }
+    Ok(())
 }
 
 fn enqueue_project_semantic_index(project: &mcp_agent_mail_db::ProjectRow) {
@@ -2157,12 +2172,21 @@ impl BackupStagingHealthResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolUtilizationResponse {
+    #[serde(default)]
+    pub pool_count: u64,
+    #[serde(default)]
+    pub max_connections: u64,
     pub active: u64,
     pub idle: u64,
     pub total: u64,
     pub pending: u64,
     pub peak_active: u64,
+    /// Highest active/configured-capacity percentage among observed pools.
     pub utilization_pct: u64,
+    #[serde(default)]
+    pub last_sample_us: u64,
+    #[serde(default)]
+    pub sample_stale: bool,
     pub acquire_p50_ms: u64,
     pub acquire_p95_ms: u64,
     pub acquire_p99_ms: u64,
@@ -2327,13 +2351,22 @@ pub struct CommitCoalescerHealthResponse {
     pub enqueued_total: u64,
     pub drained_total: u64,
     pub errors_total: u64,
+    /// Requests this process transferred to durable archive repair records.
+    /// The journal persists across restarts and can include older requests.
+    #[serde(default)]
+    pub retired_requests_total: u64,
+    /// Retained repair filenames for this archive, including earlier runs.
+    /// Older servers may omit this observation. Never add it to retirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_inventory: Option<mcp_agent_mail_storage::CommitRepairInventory>,
     pub sync_fallbacks_total: u64,
+    /// Process-lifetime queue latency summary.
     pub latency_p50_ms: u64,
     pub latency_p95_ms: u64,
     pub latency_p99_ms: u64,
     /// Configured p99 bound below the 30-second client deadline.
     pub degraded_p99_bound_ms: u64,
-    /// True when p99 has reached the configured functional-degradation bound.
+    /// True when recent p99 has reached the configured functional-degradation bound.
     pub functionally_degraded: bool,
     pub over_80_for_s: u64,
     pub warning: bool,
@@ -2387,6 +2420,9 @@ pub struct AgentResponse {
     /// `sender_token` when sending messages to prove ownership of this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_token: Option<String>,
+    /// Explicit opt-out survives nested macro responses. Absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_token_returned: Option<bool>,
     /// Retirement timestamp, when the identity is temporarily inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<String>,
@@ -2456,15 +2492,15 @@ fn lifecycle_auth_decision(
 /// bound to the agent may stand in for the registration token; over HTTP
 /// (`am serve-http`) the pane context is a client assertion and only the
 /// token authorizes.
-fn authenticate_lifecycle_agent(
+fn authenticate_lifecycle_agent<'a>(
     project: &mcp_agent_mail_db::ProjectRow,
-    agent: &mcp_agent_mail_db::AgentRow,
-    registration_token: Option<&str>,
+    agent: &'a mcp_agent_mail_db::AgentRow,
+    registration_token: Option<&'a str>,
     pane_id: Option<&str>,
     tmux_server: mcp_agent_mail_core::TmuxServer<'_>,
     transport: mcp_agent_mail_core::CallTransport,
     action: &str,
-) -> McpResult<()> {
+) -> McpResult<Option<mcp_agent_mail_db::queries::AgentCredentialProof<'a>>> {
     let policy = mcp_agent_mail_core::LifecycleAuthPolicy::for_transport(transport);
     let Err(refusal) = lifecycle_auth_decision(
         policy,
@@ -2479,9 +2515,29 @@ fn authenticate_lifecycle_agent(
             .is_some_and(|resolved| resolved.eq_ignore_ascii_case(&agent.name))
         },
     ) else {
-        return Ok(());
+        // Keep the presented credential alive through the database transaction.
+        // A successful preflight cannot authorize a later write after rotation.
+        return Ok(registration_token
+            .filter(|token| !token.is_empty())
+            .map(|token| mcp_agent_mail_db::queries::AgentCredentialProof {
+                project_id: agent.project_id,
+                agent_name: &agent.name,
+                registration_token: token,
+            }));
     };
+    Err(lifecycle_auth_error(
+        project, agent, transport, action, refusal,
+    ))
+}
 
+fn lifecycle_auth_error(
+    project: &mcp_agent_mail_db::ProjectRow,
+    agent: &mcp_agent_mail_db::AgentRow,
+    transport: mcp_agent_mail_core::CallTransport,
+    action: &str,
+    refusal: LifecycleAuthRefusal,
+) -> McpError {
+    let policy = mcp_agent_mail_core::LifecycleAuthPolicy::for_transport(transport);
     let name = &agent.name;
     let message = match refusal {
         LifecycleAuthRefusal::TokenMismatch => format!(
@@ -2503,7 +2559,7 @@ the pane '{name}' registered in."
         ),
     };
 
-    Err(legacy_tool_error(
+    legacy_tool_error(
         "AUTHENTICATION_REQUIRED",
         message,
         true,
@@ -2516,7 +2572,29 @@ the pane '{name}' registered in."
             "policy": policy.as_str(),
             "reason": refusal.as_str(),
         }),
-    ))
+    )
+}
+
+fn lifecycle_mutation_result(
+    result: Outcome<mcp_agent_mail_db::AgentRow, mcp_agent_mail_db::DbError>,
+    project: &mcp_agent_mail_db::ProjectRow,
+    agent: &mcp_agent_mail_db::AgentRow,
+    transport: mcp_agent_mail_core::CallTransport,
+    action: &str,
+) -> McpResult<mcp_agent_mail_db::AgentRow> {
+    match result {
+        Outcome::Err(mcp_agent_mail_db::DbError::InvalidArgument {
+            field: "agent_credential_mismatch" | "agent_credential_unavailable",
+            ..
+        }) => Err(lifecycle_auth_error(
+            project,
+            agent,
+            transport,
+            action,
+            LifecycleAuthRefusal::TokenMismatch,
+        )),
+        other => db_outcome_to_mcp_result(other),
+    }
 }
 
 /// Validate a tool's `call_transport` argument into a
@@ -2634,10 +2712,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         None
     } else {
         match get_authoritative_live_db_pool() {
-            Ok(pool) => {
-                pool.sample_pool_stats_now();
-                Some(pool)
-            }
+            Ok(pool) => Some(pool),
             Err(error) => {
                 semantic_readiness = semantic_readiness_response(
                     "fail",
@@ -2661,17 +2736,21 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS.saturating_mul(1_000),
     );
     let coalescer_latency_level = coalescer_latency_health_level(
-        metrics.storage.commit_queue_latency_us.p99,
+        &metrics.storage,
         config.health_commit_coalescer_p99_degraded_ms,
     );
-    let now_us = u64::try_from(mcp_agent_mail_db::now_micros()).unwrap_or(0);
-    let over_80_for_s = if metrics.db.pool_over_80_since_us == 0 {
-        0
-    } else {
-        now_us
-            .saturating_sub(metrics.db.pool_over_80_since_us)
-            .saturating_div(1_000_000)
-    };
+    let recent_coalescer_latency = &metrics.storage.commit_queue_latency_recent_us;
+    let repair_inventory = mcp_agent_mail_storage::commit_repair_inventory(&config.storage_root);
+    let repair_warning = repair_inventory.warning_detail();
+    let coalescer_retirement_level =
+        if metrics.storage.commit_retired_requests_total > 0 || repair_warning.is_some() {
+            mcp_agent_mail_core::HealthLevel::Yellow
+        } else {
+            mcp_agent_mail_core::HealthLevel::Green
+        };
+    // Match the resource census and core health classifier's wall clock. The
+    // monotonic message-timestamp allocator intentionally clamps clock skew.
+    let now_us = u64::try_from(mcp_agent_mail_db::now_micros_raw()).unwrap_or(0);
 
     // Ack-fast archive-materialization lag (br-ack-fast-storage-commit-reply-3ac88):
     // tool replies are decoupled from git-archive materialization, so this is the
@@ -2694,6 +2773,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // br-kp1in.44: an idle pool must not hide memory-driven red. Classify,
     // cache and explain one observation rather than taking another snapshot.
     let pressure_signals = mcp_agent_mail_core::HealthSignals::from_snapshot(&metrics, now_us);
+    let over_80_for_s = pressure_signals.pool_over_80_for_s;
     let (pressure_level, _changed) =
         mcp_agent_mail_core::backpressure::refresh_health_level_from_snapshot(&metrics, now_us);
 
@@ -2759,6 +2839,10 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // consuming most of the fixed ecosystem client deadline. Treat that as
     // functional degradation so an all-zero pool snapshot cannot hide it.
     effective_level = effective_level.max(coalescer_latency_level);
+    // A drained active queue does not prove every request reached Git: poison
+    // requests can be retired to let healthy work progress. Keep this visible
+    // without tripping the WBQ write-admission latch or blocking new writes.
+    effective_level = effective_level.max(coalescer_retirement_level);
     // br-kp1in.17: descriptor exhaustion is what took v0.3.36 daemons down;
     // name the headroom and a rising descriptor floor before it bites.
     let descriptors = mcp_agent_mail_core::fd_metrics_snapshot();
@@ -2827,11 +2911,31 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         HealthLevelContributor {
             name: "coalescer_latency".to_string(),
             level: coalescer_latency_level.to_string(),
-            detail: format!(
-                "commit coalescer p99 {} ms (degraded at {} ms)",
-                metrics.storage.commit_queue_latency_us.p99 / 1_000,
-                config.health_commit_coalescer_p99_degraded_ms
-            ),
+            detail: if recent_coalescer_latency.count == 0 {
+                "no recent commit coalescer latency samples".to_string()
+            } else {
+                format!(
+                    "recent commit coalescer p99 {} ms (degraded at {} ms, red at {} ms, {} samples)",
+                    recent_coalescer_latency.p99 / 1_000,
+                    config.health_commit_coalescer_p99_degraded_ms,
+                    mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+                    recent_coalescer_latency.count,
+                )
+            },
+        },
+        HealthLevelContributor {
+            name: "coalescer_retirements".to_string(),
+            level: coalescer_retirement_level.to_string(),
+            detail: match (metrics.storage.commit_retired_requests_total, repair_warning) {
+                (0, None) => "no commit requests parked in this process or repair files found".into(),
+                (0, Some(warning)) => warning,
+                (count, warning) => format!(
+                    "{count} commit requests parked in this process without a confirmed Git commit. {}",
+                    warning.as_deref().unwrap_or(
+                        "Use git rev-parse --git-path agent-mail-commit-repair in the affected archive to locate repair records."
+                    )
+                ),
+            },
         },
         HealthLevelContributor {
             name: "descriptors".to_string(),
@@ -2879,12 +2983,16 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         mvcc_retries: Some(mcp_agent_mail_db::mvcc_retry_metrics()),
         semantic_readiness,
         pool_utilization: pool.as_ref().map(|_| PoolUtilizationResponse {
+            pool_count: metrics.db.pool_count,
+            max_connections: metrics.db.pool_max_connections,
             active: metrics.db.pool_active_connections,
             idle: metrics.db.pool_idle_connections,
             total: metrics.db.pool_total_connections,
             pending: metrics.db.pool_pending_requests,
             peak_active: metrics.db.pool_peak_active_connections,
             utilization_pct: metrics.db.pool_utilization_pct,
+            last_sample_us: metrics.db.pool_last_sample_us,
+            sample_stale: pressure_signals.pool_sample_stale,
             acquire_p50_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p50),
             acquire_p95_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p95),
             acquire_p99_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p99),
@@ -2951,6 +3059,8 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     enqueued_total: metrics.storage.commit_enqueued_total,
                     drained_total: metrics.storage.commit_drained_total,
                     errors_total: metrics.storage.commit_errors_total,
+                    retired_requests_total: metrics.storage.commit_retired_requests_total,
+                    repair_inventory: Some(repair_inventory),
                     sync_fallbacks_total: metrics.storage.commit_sync_fallbacks_total,
                     latency_p50_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p50),
                     latency_p95_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p95),
@@ -2960,7 +3070,8 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                         != mcp_agent_mail_core::HealthLevel::Green,
                     over_80_for_s: commit_over_80_for_s,
                     warning: commit_over_80_for_s >= 300
-                        || coalescer_latency_level != mcp_agent_mail_core::HealthLevel::Green,
+                        || coalescer_latency_level != mcp_agent_mail_core::HealthLevel::Green
+                        || coalescer_retirement_level != mcp_agent_mail_core::HealthLevel::Green,
                 },
                 archive_lag: ArchiveLagHealthResponse::from_sample(
                     &archive_lag,
@@ -3052,9 +3163,8 @@ Check that all parameters have valid values."
         ));
     }
 
-    let base_config = Config::get();
-    let config = maybe_reroute_ephemeral_storage(&base_config, &human_key).unwrap_or(base_config);
-    let config = &config;
+    let config = &Config::get();
+    require_project_mailbox(config, &human_key)?;
     let pool = get_db_pool_for_request(ctx)?;
 
     // Log identity_mode if provided (future: resolve project identity via git remotes, etc.)
@@ -3075,6 +3185,8 @@ Check that all parameters have valid values."
                 &archive,
                 config,
                 &row.human_key,
+                row.id.unwrap_or(0),
+                row.created_at,
             ) {
                 tracing::warn!(
                     "Failed to persist project metadata for project '{}': {e}",
@@ -3116,6 +3228,9 @@ Check that all parameters have valid values."
 /// - `tmux_socket_path`: Optional absolute socket path of the tmux server
 ///   `pane_id` lives on (GH#310). The HTTP daemon derives it from the
 ///   `X-Tmux-Socket` header the `am` CLI sends and ignores body values.
+/// - `return_registration_token`: Defaults to `true` for compatibility with
+///   existing MCP clients. Pass `false` to omit the bearer credential from
+///   transcript-visible results; the token is still rotated and persisted.
 ///
 /// # Returns
 /// Agent profile with all fields
@@ -3128,7 +3243,7 @@ Check that all parameters have valid values."
     reason = "MCP tool signatures mirror the public JSON-RPC schema"
 )]
 #[tool(
-    description = "Create or update an agent identity within a project and persist its profile to Git.\n\nWhen to use\n-----------\n- At the start of a coding session by any automated agent.\n- To update an existing agent's program/model/task metadata and bump last_active.\n\nSemantics\n---------\n- If `name` is omitted, a random adjective+noun name is auto-generated.\n- Reusing the same `name` updates the profile (program/model/task) and\n  refreshes `last_active_ts`.\n- A `profile.json` file is written under `agents/<Name>/` in the project archive.\n\nAgent Naming Rules\n------------------\n- Omit `name` for a random adjective+noun name such as \"GreenLake\" or \"BlueDog\".\n- Explicit names may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; use the canonical name returned by registration.\n\nParameters\n----------\nproject_key : str\n    The same human key you passed to `ensure_project` (or equivalent identifier).\nprogram : str\n    The agent program (e.g., \"codex-cli\", \"claude-code\").\nmodel : str\n    The underlying model (e.g., \"gpt5-codex\", \"opus-4.1\").\nname : Optional[str]\n    An adjective+noun name (e.g., \"BlueLake\") or a safe task identifier (e.g., \"app-x-refactor\").\n    If omitted, a random adjective+noun name is auto-generated.\n    Names are unique per project; passing the same name updates the profile.\ntask_description : str\n    Short description of current focus (shows up in directory listings).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nRegister with auto-generated name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"task_description\":\"Auth refactor\"\n}}}\n```\n\nRegister with explicit task name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"4\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\",\"name\":\"app-x-refactor\",\"task_description\":\"Navbar redesign\"\n}}}\n```\n\nPitfalls\n--------\n- Unsafe or reserved names are rejected before an identity is created.\n- Names are case-insensitive unique. If you see \"already in use\", pick another or omit `name`.\n- Use the same `project_key` consistently across cooperating agents.\n\nOptional cryptographic proof gate\n---------------------------------\nBy default registration is self-asserted (no proof needed). When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof` (a JSON\nstring binding identity, project_key, program, model, capability scope, issued_at,\nexpires_at, and a nonce, signed by a configured trust-anchor Ed25519 key). When the gate\nis enabled, registration fails closed (no agent is created) if the proof is missing,\nmalformed, untrusted, expired, replayed, or does not match the requested identity/scope."
+    description = "Create or update an agent identity within a project and persist its profile to Git.\n\nWhen to use\n-----------\n- At the start of a coding session by any automated agent.\n- To update an existing agent's program/model/task metadata and bump last_active.\n\nSemantics\n---------\n- If `name` is omitted, a fresh adjective+noun name is auto-generated, with a random suffix after bounded short-name collisions.\n- Reusing the same `name` updates the profile (program/model/task) and\n  refreshes `last_active_ts`; it does not unretire an identity. Use authenticated `unretire_agent` to resume a retired identity.\n- A `profile.json` file is written under `agents/<Name>/` in the project archive.\n\nAgent Naming Rules\n------------------\n- Omit `name` for a fresh name such as \"GreenLake\" or \"BlueDog\". Crowded projects use an adjective+noun prefix plus '-' and 32 random hex digits; retired names remain reserved.\n- Explicit names may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; use the canonical name returned by registration.\n\nParameters\n----------\nproject_key : str\n    The same human key you passed to `ensure_project` (or equivalent identifier).\nprogram : str\n    The agent program (e.g., \"codex-cli\", \"claude-code\").\nmodel : str\n    The underlying model (e.g., \"gpt5-codex\", \"opus-4.1\").\nname : Optional[str]\n    An adjective+noun name (e.g., \"BlueLake\") or a safe task identifier (e.g., \"app-x-refactor\").\n    If omitted, a fresh name is auto-generated, using a random suffix when short names collide.\n    Names are unique per project; passing the same name updates the profile.\ntask_description : str\n    Short description of current focus (shows up in directory listings).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nRegister with auto-generated name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"task_description\":\"Auth refactor\"\n}}}\n```\n\nRegister with explicit task name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"4\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\",\"name\":\"app-x-refactor\",\"task_description\":\"Navbar redesign\"\n}}}\n```\n\nPitfalls\n--------\n- Unsafe or reserved names are rejected before an identity is created.\n- Names are case-insensitive unique. If you see \"already in use\", pick another or omit `name`.\n- Use the same `project_key` consistently across cooperating agents.\n\nOptional cryptographic proof gate\n---------------------------------\nBy default registration is self-asserted (no proof needed). When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof` (a JSON\nstring binding identity, project_key, program, model, capability scope, issued_at,\nexpires_at, and a nonce, signed by a configured trust-anchor Ed25519 key). When the gate\nis enabled, registration fails closed (no agent is created) if the proof is missing,\nmalformed, untrusted, expired, replayed, or does not match the requested identity/scope."
 )]
 pub async fn register_agent(
     ctx: &McpContext,
@@ -3148,6 +3263,7 @@ pub async fn register_agent(
     // it explicitly. Ignored when `pane_id` is absent.
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
+    return_registration_token: Option<bool>,
 ) -> McpResult<String> {
     register_agent_with_token_policy(
         ctx,
@@ -3162,6 +3278,7 @@ pub async fn register_agent(
         tmux_socket_path,
         registration_proof,
         TokenPolicy::Rotate,
+        return_registration_token.unwrap_or(true),
     )
     .await
 }
@@ -3194,6 +3311,7 @@ pub(crate) async fn register_agent_with_token_policy(
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
     token_policy: TokenPolicy,
+    echo_token: bool,
 ) -> McpResult<String> {
     use mcp_agent_mail_core::models::{detect_agent_name_mistake, generate_agent_name};
 
@@ -3327,8 +3445,11 @@ Check that all parameters have valid values."
         && let Some(agent_name) = explicit_name.as_deref()
     {
         match mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await {
-            asupersync::Outcome::Ok(existing) => Some(existing),
-            _ => None,
+            asupersync::Outcome::Ok(existing) => {
+                Some(refresh_credential_agent(ctx, &pool, &existing).await?)
+            }
+            Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }) => None,
+            outcome => Some(db_outcome_to_mcp_result(outcome)?),
         }
     } else {
         None
@@ -3336,7 +3457,13 @@ Check that all parameters have valid values."
     if let Some(existing) = &existing_before {
         crate::session_identity::authorize_actor(ctx, existing, false, "re-register")?;
     }
+    #[cfg(test)]
+    tests::after_registration_preflight();
 
+    // Only a successful create establishes a new session identity. A missing
+    // preflight row does not: another registrant can win the insertion race,
+    // and a trusted-local upsert of its row is not proof of ownership.
+    let mut created_this_call = false;
     let mut row = if let Some(agent_name) = explicit_name {
         // Under session-bound identity, "absent" from the preflight cannot
         // authorize a later upsert: another session may create the same name
@@ -3356,21 +3483,28 @@ Check that all parameters have valid values."
             )
             .await
             {
-                Outcome::Ok(created) if reaper_exempt != Some(true) => created,
-                Outcome::Ok(_) => db_outcome_to_mcp_result(
-                    register_agent_db_with_retry(
-                        ctx,
-                        &pool,
-                        project_id,
-                        &agent_name,
-                        &program,
-                        &model,
-                        task_description.as_deref(),
-                        &policy,
-                        reaper_exempt,
-                    )
-                    .await,
-                )?,
+                Outcome::Ok(created) => {
+                    created_this_call = true;
+                    if reaper_exempt == Some(true) {
+                        db_outcome_to_mcp_result(
+                            register_agent_db_with_retry(
+                                ctx,
+                                &pool,
+                                project_id,
+                                &agent_name,
+                                &program,
+                                &model,
+                                task_description.as_deref(),
+                                &policy,
+                                reaper_exempt,
+                                Some(&created),
+                            )
+                            .await,
+                        )?
+                    } else {
+                        created
+                    }
+                }
                 Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
                     let raced = db_outcome_to_mcp_result(
                         mcp_agent_mail_db::queries::get_agent(
@@ -3381,6 +3515,7 @@ Check that all parameters have valid values."
                         )
                         .await,
                     )?;
+                    let raced = refresh_credential_agent(ctx, &pool, &raced).await?;
                     crate::session_identity::authorize_actor(ctx, &raced, false, "re-register")?;
                     db_outcome_to_mcp_result(
                         register_agent_db_with_retry(
@@ -3393,6 +3528,7 @@ Check that all parameters have valid values."
                             task_description.as_deref(),
                             &policy,
                             reaper_exempt,
+                            Some(&raced),
                         )
                         .await,
                     )?
@@ -3420,6 +3556,7 @@ Check that all parameters have valid values."
                     task_description.as_deref(),
                     &policy,
                     reaper_exempt,
+                    existing_before.as_ref(),
                 )
                 .await,
             )?
@@ -3442,6 +3579,7 @@ Check that all parameters have valid values."
             generate_agent_name,
         )
         .await?;
+        created_this_call = true;
         if reaper_exempt == Some(true) {
             // `create_agent` cannot set reaper_exempt; apply it with the
             // idempotent explicit-name upsert on the row we just created
@@ -3457,6 +3595,7 @@ Check that all parameters have valid values."
                     task_description.as_deref(),
                     &policy,
                     reaper_exempt,
+                    Some(&row),
                 )
                 .await,
             )?
@@ -3490,18 +3629,15 @@ Check that all parameters have valid values."
             }
         }
     };
-    if !registration_token.is_empty()
-        && let Some(agent_id) = row.id
-    {
-        let token_update = persist_agent_registration_token_with_retry(
-            ctx,
-            &pool,
-            agent_id,
-            &row.name,
-            &registration_token,
-        )
-        .await;
+    if !registration_token.is_empty() && row.id.is_some() {
+        let token_update =
+            persist_agent_registration_token_with_retry(ctx, &pool, &row, &registration_token)
+                .await;
         if let Err(e) = db_outcome_to_mcp_result(token_update) {
+            if crate::tool_error_code(&e) == Some("SESSION_IDENTITY_MISMATCH") {
+                return Err(e);
+            }
+            ctx.ensure_live()?;
             tracing::warn!(
                 "failed to persist registration_token for agent {}: {e}",
                 row.name
@@ -3521,10 +3657,8 @@ Check that all parameters have valid values."
 
     // GH#279 (opt-in): this session established the agent when it created
     // it, or already held it.
-    if let Some(agent_id) = row.id
-        && (existing_before.is_none() || crate::session_identity::holds(ctx, row.id))
-    {
-        crate::session_identity::bind(ctx, project_id, agent_id, &row.name);
+    if created_this_call || crate::session_identity::holds(ctx, &row) {
+        crate::session_identity::bind(ctx, &row);
     }
 
     // Invalidate + repopulate read cache after mutation. Scope to the live
@@ -3580,10 +3714,10 @@ Check that all parameters have valid values."
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        // Empty means generation or persistence failed above; serialize null
-        // (the documented Optional) rather than Some("") so clients cannot
-        // store a blank token and get silently downgraded to unverified.
-        registration_token: (!registration_token.is_empty()).then_some(registration_token),
+        // A kept or unpersisted credential must never reach the caller.
+        registration_token: (echo_token && !registration_token.is_empty())
+            .then_some(registration_token),
+        registration_token_returned: (!echo_token).then_some(false),
         retired_at: row.retired_at.map(micros_to_iso),
         deregistered_at: None,
     };
@@ -3624,7 +3758,7 @@ Check that all parameters have valid values."
     reason = "MCP tool signatures mirror the public JSON-RPC schema"
 )]
 #[tool(
-    description = "Create a new, unique agent identity and persist its profile to Git.\n\nHow this differs from `register_agent`\n--------------------------------------\n- Always creates a new identity with a fresh unique name (never updates an existing one).\n- `name_hint`, if provided, must be a valid adjective+noun name or safe task identifier and must be available,\n  otherwise an error is raised. Without a hint, a random adjective+noun name is generated.\n\nAgent Naming Rules\n------------------\n- Omit `name_hint` for a random adjective+noun name such as \"GreenCastle\" or \"BlueLake\".\n- Explicit hints may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; a differently cased duplicate is still rejected.\n\nWhen to use\n-----------\n- Spawning a brand new worker agent that should not overwrite an existing profile.\n- Temporary task-specific identities (e.g., short-lived refactor assistants).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nAuto-generate name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c2\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\"\n}}}\n```\n\nWith explicit task name hint:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"name_hint\":\"worker_42\",\n  \"task_description\":\"DB migration spike\"\n}}}\n```\n\nOptional cryptographic proof gate\n---------------------------------\nSame gate as `register_agent`: by default no proof is needed. When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof`; otherwise\nregistration fails closed.\n\nTranscript-safe creation\n------------------------\n`return_registration_token : bool, default true`. When true (default), the response\nincludes the freshly-minted `registration_token`. When false, the token is omitted from\nthe tool result so transcript-visible MCP sessions can satisfy a \"do not echo secrets\ninto scrollback\" contract, and the response carries `registration_token_returned: false`\ninstead. The token still exists server-side (it is generated and persisted either way).\nWhen the operator enables session-bound identity (`MESSAGING_SESSION_IDENTITY=true`),\nthe new identity is bound to this MCP session (stdio process, or Streamable HTTP\nsession via `Mcp-Session-Id`): the session sends and replies as it with\n`verified_sender: true` and no `sender_token`, also under the fail-closed send profile,\nand cannot act as other agents of the project by naming them. Without that setting a\ncaller that opts out of the token echo sends with `verified_sender: false` unless it\nobtains the token through an operator/admin path, and under the fail-closed send profile\na sender token is mandatory.\n\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c3\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5\",\n  \"return_registration_token\":false\n}}}\n```"
+    description = "Create a new, unique agent identity and persist its profile to Git.\n\nHow this differs from `register_agent`\n--------------------------------------\n- Always creates a new identity with a fresh unique name (never updates an existing one).\n- `name_hint`, if provided, must be a valid adjective+noun name or safe task identifier and must be available,\n  otherwise an error is raised. Without a hint, a fresh adjective+noun name is generated, with a random suffix after bounded short-name collisions.\n\nAgent Naming Rules\n------------------\n- Omit `name_hint` for a fresh name such as \"GreenCastle\" or \"BlueLake\". Crowded projects use an adjective+noun prefix plus '-' and 32 random hex digits; retired names remain reserved.\n- Explicit hints may also be task identifiers such as \"app-x-refactor\", \"worker_42\", or \"api.review\".\n- Task identifiers start with an ASCII letter or digit, contain '.', '_' or '-', and use only ASCII letters, digits and those separators (at most 128 characters).\n- Reserved program/model/operator identities, broadcast tokens, template placeholders, '..', trailing dots and device names are rejected.\n- Adjective+noun names normalize to PascalCase; task identifiers retain their spelling.\n- Names are case-insensitive unique within each project; a differently cased duplicate is still rejected.\n\nWhen to use\n-----------\n- Spawning a brand new worker agent that should not overwrite an existing profile.\n- Temporary task-specific identities (e.g., short-lived refactor assistants).\n\nReturns\n-------\ndict\n    { id, name, program, model, task_description, inception_ts, last_active_ts, project_id }\n\nExamples\n--------\nAuto-generate name:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c2\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"claude-code\",\"model\":\"opus-4.1\"\n}}}\n```\n\nWith explicit task name hint:\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c1\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5-codex\",\"name_hint\":\"worker_42\",\n  \"task_description\":\"DB migration spike\"\n}}}\n```\n\nOptional cryptographic proof gate\n---------------------------------\nSame gate as `register_agent`: by default no proof is needed. When the operator enables\n`[registration.proof_gate]`, pass a signed proof bundle as `registration_proof`; otherwise\nregistration fails closed.\n\nTranscript-safe creation\n------------------------\n`return_registration_token : bool, default true`. When true (default), the response\nincludes the freshly-minted `registration_token`. When false, the token is omitted from\nthe tool result so transcript-visible MCP sessions can satisfy a \"do not echo secrets\ninto scrollback\" contract, and the response carries `registration_token_returned: false`\ninstead. The token still exists server-side (it is generated and persisted either way).\nWhen the operator enables session-bound identity (`MESSAGING_SESSION_IDENTITY=true`),\nthe new identity is bound to this MCP session (stdio process, or Streamable HTTP\nsession via `Mcp-Session-Id`): the session sends and replies as it with\n`verified_sender: true` and no `sender_token`, also under the fail-closed send profile,\nand cannot act as other agents of the project by naming them. Without that setting a\ncaller that opts out of the token echo sends with `verified_sender: false` unless it\nobtains the token through an operator/admin path, and under the fail-closed send profile\na sender token is mandatory.\n\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"c3\",\"method\":\"tools/call\",\"params\":{\"name\":\"create_agent_identity\",\"arguments\":{\n  \"project_key\":\"/data/projects/backend\",\"program\":\"codex-cli\",\"model\":\"gpt5\",\n  \"return_registration_token\":false\n}}}\n```"
 )]
 pub async fn create_agent_identity(
     ctx: &McpContext,
@@ -3822,18 +3956,15 @@ Choose a different name (or omit the name to auto-generate one)."
             String::new()
         }
     };
-    if !registration_token.is_empty()
-        && let Some(agent_id) = row.id
-    {
-        let token_update = persist_agent_registration_token_with_retry(
-            ctx,
-            &pool,
-            agent_id,
-            &row.name,
-            &registration_token,
-        )
-        .await;
+    if !registration_token.is_empty() && row.id.is_some() {
+        let token_update =
+            persist_agent_registration_token_with_retry(ctx, &pool, &row, &registration_token)
+                .await;
         if let Err(e) = db_outcome_to_mcp_result(token_update) {
+            if crate::tool_error_code(&e) == Some("SESSION_IDENTITY_MISMATCH") {
+                return Err(e);
+            }
+            ctx.ensure_live()?;
             tracing::warn!(
                 "failed to persist registration_token for agent {}: {e}",
                 row.name
@@ -3891,9 +4022,7 @@ Choose a different name (or omit the name to auto-generate one)."
 
     // GH#279 (opt-in): a freshly created identity belongs to this session, so
     // it can act as that agent without the token in its transcript.
-    if let Some(agent_id) = row.id {
-        crate::session_identity::bind(ctx, project_id, agent_id, &row.name);
-    }
+    crate::session_identity::bind(ctx, &row);
 
     // Transcript safety (GH#255, Python-parity with issue #154): when the
     // caller opts out of the token echo, omit the token from the tool result
@@ -3918,24 +4047,155 @@ Choose a different name (or omit the name to auto-generate one)."
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        // Same contract as register_agent: no persisted token → null.
         registration_token: (echo_token && !registration_token.is_empty())
             .then_some(registration_token),
+        registration_token_returned: (!echo_token).then_some(false),
         retired_at: row.retired_at.map(micros_to_iso),
         deregistered_at: None,
     };
 
-    if echo_token {
-        serde_json::to_string(&response)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
-    } else {
-        let mut value = serde_json::to_value(&response)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))?;
-        // Python-parity marker: the caller opted out of the token echo.
-        value["registration_token_returned"] = serde_json::Value::Bool(false);
-        serde_json::to_string(&value)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
+    serde_json::to_string(&response)
+        .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
+}
+
+fn credential_authentication_error(agent_name: &str) -> McpError {
+    legacy_tool_error(
+        "AUTHENTICATION_REQUIRED",
+        format!(
+            "Changing the bearer credential for agent '{agent_name}' requires its current non-empty registration_token. The credential may already have been rotated or revoked."
+        ),
+        false,
+        json!({
+            "agent_name": agent_name,
+            "token_param": "registration_token",
+            "reason": "current_token_required",
+        }),
+    )
+}
+
+/// A cache entry can resolve an identity, but cannot authorize a bearer token:
+/// concurrent readers may repopulate it after a rotation invalidates it.
+pub(crate) async fn refresh_credential_agent(
+    ctx: &McpContext,
+    pool: &mcp_agent_mail_db::DbPool,
+    agent: &mcp_agent_mail_db::AgentRow,
+) -> McpResult<mcp_agent_mail_db::AgentRow> {
+    let agent_id = agent
+        .id
+        .ok_or_else(|| McpError::internal_error("Agent row missing id"))?;
+    let current = db_outcome_to_mcp_result(
+        mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, agent_id).await,
+    )?;
+    if current.project_id != agent.project_id || current.name != agent.name {
+        return Err(credential_authentication_error(&agent.name));
     }
+    Ok(current)
+}
+
+async fn change_agent_token(
+    ctx: &McpContext,
+    project_key: &str,
+    agent_name: &str,
+    registration_token: &str,
+    replacement_token: Option<String>,
+    return_registration_token: bool,
+) -> McpResult<String> {
+    if registration_token.is_empty() {
+        return Err(credential_authentication_error(agent_name));
+    }
+    let pool = get_db_pool_for_request(ctx)?;
+    let project = resolve_existing_project(ctx, &pool, project_key).await?;
+    let project_id = project
+        .id
+        .ok_or_else(|| McpError::internal_error("Project row missing id"))?;
+    let agent = db_outcome_to_mcp_result(
+        mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await,
+    )?;
+    let agent_id = agent
+        .id
+        .ok_or_else(|| McpError::internal_error("Agent row missing id"))?;
+    // The cache is only a name-to-canonical-ID hint. Authentication and the
+    // mutation happen together against authoritative state in the DB helper.
+    let updated = db_outcome_to_mcp_result(
+        mcp_agent_mail_db::queries::compare_and_swap_agent_registration_token(
+            ctx.cx(),
+            &pool,
+            project_id,
+            agent_id,
+            &agent.name,
+            registration_token,
+            replacement_token.as_deref(),
+        )
+        .await,
+    )?
+    .ok_or_else(|| credential_authentication_error(&agent.name))?;
+
+    let rotated = replacement_token.is_some();
+    let echo_token = rotated && return_registration_token;
+    let mut response = json!({
+        "project_id": project_id,
+        "agent_id": agent_id,
+        "name": updated.name,
+        "token_status": if rotated { "rotated" } else { "revoked" },
+        "registration_token_returned": echo_token,
+    });
+    if echo_token {
+        response["registration_token"] = json!(updated.registration_token);
+    }
+    // Credentials are private DB state: no archive profile or session binding
+    // is changed, and neither the previous nor replacement token is logged.
+    serde_json::to_string(&response)
+        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
+}
+
+/// Replace an agent's bearer credential without changing its public profile.
+#[tool(
+    description = "Rotate an agent's bearer credential without changing its profile, activity, retirement status, or session bindings. Requires the current non-empty registration_token on every transport; neither a pane nor an existing session substitutes for the token. Concurrent use of a stale credential fails closed. The previous token stops authorizing sends, replies, and credential changes. return_registration_token defaults to false: the replacement is persisted but omitted from the result unless explicitly requested. Returns {project_id, agent_id, name, token_status: 'rotated', registration_token_returned}, plus registration_token only when requested. This changes bearer credentials only; existing session ownership and trusted-local tokenless behavior are unchanged. If the replacement is not returned, recovery uses the existing authorized registration/operator path."
+)]
+pub async fn rotate_agent_token(
+    ctx: &McpContext,
+    project_key: String,
+    agent_name: String,
+    registration_token: String,
+    return_registration_token: Option<bool>,
+) -> McpResult<String> {
+    if registration_token.is_empty() {
+        return Err(credential_authentication_error(&agent_name));
+    }
+    let replacement =
+        mcp_agent_mail_core::setup::generate_registration_token().map_err(|error| {
+            McpError::internal_error(format!("Credential generation failed: {error}"))
+        })?;
+    change_agent_token(
+        ctx,
+        &project_key,
+        &agent_name,
+        &registration_token,
+        Some(replacement),
+        return_registration_token.unwrap_or(false),
+    )
+    .await
+}
+
+/// Revoke only the bearer credential, preserving agent history and sessions.
+#[tool(
+    description = "Revoke an agent's bearer credential without deleting or retiring the identity. Requires its current non-empty registration_token on every transport; neither pane nor session ownership substitutes for that token. The token is cleared atomically, and stale credentials cannot overwrite a concurrent rotation or authorize sends, replies, or further credential changes. Returns {project_id, agent_id, name, token_status: 'revoked', registration_token_returned: false}; no secret is returned. Existing MCP session ownership and the trusted-local tokenless messaging default remain unchanged. Use the existing authorized registration/operator path to issue a new credential after revocation."
+)]
+pub async fn revoke_agent_token(
+    ctx: &McpContext,
+    project_key: String,
+    agent_name: String,
+    registration_token: String,
+) -> McpResult<String> {
+    change_agent_token(
+        ctx,
+        &project_key,
+        &agent_name,
+        &registration_token,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Temporarily remove an agent from active routing while preserving history.
@@ -3974,7 +4234,8 @@ pub async fn retire_agent(
         )
         .await,
     )?;
-    authenticate_lifecycle_agent(
+    let agent = refresh_credential_agent(ctx, &pool, &agent).await?;
+    let credential = authenticate_lifecycle_agent(
         &project,
         &agent,
         registration_token.as_deref(),
@@ -3992,15 +4253,23 @@ pub async fn retire_agent(
     let retired_at = agent
         .retired_at
         .unwrap_or_else(mcp_agent_mail_db::now_micros);
-    let updated = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::set_agent_retired_at(
+    let updated = lifecycle_mutation_result(
+        mcp_agent_mail_db::queries::set_agent_retired_at_guarded(
             ctx.cx(),
             &pool,
             agent_id,
             Some(retired_at),
+            credential,
         )
         .await,
+        &project,
+        &agent,
+        transport,
+        "retire_agent",
     )?;
+    let retired_at = updated.retired_at.ok_or_else(|| {
+        McpError::internal_error("Agent retirement timestamp missing after commit")
+    })?;
     // GH#279: a retired identity no longer belongs to the calling session.
     crate::session_identity::unbind(ctx, agent_id);
     let agent_json = agent_archive_profile_json(&updated, None);
@@ -4048,7 +4317,8 @@ pub async fn unretire_agent(
         )
         .await,
     )?;
-    authenticate_lifecycle_agent(
+    let agent = refresh_credential_agent(ctx, &pool, &agent).await?;
+    let credential = authenticate_lifecycle_agent(
         &project,
         &agent,
         registration_token.as_deref(),
@@ -4062,8 +4332,19 @@ pub async fn unretire_agent(
     let agent_id = agent
         .id
         .ok_or_else(|| McpError::internal_error("Agent row missing id"))?;
-    let updated = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::set_agent_retired_at(ctx.cx(), &pool, agent_id, None).await,
+    let updated = lifecycle_mutation_result(
+        mcp_agent_mail_db::queries::set_agent_retired_at_guarded(
+            ctx.cx(),
+            &pool,
+            agent_id,
+            None,
+            credential,
+        )
+        .await,
+        &project,
+        &agent,
+        transport,
+        "unretire_agent",
     )?;
     let agent_json = agent_archive_profile_json(&updated, None);
     try_write_agent_profile(&Config::get(), &project.slug, &agent_json);
@@ -4109,7 +4390,8 @@ pub async fn deregister_agent(
         )
         .await,
     )?;
-    authenticate_lifecycle_agent(
+    let agent = refresh_credential_agent(ctx, &pool, &agent).await?;
+    let credential = authenticate_lifecycle_agent(
         &project,
         &agent,
         registration_token.as_deref(),
@@ -4122,14 +4404,19 @@ pub async fn deregister_agent(
     let agent_id = agent
         .id
         .ok_or_else(|| McpError::internal_error("Agent row missing id"))?;
-    let updated = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::deregister_agent(
+    let updated = lifecycle_mutation_result(
+        mcp_agent_mail_db::queries::deregister_agent_guarded(
             ctx.cx(),
             &pool,
             agent_id,
             mcp_agent_mail_db::now_micros(),
+            credential,
         )
         .await,
+        &project,
+        &agent,
+        transport,
+        "deregister_agent",
     )?;
     // GH#279: a deregistered identity no longer belongs to the calling session.
     crate::session_identity::unbind(ctx, agent_id);
@@ -4283,6 +4570,7 @@ pub async fn whois(
                 .collect(),
             // Never expose registration_token in whois responses
             registration_token: None,
+            registration_token_returned: None,
             retired_at: agent_row.retired_at.map(micros_to_iso),
             deregistered_at: deregistered_at.map(micros_to_iso),
         },
@@ -4564,6 +4852,301 @@ mod tests {
     use mcp_agent_mail_core::config::with_process_env_overrides_for_test;
     use std::path::PathBuf;
 
+    thread_local! {
+        // Schedule a real competing registration after the actual preflight
+        // read. The callback is removed before it runs and does not exist in
+        // production builds; neither DB outcomes nor ownership are substituted.
+        static REGISTRATION_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_registration_preflight() {
+        if let Some(hook) = REGISTRATION_PREFLIGHT_HOOK.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    struct RegistrationPreflightHook;
+
+    impl RegistrationPreflightHook {
+        fn install(hook: impl FnOnce() + 'static) -> Self {
+            REGISTRATION_PREFLIGHT_HOOK.with_borrow_mut(|slot| {
+                assert!(
+                    slot.is_none(),
+                    "registration scheduling hook already installed"
+                );
+                *slot = Some(Box::new(hook));
+            });
+            Self
+        }
+    }
+
+    impl Drop for RegistrationPreflightHook {
+        fn drop(&mut self) {
+            REGISTRATION_PREFLIGHT_HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    async fn register_race_agent(
+        ctx: &McpContext,
+        project: &str,
+        name: &str,
+        program: &str,
+        token_policy: TokenPolicy,
+    ) -> McpResult<String> {
+        register_agent_with_token_policy(
+            ctx,
+            project.to_string(),
+            program.to_string(),
+            "test-model".to_string(),
+            Some(name.to_string()),
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+            token_policy,
+            true,
+        )
+        .await
+    }
+
+    #[test]
+    fn registration_rechecks_incarnation_after_the_session_preflight() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "registration incarnation race",
+            &[("MESSAGING_SESSION_IDENTITY", "true"), ("TMUX_PANE", "")],
+            |_| {
+                Config::reset_cached();
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let owner =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let project = "/registration-incarnation-race";
+                    ensure_project(&owner, project.to_string(), None)
+                        .await
+                        .expect("project");
+                    let created: serde_json::Value = serde_json::from_str(
+                        &register_race_agent(
+                            &owner,
+                            project,
+                            "BlueLake",
+                            "original-program",
+                            TokenPolicy::Rotate,
+                        )
+                        .await
+                        .expect("original registration"),
+                    )
+                    .expect("registration JSON");
+                    let agent_id = created["id"].as_i64().unwrap();
+                    let pool = get_db_pool().expect("pool");
+                    let original =
+                        mcp_agent_mail_db::queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("original identity");
+                    let replacement_inception = original.inception_ts + 1;
+                    let hook = RegistrationPreflightHook::install(move || {
+                        std::thread::spawn(move || {
+                            let runtime =
+                                RuntimeBuilder::current_thread().build().expect("runtime");
+                            runtime.block_on(async {
+                                let cx = Cx::current().expect("competing context");
+                                let pool = get_db_pool().expect("competing pool");
+                                let conn =
+                                    pool.acquire(&cx).await.into_result().expect("connection");
+                                conn.execute_sync(
+                                    "UPDATE agents SET inception_ts = ? WHERE id = ?",
+                                    &[
+                                        mcp_agent_mail_db::sqlmodel::Value::BigInt(
+                                            replacement_inception,
+                                        ),
+                                        mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id),
+                                    ],
+                                )
+                                .expect("replace incarnation after authorization");
+                            });
+                        })
+                        .join()
+                        .expect("replacement completed");
+                    });
+                    let error = register_race_agent(
+                        &owner,
+                        project,
+                        "BlueLake",
+                        "must-not-persist",
+                        TokenPolicy::Rotate,
+                    )
+                    .await
+                    .expect_err("writer admission must reject the replaced identity");
+                    drop(hook);
+                    assert_eq!(
+                        crate::tool_error_code(&error),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                    let current =
+                        mcp_agent_mail_db::queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("replacement identity");
+                    let expected = mcp_agent_mail_db::AgentRow {
+                        inception_ts: replacement_inception,
+                        ..original
+                    };
+                    assert_eq!(
+                        serde_json::to_value(&current).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                    assert!(!crate::session_identity::holds(&owner, &current));
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn registration_race_never_binds_the_other_registrants_identity() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "registration ownership race",
+            &[("MESSAGING_SESSION_IDENTITY", "true"), ("TMUX_PANE", "")],
+            |_| {
+                Config::reset_cached();
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    for policy in [TokenPolicy::Rotate, TokenPolicy::KeepExisting] {
+                        for already_bound in [false, true] {
+                            let project = format!("/registration-race-{policy:?}-{already_bound}");
+                            let contender = McpContext::with_state(
+                                cx.clone(),
+                                1,
+                                fastmcp_core::SessionState::new(),
+                            );
+                            ensure_project(&contender, project.clone(), None)
+                                .await
+                                .expect("project");
+                            if already_bound {
+                                register_race_agent(
+                                    &contender,
+                                    &project,
+                                    "BlueLake",
+                                    "owner",
+                                    TokenPolicy::Rotate,
+                                )
+                                .await
+                                .expect("contender's own identity");
+                            }
+                            let before_bindings =
+                                crate::session_identity::session_bindings(&contender);
+                            let winner_state = fastmcp_core::SessionState::new();
+                            let winner_row = std::sync::Arc::new(std::sync::Mutex::new(None));
+                            let published_row = std::sync::Arc::clone(&winner_row);
+                            let raced_project = project.clone();
+                            let raced_state = winner_state.clone();
+                            let hook = RegistrationPreflightHook::install(move || {
+                                // The first call has observed absence. A second
+                                // session now wins through the ordinary tool and
+                                // commits before the first attempts its create.
+                                let row = std::thread::spawn(move || {
+                                    let runtime = RuntimeBuilder::current_thread()
+                                        .build()
+                                        .expect("competing runtime");
+                                    runtime.block_on(async move {
+                                        let cx = Cx::current().expect("competing context");
+                                        let ctx =
+                                            McpContext::with_state(cx.clone(), 2, raced_state);
+                                        let response: serde_json::Value = serde_json::from_str(
+                                            &register_race_agent(
+                                                &ctx,
+                                                &raced_project,
+                                                "PurpleHill",
+                                                "winner",
+                                                TokenPolicy::Rotate,
+                                            )
+                                            .await
+                                            .expect("competing registration"),
+                                        )
+                                        .expect("competing JSON");
+                                        let pool = get_db_pool().expect("live pool");
+                                        mcp_agent_mail_db::queries::get_agent_by_id_fresh(
+                                            &cx,
+                                            &pool,
+                                            response["id"].as_i64().expect("winning agent id"),
+                                        )
+                                        .await
+                                        .into_result()
+                                        .expect("winning row")
+                                    })
+                                })
+                                .join()
+                                .expect("competing registration completed");
+                                *published_row.lock().unwrap() = Some(row);
+                            });
+                            let result = register_race_agent(
+                                &contender,
+                                &project,
+                                "PurpleHill",
+                                "contender",
+                                policy,
+                            )
+                            .await;
+                            drop(hook);
+                            let original = winner_row.lock().unwrap().take().expect("race ran");
+                            let pool = get_db_pool().expect("live pool");
+                            let current = mcp_agent_mail_db::queries::get_agent_by_id_fresh(
+                                &cx,
+                                &pool,
+                                original.id.expect("winning agent id"),
+                            )
+                            .await
+                            .into_result()
+                            .expect("current winning row");
+                            if already_bound {
+                                let error =
+                                    result.expect_err("constrained session cannot upsert peer");
+                                assert_eq!(
+                                    crate::tool_error_code(&error),
+                                    Some("SESSION_IDENTITY_MISMATCH")
+                                );
+                                assert_eq!(
+                                    serde_json::to_value(&current).expect("current row JSON"),
+                                    serde_json::to_value(&original).expect("winning row JSON"),
+                                    "refusal must preserve the winning profile and token"
+                                );
+                            } else {
+                                let response: serde_json::Value = serde_json::from_str(
+                                    &result.expect("unbound trusted-local update remains allowed"),
+                                )
+                                .expect("registration JSON");
+                                assert_eq!(current.program, "contender");
+                                if policy == TokenPolicy::KeepExisting {
+                                    assert_eq!(
+                                        current.registration_token,
+                                        original.registration_token
+                                    );
+                                    assert!(response["registration_token"].is_null());
+                                }
+                            }
+                            assert_eq!(
+                                crate::session_identity::session_bindings(&contender),
+                                before_bindings,
+                                "losing the insert race must never establish a binding"
+                            );
+                            assert!(!crate::session_identity::holds(&contender, &current));
+                            let winner = McpContext::with_state(cx.clone(), 3, winner_state);
+                            assert!(crate::session_identity::holds(&winner, &current));
+                        }
+                    }
+                });
+            },
+        );
+    }
+
     /// All-green decomposed verdicts, for response-serialization tests that
     /// don't exercise the rollup logic.
     fn green_test_verdicts() -> HealthVerdicts {
@@ -4699,6 +5282,114 @@ mod tests {
             lifecycle_auth_decision(policy, Some("tok-any"), None, probe),
             Err(LifecycleAuthRefusal::TokenMismatch)
         );
+    }
+
+    fn lifecycle_auth_fixture() -> (mcp_agent_mail_db::ProjectRow, mcp_agent_mail_db::AgentRow) {
+        (
+            mcp_agent_mail_db::ProjectRow {
+                id: Some(7),
+                slug: "lifecycle-proof".to_string(),
+                human_key: "/tmp/lifecycle-proof".to_string(),
+                created_at: 0,
+            },
+            mcp_agent_mail_db::AgentRow {
+                id: Some(23),
+                project_id: 7,
+                name: "BlueLake".to_string(),
+                registration_token: Some("lifecycle-current-secret".to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn lifecycle_preflight_retains_supplied_bearer_on_every_transport() {
+        let (project, agent) = lifecycle_auth_fixture();
+        let token = agent.registration_token.as_deref().unwrap();
+        for transport in [CallTransport::Stdio, CallTransport::Http] {
+            let proof = authenticate_lifecycle_agent(
+                &project,
+                &agent,
+                Some(token),
+                Some("%23"),
+                mcp_agent_mail_core::TmuxServer::from_validated(None),
+                transport,
+                "retire_agent",
+            )
+            .expect("current bearer authorizes preflight")
+            .expect("bearer authority must reach the mutation transaction");
+            assert_eq!(proof.project_id, agent.project_id);
+            assert_eq!(proof.agent_name, agent.name);
+            assert_eq!(proof.registration_token, token);
+
+            let Err(error) = authenticate_lifecycle_agent(
+                &project,
+                &agent,
+                Some("lifecycle-stale-secret"),
+                Some("%23"),
+                mcp_agent_mail_core::TmuxServer::from_validated(None),
+                transport,
+                "retire_agent",
+            ) else {
+                panic!("a stale supplied bearer must not become trusted pane authority");
+            };
+            assert_eq!(
+                error.data.as_ref().unwrap()["error"]["data"]["reason"],
+                "token_mismatch"
+            );
+            assert!(!error.message.contains(token));
+            assert!(!error.message.contains("lifecycle-stale-secret"));
+        }
+
+        for token in [None, Some("")] {
+            let Err(error) = authenticate_lifecycle_agent(
+                &project,
+                &agent,
+                token,
+                Some("%23"),
+                mcp_agent_mail_core::TmuxServer::from_validated(None),
+                CallTransport::Http,
+                "retire_agent",
+            ) else {
+                panic!("HTTP pane context cannot provide missing bearer authority");
+            };
+            assert_eq!(
+                error.data.as_ref().unwrap()["error"]["data"]["reason"],
+                "token_required"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_transaction_refusals_preserve_auth_contract_without_secrets() {
+        let (project, agent) = lifecycle_auth_fixture();
+        for transport in [CallTransport::Stdio, CallTransport::Http] {
+            for action in ["retire_agent", "unretire_agent", "deregister_agent"] {
+                for field in ["agent_credential_mismatch", "agent_credential_unavailable"] {
+                    let error = lifecycle_mutation_result(
+                        Outcome::Err(mcp_agent_mail_db::DbError::invalid(
+                            field,
+                            "private detail: lifecycle-current-secret lifecycle-stale-secret",
+                        )),
+                        &project,
+                        &agent,
+                        transport,
+                        action,
+                    )
+                    .expect_err("a transaction refusal must remain an authorization error");
+                    let data = error.data.as_ref().expect("structured auth refusal");
+                    assert_eq!(data["error"]["type"], "AUTHENTICATION_REQUIRED");
+                    assert_eq!(data["error"]["data"]["reason"], "token_mismatch");
+                    assert_eq!(data["error"]["data"]["transport"], transport.as_str());
+                    assert_eq!(data["error"]["data"]["token_param"], "registration_token");
+                    assert!(error.message.contains(action));
+                    for secret in ["lifecycle-current-secret", "lifecycle-stale-secret"] {
+                        assert!(!error.message.contains(secret));
+                        assert!(!data.to_string().contains(secret));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -6473,6 +7164,7 @@ mod tests {
                 .map(|s| (*s).to_string())
                 .collect(),
             registration_token: None,
+            registration_token_returned: None,
             retired_at: None,
             deregistered_at: None,
         };
@@ -6504,6 +7196,7 @@ mod tests {
                 .map(|s| (*s).to_string())
                 .collect(),
             registration_token: None,
+            registration_token_returned: None,
             retired_at: None,
             deregistered_at: None,
         };
@@ -6533,6 +7226,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -6572,6 +7266,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -6700,18 +7395,20 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        let error = require_project_mailbox(&config, "/tmp/test-project").unwrap_err();
+        assert!(error.message.contains("isolated mailbox"));
         assert!(
             rerouted.is_some(),
             "tmp project should trigger auto-reroute"
         );
         let rerouted = rerouted.unwrap();
-        assert_ne!(rerouted.storage_root, config.storage_root);
+        assert_ne!(rerouted, config.storage_root);
         assert!(
-            rerouted
-                .storage_root
-                .to_string_lossy()
-                .contains(".am-ephemeral"),
+            rerouted.to_string_lossy().contains(".am-ephemeral"),
             "rerouted path should be under .am-ephemeral"
         );
     }
@@ -6724,7 +7421,11 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        require_project_mailbox(&config, "/tmp/test-project").unwrap();
         assert!(
             rerouted.is_none(),
             "custom storage root should skip auto-reroute"
@@ -6740,7 +7441,11 @@ mod tests {
         };
 
         // Deny mode treats all contexts as production, so no reroute
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        assert!(require_project_mailbox(&config, "/tmp/test-project").is_err());
         assert!(rerouted.is_none(), "deny mode should skip auto-reroute");
     }
 
@@ -6752,18 +7457,19 @@ mod tests {
             ..Config::default()
         };
 
-        let r1 = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
-        let r2 = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let root_for = |key: &str| {
+            mcp_agent_mail_core::compute_ephemeral_storage_root(Path::new(key), &config)
+        };
+        let r1 = root_for("/tmp/test-project");
+        let r2 = root_for("/tmp/test-project");
         assert_eq!(
-            r1.as_ref().map(|c| &c.storage_root),
-            r2.as_ref().map(|c| &c.storage_root),
+            r1, r2,
             "same project path should produce the same isolated root"
         );
 
-        let r3 = maybe_reroute_ephemeral_storage(&config, "/tmp/different-project");
+        let r3 = root_for("/tmp/different-project");
         assert_ne!(
-            r1.as_ref().map(|c| &c.storage_root),
-            r3.as_ref().map(|c| &c.storage_root),
+            r1, r3,
             "different project paths should produce different isolated roots"
         );
     }
@@ -6777,9 +7483,12 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
         assert!(rerouted.is_some());
-        let root = rerouted.unwrap().storage_root;
+        let root = rerouted.unwrap();
         assert!(
             root.starts_with("/dev/shm/my-ephemeral"),
             "rerouted path should be under custom ephemeral root, got: {root:?}"
@@ -6796,7 +7505,7 @@ mod tests {
 
         // `cargo test` itself sets `RUST_TEST_THREADS`, which is a high-
         // confidence ephemeral signal, so going through
-        // `maybe_reroute_ephemeral_storage` (which consults the real process
+        // `compute_ephemeral_storage_root` (which consults the real process
         // env via `std_env_lookup`) would classify every test run as
         // ephemeral regardless of the project path. Drive
         // `compute_ephemeral_storage_root_with_env` directly with an empty
@@ -6908,18 +7617,49 @@ mod tests {
     #[test]
     fn coalescer_tail_latency_never_leaves_health_green_past_its_bound() {
         use mcp_agent_mail_core::HealthLevel;
+        use mcp_agent_mail_core::metrics::StorageMetricsSnapshot;
 
+        let mut storage = StorageMetricsSnapshot::default();
+        storage.commit_queue_latency_recent_us.count = 1;
+        storage.commit_queue_latency_recent_us.p99 = 14_999_999;
         assert_eq!(
-            coalescer_latency_health_level(14_999_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Green
         );
+        storage.commit_queue_latency_recent_us.p99 = 15_000_000;
         assert_eq!(
-            coalescer_latency_health_level(15_000_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Yellow
         );
+        storage.commit_queue_latency_recent_us.p99 = 30_000_000;
         assert_eq!(
-            coalescer_latency_health_level(30_000_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Red
+        );
+    }
+
+    #[test]
+    fn coalescer_lifetime_tail_does_not_keep_idle_health_red() {
+        use mcp_agent_mail_core::HealthLevel;
+        use mcp_agent_mail_core::metrics::{GlobalMetrics, RecentHistogramSnapshot};
+
+        let metrics = GlobalMetrics::default();
+        metrics.storage.commit_queue_latency_us.record(33_000_000);
+        let mut storage = metrics.snapshot().storage;
+        assert_eq!(storage.commit_pending_requests, 0);
+        assert_eq!(
+            coalescer_latency_health_level(&storage, 15_000),
+            HealthLevel::Red
+        );
+
+        storage.commit_queue_latency_recent_us = RecentHistogramSnapshot {
+            window_secs: storage.commit_queue_latency_recent_us.window_secs,
+            ..RecentHistogramSnapshot::default()
+        };
+        assert!(storage.commit_queue_latency_us.p99 >= 30_000_000);
+        assert_eq!(
+            coalescer_latency_health_level(&storage, 15_000),
+            HealthLevel::Green
         );
     }
 
@@ -7867,6 +8607,65 @@ body
                     healthy["queues"]["commit_coalescer"]["soft_cap"],
                     configured_soft_cap
                 );
+
+                // Retiring an uncommittable request must remain observable
+                // after the active queue drains, without disabling writes or
+                // initializing workers during this read-only health probe.
+                assert_eq!(
+                    healthy["queues"]["commit_coalescer"]["retired_requests_total"],
+                    0
+                );
+                let inventory = &healthy["queues"]["commit_coalescer"]["repair_inventory"];
+                assert_eq!(inventory["record_files"], 0);
+                assert_eq!(inventory["complete"], true);
+                let journal = storage_root.join(".git/agent-mail-commit-repair");
+                assert!(!journal.exists());
+                std::fs::create_dir_all(&journal).unwrap();
+                let file = format!("{:064x}.json", 42);
+                std::fs::write(journal.join(&file), b"private repair details").unwrap();
+                let previous = health_check(&ctx).unwrap();
+                assert!(!previous.contains("private repair details") && !previous.contains(&file));
+                let previous: serde_json::Value = serde_json::from_str(&previous).unwrap();
+                let queue = &previous["queues"]["commit_coalescer"];
+                assert_eq!(queue["repair_inventory"]["record_files"], 1);
+                assert_eq!(queue["retired_requests_total"], 0);
+                assert_eq!(queue["drained_total"], 0);
+                assert_eq!(queue["pending_requests"], 0);
+                assert_eq!(queue["warning"], true);
+                assert_ne!(previous["health_level"], "green");
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                assert_not_started();
+                metrics.storage.commit_retired_requests_total.add(2);
+                let retired: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                let coalescer = &retired["queues"]["commit_coalescer"];
+                assert_eq!(coalescer["retired_requests_total"], 2);
+                assert_eq!(coalescer["pending_requests"], 0);
+                assert_eq!(coalescer["drained_total"], 0);
+                assert_eq!(coalescer["warning"], true);
+                assert_ne!(retired["health_level"], "green");
+                assert_eq!(retired["status"], healthy["status"]);
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                let contributor = retired["health_level_contributors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == "coalescer_retirements")
+                    .expect("retirement health contributor");
+                assert_eq!(contributor["level"], "yellow");
+                assert!(
+                    contributor["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("2 commit requests")
+                );
+                assert!(
+                    contributor["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("git rev-parse --git-path agent-mail-commit-repair")
+                );
+                assert_not_started();
 
                 // Startup remains explicit and functional. Observational
                 // fallback limits must agree with the actual running workers.

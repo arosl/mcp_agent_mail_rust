@@ -6,6 +6,7 @@
 //! maintenance pass repairs those profiles without changing mailbox rows or
 //! relying on another registration, message, or client read.
 
+mod durability;
 mod observation;
 mod retry;
 
@@ -59,7 +60,8 @@ fn parse_enabled(raw: Option<&str>) -> bool {
 const SOURCE_SQL: &str = "SELECT a.id, a.name, a.program, a.model, a.task_description, \
                 a.inception_ts, a.last_active_ts, a.attachments_policy, a.contact_policy, \
                 a.reaper_exempt, a.retired_at, d.deregistered_at, \
-                p.slug AS project_slug, p.human_key AS project_key \
+                p.slug AS project_slug, p.human_key AS project_key, \
+                a.project_id, p.created_at AS project_created_at \
          FROM (SELECT id, project_id, name, program, model, task_description, \
                       inception_ts, last_active_ts, attachments_policy, contact_policy, \
                       reaper_exempt, retired_at FROM agents WHERE id = ?1) a \
@@ -135,6 +137,8 @@ pub struct AgentReconcileReport {
 #[derive(Debug, PartialEq)]
 struct AgentSource {
     id: i64,
+    project_id: i64,
+    project_created_at: i64,
     project_slug: String,
     project_key: String,
     profile: Value,
@@ -186,6 +190,7 @@ struct AgentSelection {
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
+    config: &Config,
     cursor: &mut AgentReconcileCursor,
 ) -> Result<Vec<Candidate>, String> {
     let identity = pool.sqlite_identity_key();
@@ -195,6 +200,7 @@ fn select_ids(
             ..Default::default()
         };
     }
+    durability::seed_retries(config, cursor);
     let conn = outcome(block_on(pool.acquire(cx)))?;
     // Discovery gates both the roster and retries. Quarantine a failed reader
     // without catching publication or replacing the retry queue's lifetime lock.
@@ -348,6 +354,8 @@ fn read_source_connection_inner(conn: &DbConn, id: i64) -> Result<AgentSource, F
         return Err("agent reaper exemption is not boolean".into());
     }
     let profile = json!({
+        "id": id,
+        "project_id": row.get_named::<i64>("project_id").map_err(source_error)?,
         "name": name,
         "program": text("program")?,
         "model": text("model")?,
@@ -369,6 +377,10 @@ fn read_source_connection_inner(conn: &DbConn, id: i64) -> Result<AgentSource, F
     }
     Ok(AgentSource {
         id,
+        project_id: row.get_named::<i64>("project_id").map_err(source_error)?,
+        project_created_at: row
+            .get_named::<i64>("project_created_at")
+            .map_err(source_error)?,
         project_slug,
         project_key,
         profile,
@@ -793,7 +805,7 @@ pub fn reconcile_agent_batch(
         let _selection = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
             .ok_or("agent reconciliation deferred: recovery promotion or admission contention")?;
         validate_source(pool, config)?;
-        select_ids(cx, pool, cursor)?
+        select_ids(cx, pool, config, cursor)?
     };
     let selected_identity = cursor.source_identity.clone();
     let scan_started_after = cursor.after;
@@ -836,8 +848,17 @@ pub fn reconcile_agent_batch(
                 "agent reconciliation source changed after selection; rescan required".into(),
             );
         }
-        let result = read_source(cx, pool, id)
-            .and_then(|source| reconcile_agent(cx, pool, config, &source, stop));
+        let result = read_source(cx, pool, id).and_then(|source| {
+            let tickets =
+                crate::recovery::message_reconcile::database::durability::profiles::tickets_for(
+                    config,
+                    &source.project_slug,
+                    &source.profile,
+                );
+            let repaired = reconcile_agent(cx, pool, config, &source, stop)?;
+            durability::confirm_repaired(cx, pool, config, &selected_identity, id, &tickets, stop);
+            Ok(repaired)
+        });
         // Do not keep database-promotion exclusion alive across diagnostics.
         // An interrupted publication leaves its files for the same cursor to
         // verify on retry, not a captured profile queued for later overwrite.
@@ -975,8 +996,11 @@ mod tests {
         for (actual, previous) in actual.iter().zip(&previous) {
             let actual = actual.values().collect::<Vec<_>>();
             let previous = previous.values().collect::<Vec<_>>();
-            assert_eq!(actual, previous, "source {id}");
-            assert_eq!(actual.len(), 14);
+            // GH#404 appends numeric recovery identity to the old fourteen
+            // fields; retain exact parity for every original projected value.
+            assert_eq!(actual.len(), 16);
+            assert_eq!(previous.len(), 14);
+            assert_eq!(&actual[..14], previous, "source {id}");
         }
         actual
     }
@@ -1106,7 +1130,7 @@ mod tests {
         true
     }
 
-    fn with_mailbox(test: impl FnOnce(&Cx, &DbPool, &Config, &Path)) {
+    pub(super) fn with_mailbox(test: impl FnOnce(&Cx, &DbPool, &Config, &Path)) {
         if isolate_admission_test() {
             return;
         }
@@ -1149,13 +1173,13 @@ mod tests {
         .unwrap()
     }
 
-    fn profile_path(config: &Config) -> std::path::PathBuf {
+    pub(super) fn profile_path(config: &Config) -> std::path::PathBuf {
         config
             .storage_root
             .join("projects/project/agents/BlueLake/profile.json")
     }
 
-    fn assert_profile_committed(config: &Config) -> Value {
+    pub(super) fn assert_profile_committed(config: &Config) -> Value {
         let path = profile_path(config);
         let bytes = fs::read(&path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("never-archive-this-secret"));
@@ -1211,11 +1235,14 @@ mod tests {
             }
             let source = read_source_connection(&conn, 101).unwrap();
             assert_eq!(source.id, 101);
+            assert_eq!(source.project_id, 101);
+            assert_eq!(source.project_created_at, 1);
             assert_eq!(source.project_slug, "project");
             assert_eq!(source.project_key, "/project");
             assert_eq!(
                 source.profile,
                 json!({
+                    "id": 101, "project_id": 101,
                     "name": "BlueLake", "program": "test", "model": "test",
                     "task_description": "coordination",
                     "inception_ts": timestamp(1_000_000).unwrap(),
@@ -1381,7 +1408,7 @@ mod tests {
                     cursor.retries.defer(101, ready_since);
                     let saved = format!("{cursor:?}");
                     DISCOVERY_READ_FAULT.with(|slot| slot.set(Some((failing_query, panic))));
-                    let error = select_ids(cx, pool, &mut cursor)
+                    let error = select_ids(cx, pool, config, &mut cursor)
                         .expect_err("the selected discovery read must fail");
                     assert!(DISCOVERY_READ_FAULT.with(|slot| slot.get().is_none()));
                     assert_eq!(format!("{cursor:?}"), saved);
@@ -1456,7 +1483,7 @@ mod tests {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             conn.execute_raw("PRAGMA query_only = ON").unwrap();
             drop(conn);
-            let error = select_ids(cx, pool, &mut cursor)
+            let error = select_ids(cx, pool, config, &mut cursor)
                 .expect_err("a query-only source cannot authorize repair");
             assert!(error.contains("query-only"), "{error}");
             assert_eq!(format!("{cursor:?}"), saved);
@@ -1498,7 +1525,7 @@ mod tests {
             cursor.retries.defer(101, Instant::now());
             let saved = format!("{cursor:?}");
             DISCOVERY_READ_FAULT.with(|slot| slot.set(Some((3, false))));
-            assert!(select_ids(cx, pool, &mut cursor).is_err());
+            assert!(select_ids(cx, pool, config, &mut cursor).is_err());
             assert!(DISCOVERY_READ_FAULT.with(|slot| slot.get().is_none()));
             assert_eq!(format!("{cursor:?}"), saved);
             assert_eq!(fs::read(profile_path(config)).unwrap(), previous);
@@ -2332,7 +2359,33 @@ mod tests {
                 let repo = Repository::open(&config.storage_root).unwrap();
                 let head = repo.head().unwrap().peel_to_commit().unwrap();
                 let head_id = head.id();
-                let previous_head = head.parent_id(0).unwrap();
+                // Recovery-state checkpoints can add commits that leave these
+                // managed entries unchanged. Moving to an arbitrary parent is
+                // therefore not a profile race. Construct a real committed
+                // tree without the managed profile, keeping working files and
+                // the shared index untouched.
+                let mut missing_profile = git2::Index::new_ext(repo.object_format()).unwrap();
+                missing_profile.read_tree(&head.tree().unwrap()).unwrap();
+                missing_profile
+                    .remove_path(Path::new("projects/project/agents/BlueLake/profile.json"))
+                    .unwrap();
+                let missing_tree_id = missing_profile.write_tree_to(&repo).unwrap();
+                let missing_tree = repo.find_tree(missing_tree_id).unwrap();
+                let changed_head = repo
+                    .commit(
+                        None,
+                        &head.author(),
+                        &head.committer(),
+                        "test: concurrent HEAD loses the managed profile",
+                        &missing_tree,
+                        &[&head],
+                    )
+                    .unwrap();
+                assert!(
+                    missing_tree
+                        .get_path(Path::new("projects/project/agents/BlueLake/profile.json"))
+                        .is_err()
+                );
                 let path = profile_path(config);
                 let root = config.storage_root.clone();
                 let before = fs::read(&path).unwrap();
@@ -2352,7 +2405,7 @@ mod tests {
                         1 => fs::write(&hook_path, &hook_bytes).unwrap(),
                         2 => Repository::open(&root)
                             .unwrap()
-                            .set_head_detached(previous_head)
+                            .set_head_detached(changed_head)
                             .unwrap(),
                         _ => unreachable!(),
                     }));

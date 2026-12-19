@@ -82,14 +82,17 @@ The bead queue:
 ## Branches
 
 `herdr` is the fork's release line and its default branch: upstream's
-latest release tag plus the delta above. `main` mirrors upstream's `main`
-and carries none of it. Upstream releases v0.3.31 and later from its own
-release infrastructure, not from `main`, so the fork follows upstream's
-release tags: at each new upstream release, merge its tag into `herdr` and
-cut the next fork release.
+work plus the delta above. `main` mirrors upstream's `main` and carries
+none of it. Upstream releases v0.3.31 and later from its own release
+infrastructure, not from `main`. Until 2026-12-19 the fork followed only
+upstream's release tags; since then (operator, 2026-12-19) `herdr` also
+merges upstream's `main` between releases, so unreleased upstream work
+arrives without waiting for a tag. Cut the next fork release after such a
+merge as after a tag.
 
-The last merge: upstream's v0.3.41 (`6eca1c4d`, tagged 2026-11-21), merged
-into `herdr` on 2026-11-28. The merge before it was v0.3.39.
+The last merge: upstream's `main` at `71b9cdbb` (2026-12-18, 545 commits
+after v0.3.41), merged into `herdr` on 2026-12-19. The merges before it
+were the tags v0.3.41 (`6eca1c4d`, merged 2026-11-28) and v0.3.39.
 
 ## Releases
 

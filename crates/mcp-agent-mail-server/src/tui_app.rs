@@ -1673,7 +1673,7 @@ pub struct MailAppModel {
 }
 
 impl MailAppModel {
-    /// Create a new application model with placeholder screens (no persistence).
+    /// Create a new application model without persistence.
     #[must_use]
     pub fn new(state: Arc<TuiSharedState>) -> Self {
         let screen_manager = ScreenManager::new(&state);
@@ -1958,7 +1958,7 @@ impl MailAppModel {
 
     fn forward_event_to_active_screen(&mut self, event: &Event) -> Cmd<MailMsg> {
         let current = self.screen_manager.active_screen();
-        if self.screen_panics.borrow().contains_key(&current) {
+        let cmd = if self.screen_panics.borrow().contains_key(&current) {
             // Screen is in error state — 'r' resets it
             if matches!(
                 event,
@@ -1983,6 +1983,15 @@ impl MailAppModel {
             }
         } else {
             Cmd::none()
+        };
+        // Input can create or clear a pending search while the shell is on
+        // its slow idle cadence. Reschedule now, before the next idle tick,
+        // and preserve any command the screen returned.
+        let schedule = self.update_tick_schedule();
+        if matches!(schedule, Cmd::None) {
+            cmd
+        } else {
+            Cmd::batch(vec![cmd, schedule])
         }
     }
 
@@ -2283,61 +2292,81 @@ impl MailAppModel {
             .notify(Toast::new(message).icon(icon).duration(duration));
     }
 
-    fn execute_rethread_message(&mut self, message_id: i64, target_thread_id: &str) {
-        let target_thread_id = target_thread_id.trim();
-        if target_thread_id.is_empty() {
-            return;
-        }
-
-        // Hold the promotion lease from before the raw live fd is opened until
-        // the UPDATE has completed. Otherwise a recovery rename in between can
-        // redirect this operator mutation into the quarantined old generation.
-        let _write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
+    fn execute_rethread_message(
+        &mut self,
+        request: mcp_agent_mail_db::sync::MessageThreadMove,
+    ) -> Cmd<MailMsg> {
         let snapshot = self.state.config_snapshot();
-        let cfg = DbPoolConfig {
-            database_url: snapshot.raw_database_url,
-            ..Default::default()
-        };
-        let Ok(path) = cfg.sqlite_path() else {
-            self.record_action_outcome(ActionOutcome::Failure {
-                operation: "rethread_message".to_string(),
-                error: "failed to resolve sqlite path".to_string(),
-            });
-            return;
-        };
-        let Ok(conn) = crate::open_interactive_sync_db_connection(&path) else {
-            self.record_action_outcome(ActionOutcome::Failure {
-                operation: "rethread_message".to_string(),
-                error: format!("failed to open database at {path}"),
-            });
-            return;
-        };
-
-        match mcp_agent_mail_db::sync::update_message_thread_id(&conn, message_id, target_thread_id)
-        {
-            Ok(true) => {
-                self.record_action_outcome(ActionOutcome::Success {
-                    operation: "rethread_message".to_string(),
-                    summary: format!("Moved #{message_id} to thread {target_thread_id}"),
-                });
-            }
-            Ok(false) => {
-                // No-op (already in thread)
-            }
-            Err(mcp_agent_mail_db::DbError::NotFound { .. }) => {
-                self.notifications.notify(
-                    Toast::new(format!("Message {message_id} not found"))
-                        .icon(ToastIcon::Warning)
-                        .duration(Duration::from_secs(3)),
-                );
-            }
-            Err(e) => {
-                self.record_action_outcome(ActionOutcome::Failure {
-                    operation: "rethread_message".to_string(),
-                    error: format!("update failed: {e}"),
-                });
-            }
-        }
+        let operation = format!("rethread_message:{}", request.message_id);
+        self.record_action_outcome(ActionOutcome::InFlight {
+            operation: operation.clone(),
+        });
+        map_screen_cmd(crate::tui_screens::operator_task(
+            self.active_screen(),
+            &operation,
+            move || {
+                // Open the live fd only after acquiring the promotion lease,
+                // and keep it through recovery publication. All admission, DB
+                // and filesystem waits happen on the operator task executor.
+                let _write_activity = mcp_agent_mail_db::write_barrier::begin_write_activity();
+                let cfg = DbPoolConfig {
+                    database_url: snapshot.raw_database_url,
+                    ..Default::default()
+                };
+                let path = cfg.sqlite_path().map_err(|error| error.to_string())?;
+                let conn = crate::open_interactive_sync_db_connection(&path)
+                    .map_err(|error| format!("Failed to open message database: {error}"))?;
+                let changed = mcp_agent_mail_db::sync::update_message_thread_id(&conn, &request)
+                    .map_err(|error| error.to_string())?;
+                if changed {
+                    mcp_agent_mail_db::search_service::note_message_ingested();
+                }
+                let root = Path::new(&snapshot.storage_root);
+                let paths = mcp_agent_mail_db::recovery_state::persist_thread_assignment(
+                    &conn,
+                    root,
+                    request.message_id,
+                )
+                .map_err(|error| {
+                    format!(
+                        "Message #{} is in thread {}; recovery publication is pending: {error}. \
+                         Retry the same move to finish publication",
+                        request.message_id, request.target_thread_id,
+                    )
+                })?;
+                let recovery_saved = !paths.is_empty();
+                if changed && !recovery_saved {
+                    return Err(format!(
+                        "Message #{} moved, but its recovery assignment is missing; refresh and check archive health",
+                        request.message_id,
+                    ));
+                }
+                mcp_agent_mail_db::recovery_state::note_pending_archive_paths(root, paths);
+                Ok(OperatorTaskResult {
+                    summary: if changed {
+                        format!(
+                            "Moved #{} to thread {}",
+                            request.message_id, request.target_thread_id
+                        )
+                    } else if recovery_saved {
+                        format!(
+                            "Message #{}: thread unchanged; recovery saved",
+                            request.message_id
+                        )
+                    } else {
+                        format!(
+                            "Message #{} is already in the selected thread",
+                            request.message_id
+                        )
+                    },
+                    data: serde_json::json!({
+                        "message_id": request.message_id,
+                        "thread_id": request.target_thread_id,
+                        "changed": changed,
+                    }),
+                })
+            },
+        ))
     }
 
     /// Copy text to the terminal clipboard via OSC 52, with system and
@@ -2605,15 +2634,13 @@ impl MailAppModel {
                 Cmd::none()
             }
             "rethread_message" => {
-                if let Some((message_id, target_thread_id)) = parse_rethread_operation_arg(arg) {
-                    self.execute_rethread_message(message_id, &target_thread_id);
-                } else {
-                    self.notifications.notify(
-                        Toast::new(format!("Invalid rethread operation: {operation}"))
-                            .icon(ToastIcon::Warning)
-                            .duration(Duration::from_secs(3)),
-                    );
-                }
+                // Legacy string actions omit project and source identity.
+                // Only the typed action emitted by a current view may mutate.
+                self.notifications.notify(
+                    Toast::new("Select the message and destination thread again before moving")
+                        .icon(ToastIcon::Warning)
+                        .duration(Duration::from_secs(3)),
+                );
                 Cmd::none()
             }
 
@@ -3399,9 +3426,14 @@ impl MailAppModel {
     }
 
     fn active_screen_prefers_fast_tick(&self) -> bool {
-        self.screen_manager
-            .active_screen_ref()
-            .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
+        !self
+            .screen_panics
+            .borrow()
+            .contains_key(&self.screen_manager.active_screen())
+            && self
+                .screen_manager
+                .active_screen_ref()
+                .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
     }
 
     fn desired_tick_interval(&self) -> Duration {
@@ -5424,6 +5456,9 @@ impl Model for MailAppModel {
                 self.apply_deep_link_with_transition(target);
                 Cmd::none()
             }
+            MailMsg::Screen(MailScreenMsg::RethreadMessage(request)) => {
+                self.execute_rethread_message(request)
+            }
             MailMsg::Screen(MailScreenMsg::OperatorCompleted {
                 screen,
                 operation,
@@ -5431,7 +5466,15 @@ impl Model for MailAppModel {
             }) => {
                 // Navigation must not send a late result to a different
                 // screen or bring the operator back to the old screen.
-                if let Some(origin) = self.screen_manager.existing_mut(screen) {
+                if operation.starts_with("rethread_message:") {
+                    // A move changes both browsers, including a destination
+                    // view opened while the worker was running.
+                    for browser in [MailScreenId::Messages, MailScreenId::Threads] {
+                        if let Some(view) = self.screen_manager.existing_mut(browser) {
+                            view.handle_operator_result(&operation, &result);
+                        }
+                    }
+                } else if let Some(origin) = self.screen_manager.existing_mut(screen) {
                     origin.handle_operator_result(&operation, &result);
                 }
                 // Forms retain their own pending request identity and their
@@ -7770,7 +7813,7 @@ const fn contrast_guard_surface(tp: &crate::tui_theme::TuiThemePalette) -> Packe
     } else if tp.bg_deep.a() != 0 {
         tp.bg_deep
     } else {
-        PackedRgba::rgb(0, 0, 0)
+        crate::tui_theme::TuiThemePalette::INK
     }
 }
 
@@ -7832,9 +7875,9 @@ fn best_readable_decorative_fg(
 ) -> PackedRgba {
     let target = if perceived_luma(bg) >= 150 { 3.0 } else { 2.5 };
     let fallback = if perceived_luma(bg) >= 128 {
-        PackedRgba::rgb(68, 68, 68)
+        crate::tui_theme::TuiThemePalette::DARK_RULE
     } else {
-        PackedRgba::rgb(190, 190, 190)
+        crate::tui_theme::TuiThemePalette::LIGHT_RULE
     };
     let candidates = [
         tp.panel_border_dim,
@@ -7872,8 +7915,8 @@ fn best_readable_fg(bg: PackedRgba, tp: &crate::tui_theme::TuiThemePalette) -> P
         tp.text_primary
     };
     let candidates = [
-        PackedRgba::rgb(10, 10, 10),
-        PackedRgba::rgb(245, 245, 245),
+        crate::tui_theme::TuiThemePalette::DARK_TEXT,
+        crate::tui_theme::TuiThemePalette::LIGHT_TEXT,
         tp.text_primary,
         tp.text_secondary,
         tp.text_muted,
@@ -8017,16 +8060,6 @@ fn extract_numeric_id(context: &str) -> Option<i64> {
         return Some(id);
     }
     None
-}
-
-fn parse_rethread_operation_arg(arg: &str) -> Option<(i64, String)> {
-    let (id_part, target_thread_id) = arg.split_once(':')?;
-    let message_id = id_part.parse::<i64>().ok()?;
-    let target_thread_id = target_thread_id.trim();
-    if target_thread_id.is_empty() {
-        return None;
-    }
-    Some((message_id, target_thread_id.to_string()))
 }
 
 fn extract_reservation_agent(event: &MailEvent) -> Option<&str> {
@@ -9959,6 +9992,70 @@ mod tests {
             }
             other => panic!("expected batch init command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_input_reschedules_idle_timer_before_the_next_tick() {
+        fn contains_tick(cmd: &Cmd<MailMsg>, interval: Duration) -> bool {
+            match cmd {
+                Cmd::Tick(duration) => *duration == interval,
+                Cmd::Batch(commands) | Cmd::Sequence(commands) => commands
+                    .iter()
+                    .any(|command| contains_tick(command, interval)),
+                _ => false,
+            }
+        }
+
+        let mut model = test_model();
+        // Select the actual search screen without navigation's eager DB read.
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            '/',
+        )))));
+        let before_tick = model.tick_count;
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'a',
+        )))));
+        assert!(contains_tick(&cmd, FAST_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, FAST_TICK_INTERVAL);
+        assert!(model.scheduled_tick_interval <= Duration::from_millis(120));
+        assert_eq!(
+            model.tick_count, before_tick,
+            "input must not wait for an idle tick"
+        );
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'b',
+        )))));
+        assert!(
+            !contains_tick(&cmd, FAST_TICK_INTERVAL),
+            "typing must not restart the timer"
+        );
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(
+            KeyCode::Escape,
+        ))));
+        let cleared = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert!(contains_tick(&cleared, IDLE_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, IDLE_TICK_INTERVAL);
+    }
+
+    #[test]
+    fn panicked_search_does_not_keep_the_shell_on_fast_ticks() {
+        let mut model = test_model();
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        assert!(model.active_screen_prefers_fast_tick());
+        model
+            .screen_panics
+            .borrow_mut()
+            .insert(MailScreenId::Search, "failed search".to_string());
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
     }
 
     #[test]
@@ -15123,18 +15220,105 @@ first body
     }
 
     #[test]
-    fn parse_rethread_operation_arg_valid() {
-        assert_eq!(
-            parse_rethread_operation_arg("55:br-123"),
-            Some((55, "br-123".to_string()))
-        );
-    }
-
-    #[test]
-    fn parse_rethread_operation_arg_rejects_invalid_shapes() {
-        assert_eq!(parse_rethread_operation_arg("55"), None);
-        assert_eq!(parse_rethread_operation_arg("abc:br-1"), None);
-        assert_eq!(parse_rethread_operation_arg("55:   "), None);
+    fn rethread_task_defers_writes_and_publishes_recovery_without_changing_navigation() {
+        use crate::tui_screens::{
+            operator_tool_context, seed_operator_test_project, with_operator_test_conn,
+            with_operator_test_mailbox,
+        };
+        with_operator_test_mailbox(|project_key| {
+            let slug = seed_operator_test_project(project_key, &["GreenCastle", "BlueLake"]);
+            let send = |thread: &str| {
+                let sent: serde_json::Value = serde_json::from_str(
+                    &fastmcp_core::block_on(mcp_agent_mail_tools::messaging::send_message(
+                        &operator_tool_context(),
+                        project_key.to_string(),
+                        "GreenCastle".to_string(),
+                        vec!["BlueLake".to_string()],
+                        format!("Move test {thread}"),
+                        "Message body".to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        Some(thread.to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ))
+                    .expect("send message"),
+                )
+                .unwrap();
+                sent["deliveries"][0]["payload"]["id"].as_i64().unwrap()
+            };
+            let id = send("old-thread");
+            send("target:007");
+            let config = Config::get();
+            let mut model = MailAppModel::new(TuiSharedState::new(&config));
+            model.activate_screen(MailScreenId::Messages);
+            let request = mcp_agent_mail_db::sync::MessageThreadMove {
+                message_id: id,
+                source_project_slug: slug.clone(),
+                source_thread_id: "old-thread".to_string(),
+                target_project_slug: slug,
+                target_thread_id: "target:007".to_string(),
+            };
+            let command = model.update(MailMsg::Screen(MailScreenMsg::RethreadMessage(request)));
+            let read_thread = || {
+                with_operator_test_conn(|conn| {
+                    conn.query_sync(
+                        "SELECT thread_id FROM messages WHERE id = ?",
+                        &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(id)],
+                    )
+                    .unwrap()[0]
+                        .get_named::<String>("thread_id")
+                        .unwrap()
+                })
+            };
+            assert_eq!(
+                read_thread(),
+                "old-thread",
+                "dispatch must not write on the UI loop"
+            );
+            model.update(MailMsg::SwitchScreen(MailScreenId::Threads));
+            let Cmd::Task(_, run) = command else {
+                panic!("rethread must run as a deferred operator task");
+            };
+            let completion = run();
+            assert!(
+                matches!(
+                    &completion,
+                    MailMsg::Screen(MailScreenMsg::OperatorCompleted { result: Ok(_), .. })
+                ),
+                "{completion:?}"
+            );
+            model.update(completion);
+            assert_eq!(read_thread(), "target:007");
+            assert_eq!(model.active_screen(), MailScreenId::Threads);
+            assert!(matches!(
+                model.action_outcomes.back(),
+                Some(ActionOutcome::Success { .. })
+            ));
+            let mut recovered = false;
+            mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+                if let mcp_agent_mail_db::recovery_state::RecoveryRecord::ThreadAssignment(record) =
+                    record
+                {
+                    recovered |= record.message_id == id
+                        && record.original_thread_id.as_deref() == Some("old-thread")
+                        && record.thread_id == "target:007";
+                }
+                Ok(())
+            })
+            .expect("complete durable recovery record");
+            assert!(
+                recovered,
+                "success must include the durable thread assignment"
+            );
+        });
     }
 
     // ── dispatch_execute_operation tests ─────────────────────────

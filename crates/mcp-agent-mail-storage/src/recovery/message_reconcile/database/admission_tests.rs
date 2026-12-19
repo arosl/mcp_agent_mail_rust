@@ -597,6 +597,32 @@ fn while_publication_fence_is_held<T>(observe: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+fn embedded_metadata_waits_for_a_short_publication_but_defers_behind_a_stalled_owner() {
+    fixture(|cx, pool, config| {
+        let project = outcome(block_on(mcp_agent_mail_db::queries::get_project_by_id(
+            cx, pool, 101,
+        )))
+        .unwrap();
+        let archive = crate::ensure_archive(config, &project.slug).unwrap();
+        crate::flush_async_commits();
+        let path = config.storage_root.join("projects/project/project.json");
+        let publish = || publish_mailbox_project_metadata(cx, &archive, config, &project);
+        let refusal = while_publication_fence_is_held(publish).unwrap_err();
+        assert!(matches!(
+            refusal,
+            crate::StorageError::LockContention { .. }
+        ));
+        assert!(!path.exists());
+        assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+
+        crate::recovery::with_competing_publisher(publish).unwrap();
+        let metadata: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(metadata["id"], 101);
+        assert_eq!(metadata["human_key"], "/project");
+    });
+}
+
+#[test]
 fn complete_bundles_verify_without_acquiring_the_global_publication_fence() {
     fixture(|cx, pool, config| {
         let initial = reconcile_message_batch(
@@ -2193,7 +2219,7 @@ fn retention_admission_shutdown_during_project_wait_preserves_unconsumed_work() 
             // Retention reaches this real registry only after taking the
             // publication fence. Latch that boundary until stop is set, so
             // try-only project admission cannot end the observed window early.
-            let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().write();
+            let lookup = crate::ARCHIVE_LOCK_MAP.get().unwrap().locks.write();
             ready_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while crate::archive_mutations_active() == 0 && std::time::Instant::now() < deadline {

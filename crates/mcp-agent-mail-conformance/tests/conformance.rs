@@ -26,6 +26,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+// Cargo unifies the feature choices of the server and the CLI dev dependency.
+// Check the database actually linked into this test, including workspace runs.
+#[cfg(any(feature = "portable", feature = "default"))]
+#[test]
+fn conformance_uses_selected_search_tier() {
+    assert_eq!(
+        mcp_agent_mail_db::search_service::SEMANTIC_TIER_COMPILED,
+        cfg!(feature = "default"),
+        "a portable-only run must exercise lexical search, and defaults must retain hybrid"
+    );
+}
+
 /// Auto-increment ID field names that are non-deterministic across test runs.
 ///
 /// Includes both a row's own `id` and foreign keys that REFERENCE an
@@ -94,6 +106,56 @@ fn relocate_identity_fixture(uri: &str, mut expected: Value) -> Value {
     expected["human_key"] = Value::String(path.to_string());
     expected["slug"] = Value::String(slug);
     expected["project_uid"] = Value::String(uid);
+    expected
+}
+
+/// Apply only the intentional directory differences to the frozen Python
+/// expectation. Keep the complete policy record and compare tools in order.
+fn rust_directory_expectation(mut expected: Value) -> Value {
+    let clusters = &mut expected["clusters"];
+    assert_eq!(clusters[1]["name"], "Identity & Directory");
+    assert_eq!(clusters[3]["name"], "Contact Governance");
+    assert_eq!(clusters[6]["name"], "Workflow Macros");
+    let policy = clusters[1]["tools"]
+        .as_array_mut()
+        .expect("recorded identity tools")
+        .pop()
+        .expect("recorded policy tool");
+    assert_eq!(policy["name"], "set_contact_policy");
+    clusters[3]["tools"]
+        .as_array_mut()
+        .expect("recorded contact tools")
+        .push(policy);
+
+    // All four examples opt out of credential output. The legacy registration
+    // example creates a fresh identity, and ThreadHelper fails name validation.
+    for (cluster, index, name) in [
+        (1, 0, "register_agent"),
+        (1, 1, "create_agent_identity"),
+        (6, 0, "macro_start_session"),
+        (6, 1, "macro_prepare_thread"),
+    ] {
+        let tool = &mut clusters[cluster]["tools"][index];
+        assert_eq!(tool["name"], name);
+        let example = &mut tool["usage_examples"][0];
+        if name == "register_agent" {
+            assert_eq!(example["hint"], "Resume persona");
+            example["hint"] = Value::from("Register privately");
+        }
+        let sample = example["sample"]
+            .as_str()
+            .and_then(|sample| sample.strip_suffix(')'))
+            .expect("recorded call example");
+        let call = if name == "macro_prepare_thread" {
+            let prefix = sample
+                .strip_suffix("agent_name='ThreadHelper'")
+                .expect("recorded invalid agent name");
+            format!("{prefix}agent_name='GreenCastle'")
+        } else {
+            sample.to_owned()
+        };
+        example["sample"] = Value::String(format!("{call}, return_registration_token=false)"));
+    }
     expected
 }
 
@@ -1000,6 +1062,8 @@ fn handwritten_tool_happy_case_tools() -> BTreeSet<&'static str> {
         "fetch_topic",
         "force_release_file_reservation",
         "retire_agent",
+        "revoke_agent_token",
+        "rotate_agent_token",
         "unretire_agent",
     ])
 }
@@ -1565,6 +1629,42 @@ fn supported_legacy_contract_allows_additive_fields_but_not_semantic_drift() {
 }
 
 #[test]
+fn directory_contract_rejects_misplaced_policy_and_unsafe_examples() {
+    let fixtures = Fixtures::load_default().expect("load recorded resources");
+    let case = &fixtures.resources["resource://tooling/directory"].cases[0];
+    let legacy = case.expect.ok.as_ref().expect("recorded directory");
+    let expected = rust_directory_expectation(legacy.clone());
+    let reject = |actual| {
+        let (actual, expected) = normalize_pair(actual, expected.clone(), &case.normalize);
+        assert!(supported_compatibility_mismatch(&actual, &expected, "$").is_some());
+    };
+    let mut misplaced = expected.clone();
+    let policy = misplaced["clusters"][3]["tools"]
+        .as_array_mut()
+        .expect("contact tools")
+        .pop()
+        .expect("policy");
+    assert_eq!(policy["name"], "set_contact_policy");
+    misplaced["clusters"][1]["tools"]
+        .as_array_mut()
+        .expect("identity tools")
+        .push(policy);
+    reject(misplaced);
+    for (cluster, index) in [(1, 0), (1, 1), (6, 0), (6, 1)] {
+        let mut unsafe_example = expected.clone();
+        let sample =
+            &mut unsafe_example["clusters"][cluster]["tools"][index]["usage_examples"][0]["sample"];
+        let call = sample
+            .as_str()
+            .expect("native call")
+            .strip_suffix(", return_registration_token=false)")
+            .expect("credential suppression in each native example");
+        *sample = Value::String(format!("{call})"));
+        reject(unsafe_example);
+    }
+}
+
+#[test]
 fn resolved_value_rewrites_legacy_fixture_repo_paths() {
     let value = serde_json::json!({
         "install": LEGACY_FIXTURE_REPO_INSTALL_PATH,
@@ -1730,7 +1830,13 @@ fn run_fixtures_against_rust_server_router() {
                     });
                     let actual = decode_json_from_resource_contents(uri, &read_result.contents)
                         .unwrap_or_else(|e| panic!("resource {uri} case {}: {e}", case.name));
-                    let expected = relocate_identity_fixture(uri, expected_ok.clone());
+                    let expected = match uri.as_str() {
+                        "resource://tooling/directory"
+                        | "resource://tooling/directory?format=json" => {
+                            rust_directory_expectation(expected_ok.clone())
+                        }
+                        _ => relocate_identity_fixture(uri, expected_ok.clone()),
+                    };
                     let (actual, expected) = normalize_pair(actual, expected, &case.normalize);
                     if let Some(mismatch) =
                         supported_compatibility_mismatch(&actual, &expected, "$")
@@ -2474,6 +2580,8 @@ fn rust_native_fixture_coverage_matches_classification() {
         "list_agents",
         "mark_all_read",
         "resolve_pane_identity",
+        "revoke_agent_token",
+        "rotate_agent_token",
     ]
     .into_iter()
     .map(str::to_string)
@@ -3127,6 +3235,148 @@ fn lifecycle_tools_preserve_authorization_roster_and_permanent_deregistration_co
 }
 
 #[test]
+fn credential_tools_rotate_and_revoke_through_the_router_without_exposing_secrets() {
+    let _lock = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = setup_fixture_env();
+    let project_path = env.tmp.path().join("credential-project");
+    std::fs::create_dir_all(&project_path).expect("create credential fixture project");
+    let project_key = project_path.to_string_lossy().into_owned();
+    let cx = Cx::for_testing();
+    let budget = Budget::INFINITE;
+    let mut req_id = 15_000;
+    let invoke = |tool: &str, input: Value, req_id: &mut u64| {
+        execute_tool(
+            &env.router,
+            &cx,
+            &budget,
+            req_id,
+            tool,
+            args_from_value(&input),
+        )
+        .unwrap_or_else(|error| panic!("{tool} router failure: {error}"))
+    };
+    invoke(
+        "ensure_project",
+        serde_json::json!({ "human_key": &project_key }),
+        &mut req_id,
+    )
+    .expect("create credential project");
+
+    for (agent_name, return_token) in [("SilverLake", true), ("GreenStone", false)] {
+        let registered = invoke(
+            "register_agent",
+            serde_json::json!({
+                "project_key": &project_key,
+                "program": "codex-cli",
+                "model": "gpt-5",
+                "name": agent_name,
+                "task_description": "credential conformance",
+                "return_registration_token": true
+            }),
+            &mut req_id,
+        )
+        .expect("register credential owner");
+        let original_token = registered["registration_token"]
+            .as_str()
+            .expect("registration returns requested credential");
+        let lookup = serde_json::json!({
+            "project_key": &project_key,
+            "agent_name": agent_name,
+            "include_recent_commits": false
+        });
+        let before = invoke("whois", lookup.clone(), &mut req_id).expect("public identity");
+        assert!(before.get("registration_token").is_none());
+
+        let mut rotate = serde_json::json!({
+            "project_key": &project_key,
+            "agent_name": agent_name,
+            "registration_token": original_token
+        });
+        if return_token {
+            rotate["return_registration_token"] = serde_json::json!(true);
+        }
+        let rotated = invoke("rotate_agent_token", rotate, &mut req_id)
+            .expect("current credential authorizes rotation");
+        assert_eq!(rotated["agent_id"], registered["id"]);
+        assert_eq!(rotated["project_id"], registered["project_id"]);
+        assert_eq!(rotated["name"], agent_name);
+        assert_eq!(rotated["token_status"], "rotated");
+        assert_eq!(rotated["registration_token_returned"], return_token);
+        for tool in ["rotate_agent_token", "revoke_agent_token"] {
+            let failure = invoke(
+                tool,
+                serde_json::json!({
+                    "project_key": &project_key,
+                    "agent_name": agent_name,
+                    "registration_token": original_token
+                }),
+                &mut req_id,
+            )
+            .expect_err("a rotated credential must not authorize another change");
+            assert!(failure.contains("AUTHENTICATION_REQUIRED"), "{failure}");
+            assert!(
+                !failure.contains(original_token),
+                "errors must not echo credentials"
+            );
+        }
+
+        if return_token {
+            let replacement = rotated["registration_token"]
+                .as_str()
+                .expect("explicit opt-in returns replacement");
+            assert_ne!(replacement, "");
+            assert_ne!(replacement, original_token);
+            let revoked = invoke(
+                "revoke_agent_token",
+                serde_json::json!({
+                    "project_key": &project_key,
+                    "agent_name": agent_name,
+                    "registration_token": replacement
+                }),
+                &mut req_id,
+            )
+            .expect("replacement credential authorizes revocation");
+            assert_eq!(revoked["agent_id"], registered["id"]);
+            assert_eq!(revoked["project_id"], registered["project_id"]);
+            assert_eq!(revoked["name"], agent_name);
+            assert_eq!(revoked["token_status"], "revoked");
+            assert_eq!(revoked["registration_token_returned"], false);
+            assert!(revoked.get("registration_token").is_none());
+            for tool in ["rotate_agent_token", "revoke_agent_token"] {
+                let failure = invoke(
+                    tool,
+                    serde_json::json!({
+                        "project_key": &project_key,
+                        "agent_name": agent_name,
+                        "registration_token": replacement
+                    }),
+                    &mut req_id,
+                )
+                .expect_err("a revoked credential must not authorize another change");
+                assert!(failure.contains("AUTHENTICATION_REQUIRED"), "{failure}");
+                assert!(
+                    !failure.contains(replacement),
+                    "errors must not echo credentials"
+                );
+            }
+        } else {
+            assert!(
+                rotated.get("registration_token").is_none(),
+                "rotation must omit the replacement credential by default"
+            );
+        }
+
+        let after = invoke("whois", lookup, &mut req_id).expect("public identity survives");
+        assert_eq!(
+            after, before,
+            "credential changes must preserve public identity"
+        );
+    }
+}
+
+#[test]
 fn topic_tools_persist_filter_and_inherit_topics_through_the_router() {
     let _lock = env_lock()
         .lock()
@@ -3326,12 +3576,14 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     let original_pool_total = metrics.db.pool_total_connections.load();
     let original_pool_active = metrics.db.pool_active_connections.load();
     let original_pool_idle = metrics.db.pool_idle_connections.load();
+    let original_pool_utilization = metrics.db.pool_utilization_pct.load();
     let original_shedding_enabled = mcp_agent_mail_core::shedding_enabled();
 
     // Force a deterministic Red level via pool utilization threshold.
     metrics.db.pool_total_connections.set(100);
     metrics.db.pool_active_connections.set(95);
     metrics.db.pool_idle_connections.set(5);
+    metrics.db.pool_utilization_pct.set(95);
     let (level, _) = mcp_agent_mail_core::refresh_health_level();
     assert_eq!(
         level,
@@ -3404,6 +3656,10 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     metrics.db.pool_total_connections.set(original_pool_total);
     metrics.db.pool_active_connections.set(original_pool_active);
     metrics.db.pool_idle_connections.set(original_pool_idle);
+    metrics
+        .db
+        .pool_utilization_pct
+        .set(original_pool_utilization);
     mcp_agent_mail_core::set_shedding_enabled(original_shedding_enabled);
     let _ = mcp_agent_mail_core::refresh_health_level();
 }
@@ -3889,11 +4145,34 @@ fn force_release_file_reservation_happy_path_is_covered() {
     let db_path = tmp.path().join("force-release-happy.sqlite3");
     let db_url = format!("sqlite://{}", db_path.display());
     let storage = tmp.path().join("archive");
-    let project_key = tmp
-        .path()
-        .join("force-release-project")
-        .to_string_lossy()
-        .to_string();
+    // Unexpired leases require complete workspace activity evidence. A
+    // missing directory is an unknown signal, never proof of inactivity.
+    let project_path = tmp.path().join("force-release-project");
+    init_fixture_repo(&project_path);
+    let history = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Conformance",
+            "-c",
+            "user.email=conformance@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "conformance: known inactive workspace history",
+        ])
+        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .current_dir(&project_path)
+        .status()
+        .expect("create physical workspace history");
+    assert!(
+        history.success(),
+        "create physical workspace history: {history}"
+    );
+    let project_key = project_path.to_string_lossy().into_owned();
     let _env_guard = EnvVarGuard::set(&[
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
@@ -3949,7 +4228,7 @@ fn force_release_file_reservation_happy_path_is_covered() {
             "project_key": project_key.as_str(),
             "agent_name": "BlueLake",
             "paths": ["nonexistent-force-release-path.rs"],
-            "ttl_seconds": 60,
+            "ttl_seconds": 3600,
             "exclusive": true,
             "reason": "conformance-force-release"
         })),
@@ -3986,6 +4265,25 @@ fn force_release_file_reservation_happy_path_is_covered() {
         "nonexistent-force-release-path.rs"
     );
     assert_eq!(released["reservation"]["notified"], false);
+    let reasons = released["reservation"]["stale_reasons"]
+        .as_array()
+        .expect("release includes the observed activity evidence");
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason == "path_pattern_unmatched")
+    );
+    for refused in [
+        "workspace_unavailable",
+        "filesystem_activity_unknown",
+        "git_activity_unknown",
+        "lease_expired",
+    ] {
+        assert!(
+            reasons.iter().all(|reason| reason != refused),
+            "the unexpired happy path requires complete inactivity evidence: {reasons:?}"
+        );
+    }
 }
 
 #[test]
