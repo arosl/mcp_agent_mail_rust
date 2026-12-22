@@ -70,7 +70,7 @@ Tests:
 | `crates/mcp-agent-mail-core/src/pane_identity.rs` | the caller pane's herdr fallback, tmux first and fail-closed, and off in the HTTP daemon; a herdr pane resolves the record nhm wrote and leaves it unchanged; cleanup keeps herdr records while tmux reports live panes |
 | `crates/mcp-agent-mail-guard/tests/guard_env_tests.rs` | `guard_check_full` resolves the committer of a herdr pane, and another agent's reservation still conflicts |
 | `crates/mcp-agent-mail-guard/src/lib.rs` | the hook reads a JSON record's name; in a herdr pane its own reservation passes and another agent's blocks |
-| `crates/mcp-agent-mail-cli/src/lib.rs` | the self-update fallback hint names the fork's `herdr` installer |
+| `crates/mcp-agent-mail-cli/src/lib.rs` | the self-update fallback hint names the fork's `herdr` installer. One upstream test (c150ff39) uses `expect_err`, since its `.err().expect()` fails clippy with `-D warnings`; drop this when upstream fixes it |
 | `FORK.md` | this file |
 
 The bead queue:
@@ -90,9 +90,10 @@ merges upstream's `main` between releases, so unreleased upstream work
 arrives without waiting for a tag. Cut the next fork release after such a
 merge as after a tag.
 
-The last merge: upstream's `main` at `71b9cdbb` (2026-12-18, 545 commits
-after v0.3.41), merged into `herdr` on 2026-12-19. The merges before it
-were the tags v0.3.41 (`6eca1c4d`, merged 2026-11-28) and v0.3.39.
+The last merge: upstream's `main` at `f676dcfa` (2026-12-22, 591 commits
+after v0.3.41), merged into `herdr` on 2026-12-22. The merges before it
+were upstream's `main` at `71b9cdbb` (merged 2026-12-19) and the tags
+v0.3.41 (`6eca1c4d`, merged 2026-11-28) and v0.3.39.
 
 ## Releases
 

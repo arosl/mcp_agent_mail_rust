@@ -47206,7 +47206,7 @@ mod mail_server_cli_bridge_tests {
                 5,
             );
             server.join().expect("server thread");
-            let error = result.err().expect("no complete answer arrived");
+            let error = result.expect_err("no complete answer arrived");
             assert!(
                 error.to_string().contains("closed the connection"),
                 "{error}"
