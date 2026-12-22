@@ -36,7 +36,7 @@ use sqlmodel_query::{raw_execute, raw_query};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 fn cache_scope_for_pool(pool: &DbPool) -> crate::cache::ReadCacheScope {
     pool.read_cache_scope()
@@ -83,7 +83,13 @@ fn archive_receipts_after_commit(
     }
     pool.verify_sqlite_authority("receipt recovery publication")?;
     let root = pool.validated_storage_root("receipt recovery publication")?;
-    crate::recovery_state::persist_receipts(conn, root, agent_id, message_ids)
+    crate::recovery_state::persist_receipts_with_waiting(
+        conn,
+        pool.sqlite_path(),
+        root,
+        agent_id,
+        message_ids,
+    )
 }
 
 fn archive_project_receipts_after_commit(
@@ -155,8 +161,10 @@ where
     Fut: std::future::Future<Output = Outcome<T, DbError>>,
 {
     let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    let mut turn = None;
     loop {
         let outcome = run_with_mvcc_retry(cx, operation, &mut op).await;
+        drop(turn.take());
         let busy = matches!(&outcome, Outcome::Err(error)
             if crate::recovery_state::is_publication_busy(error));
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -168,8 +176,10 @@ where
         };
         let checkpoint = || crate::sync::receipt_write_checkpoint(cx, &|| true);
         match crate::recovery_state::wait_for_publication_lock(root, remaining, &checkpoint) {
-            Ok(true) => {}
-            Ok(false) => return outcome,
+            // Keep the turn across the next attempt, or another publisher of
+            // this process has the lock again by the time it commits.
+            Ok(Some(free)) => turn = Some(free),
+            Ok(None) => return outcome,
             Err(error) => return crate::sync::receipt_write_outcome(Err(error)),
         }
     }
@@ -340,6 +350,8 @@ struct TrackedConnection<'conn> {
     transaction_write_intent: TransactionWriteIntent,
     retire_on_drop: Option<&'conn AtomicBool>,
     database_scope: Arc<crate::id_floor::MessageIdAllocator>,
+    /// Held from before BEGIN until COMMIT or ROLLBACK has finished.
+    writer_turn: Mutex<Option<crate::turn_queue::Turn>>,
 }
 
 impl<'conn> TrackedConnection<'conn> {
@@ -355,6 +367,7 @@ impl<'conn> TrackedConnection<'conn> {
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: None,
             database_scope,
+            writer_turn: Mutex::new(None),
         }
     }
 
@@ -368,6 +381,7 @@ impl<'conn> TrackedConnection<'conn> {
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: Some(retire_on_drop),
             database_scope,
+            writer_turn: Mutex::new(None),
         }
     }
 
@@ -375,6 +389,36 @@ impl<'conn> TrackedConnection<'conn> {
         if let Some(signal) = self.retire_on_drop {
             signal.store(true, Ordering::Release);
         }
+    }
+
+    fn writer_turn(&self) -> MutexGuard<'_, Option<crate::turn_queue::Turn>> {
+        self.writer_turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue behind this process's other writers instead of racing them for
+    /// the `SQLite` writer slot (br-kp1in.13). If the wait runs out, or the
+    /// request is cancelled, the following BEGIN settles it as it always has.
+    ///
+    /// Like the engine's own busy wait and [`mvcc_backoff`], this blocks a
+    /// dispatch worker thread.
+    fn wait_for_writer_turn(&self, cx: &Cx) {
+        use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, sqlite_writer};
+
+        if self.writer_turn().is_some() {
+            return;
+        }
+        let Some(queue) = sqlite_writer(self.inner.path()) else {
+            return;
+        };
+        let turn = queue.wait(Place::Back, SQLITE_WRITER_WAIT, &|| cx.checkpoint());
+        *self.writer_turn() = turn.ok().flatten();
+    }
+
+    fn release_writer_turn(&self) {
+        let turn = self.writer_turn().take();
+        drop(turn);
     }
 }
 
@@ -2046,10 +2090,15 @@ impl Drop for PendingMessageBegin<'_> {
     }
 }
 
+/// How long a send waits inside `SQLite` for a writer that takes no turn, such
+/// as another process or a single-statement update. Those are brief or wedged:
+/// outlast the brief ones and leave the wedged ones to the retry loop.
+const MESSAGE_BEGIN_BUSY_WAIT_MS: i64 = 100;
+
 /// An unrelated writer can keep BEGIN IMMEDIATE waiting for the entire
 /// request busy timeout. Yield both the message serializer and the pool slot
 /// to the existing whole-transaction retry loop instead (br-gb2fj). Only
-/// admission is fail-fast. In particular, COMMIT retains its normal policy.
+/// admission is cut short. In particular, COMMIT retains its normal policy.
 async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
     if tracked.inner.path() == ":memory:" || *MVCC_MAX_RETRIES == 0 {
         // An in-memory mailbox has no external writer. With retries disabled
@@ -2069,15 +2118,18 @@ async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(
         tracked,
         armed: true,
     };
-    if timeout != 0
-        && let Err(error) = tracked.inner.execute_raw("PRAGMA busy_timeout = 0;")
+    let shortened = timeout > MESSAGE_BEGIN_BUSY_WAIT_MS;
+    if shortened
+        && let Err(error) = tracked.inner.execute_raw(&format!(
+            "PRAGMA busy_timeout = {MESSAGE_BEGIN_BUSY_WAIT_MS};"
+        ))
     {
         return Outcome::Err(map_sql_error(&error));
     }
     let outcome = begin_concurrent_tx(cx, tracked).await;
     // The adapter declines all async SQL after cancellation. Restore via the
     // same synchronous handle as rollback_tx, even on cancelled/failed BEGIN.
-    if timeout != 0
+    if shortened
         && let Err(error) = tracked
             .inner
             .execute_raw(&format!("PRAGMA busy_timeout = {timeout};"))
@@ -2291,6 +2343,9 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
                     tracked.retire_on_drop();
                 }
             }
+            // Only now: a checkpoint that overlaps the next writer's
+            // transaction lengthens the latency tail of both (br-qbhs0).
+            tracked.release_writer_turn();
             Outcome::Ok(())
         }
         Outcome::Err(error) => Outcome::Err(error),
@@ -2323,7 +2378,12 @@ async fn rebuild_indexes(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<()
 ///
 /// Used for write paths that are sensitive to `BEGIN CONCURRENT` backend quirks.
 async fn begin_immediate_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
-    map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ())
+    tracked.wait_for_writer_turn(cx);
+    let outcome = map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ());
+    if !matches!(outcome, Outcome::Ok(())) {
+        tracked.release_writer_turn();
+    }
+    outcome
 }
 
 /// Begin a transaction that guarantees a fresh WAL snapshot for a read.
@@ -2379,6 +2439,7 @@ fn rollback_tx(_cx: &Cx, tracked: &TrackedConnection<'_>) -> std::future::Ready<
             );
         }
     }
+    tracked.release_writer_turn();
     std::future::ready(())
 }
 
@@ -4635,8 +4696,8 @@ async fn cleanup_committed_message_after_consistency_failure(
 ///     max-delay ceiling below give a ~30s cumulative sleep budget, so the
 ///     last-in-queue writer still makes it through rather than surfacing
 ///     RESOURCE_BUSY to every multi-agent swarm entry-tool caller.
-///   - br-ovy6e: the runtime SQLite `busy_timeout` dropped 60s → 20s so any
-///     single in-SQLite lock wait ends before the 30s dispatch deadline
+///   - br-ovy6e: the runtime SQLite `busy_timeout` dropped from 60s so that
+///     any single in-SQLite lock wait ends before the 30s dispatch deadline
 ///     abandons the blocking thread. The retry count is unchanged; see
 ///     [`mvcc_backoff`] for the full budget arithmetic.
 static MVCC_MAX_RETRIES: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
@@ -4830,14 +4891,15 @@ where
     }
 
     let started = std::time::Instant::now();
-    let exhausted = |e: DbError| DbError::RetryBudgetExhausted {
+    let exhausted = |e: DbError, attempts: u32| DbError::RetryBudgetExhausted {
         operation,
-        attempts: max + 1,
+        attempts,
         budget: max + 1,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         inner: Box::new(e),
     };
     for attempt in 0..=max {
+        let attempt_started = std::time::Instant::now();
         if cx.checkpoint().is_err() {
             return Outcome::Cancelled(cx.cancel_reason().unwrap_or_else(|| {
                 CancelReason::user("database operation cancelled before retry attempt")
@@ -4858,7 +4920,11 @@ where
                     return Outcome::Cancelled(reason);
                 }
             }
-            Outcome::Err(e) if is_plain_write_contention_error(&e) && attempt < max => {
+            Outcome::Err(e)
+                if is_plain_write_contention_error(&e)
+                    && attempt < max
+                    && another_attempt_fits(started.elapsed(), attempt_started.elapsed()) =>
+            {
                 WRITE_CONTENTION_RETRIES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 WRITE_CONTENTION_RETRIES_LAST_MINUTE.record();
                 tracing::warn!(
@@ -4881,18 +4947,18 @@ where
                     operation,
                     "MVCC retries exhausted"
                 );
-                return Outcome::Err(exhausted(e));
+                return Outcome::Err(exhausted(e, attempt + 1));
             }
             Outcome::Err(e) if is_plain_write_contention_error(&e) => {
                 WRITE_CONTENTION_EXHAUSTED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 WRITE_CONTENTION_EXHAUSTED_LAST_MINUTE.record();
                 tracing::error!(
-                    attempts = max + 1,
+                    attempts = attempt + 1,
                     error = %e,
                     operation,
                     "SQLite write-contention retries exhausted"
                 );
-                return Outcome::Err(exhausted(e));
+                return Outcome::Err(exhausted(e, attempt + 1));
             }
             other => {
                 // K3: a hard, edit-blocking corruption surfaced on a database
@@ -4911,6 +4977,19 @@ where
     )))
 }
 
+/// Can one more attempt, as long as the one that just found the database
+/// locked, still answer before the client gives up?
+///
+/// An attempt can spend the whole `busy_timeout` inside `SQLite`. A second one
+/// then only outlives its request, so the caller never gets the error on which
+/// it queues the work for later (br-x6ufn).
+fn another_attempt_fits(elapsed: std::time::Duration, last_attempt: std::time::Duration) -> bool {
+    elapsed + last_attempt
+        < std::time::Duration::from_millis(
+            mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+        )
+}
+
 /// Sleep with exponential backoff for MVCC retry.
 ///
 /// Base: 25 ms, max: 3000 ms, ±25 % jitter (via existing LCG in `retry` module).
@@ -4927,19 +5006,13 @@ where
 ///
 /// Interplay with the dispatch deadline (br-ovy6e): each attempt may also
 /// block up to the runtime `busy_timeout`
-/// ([`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`], 20s) inside
-/// SQLite, so an uncancelled, fully lock-starved write can still consume
-/// ~17 × 20s + ~30s ≈ 370s. That total cannot be squeezed under the 30s
-/// [`mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS`] by constant
-/// tweaks without gutting the #98 contention budget (even one 20s busy wait
-/// plus the required ~20s of backoff already exceeds 30s). Request
-/// cancellation is therefore part of this layer's contract: after the current
-/// SQLite call returns, cancellation prevents every later attempt and
-/// interrupts backoff within one 25ms sleep slice. The current blocking SQLite
-/// wait remains bounded at 20s < 30s dispatch deadline < 60s
-/// deadline+hard-grace, so a contended worker thread returns to cancellation-
-/// aware Rust code before the dispatch layer would have to zombify a thread
-/// stuck inside one SQLite call.
+/// ([`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`]) inside
+/// SQLite. [`another_attempt_fits`] ends the retries when the next such wait
+/// would outlast [`mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS`]
+/// (30s); short attempts keep the whole #98 contention budget. Cancellation
+/// also prevents every later attempt and interrupts backoff within one 25ms
+/// sleep slice, so a contended worker thread returns before the dispatch layer
+/// would have to zombify a thread stuck inside one SQLite call.
 fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> {
     use crate::retry::RetryConfig;
     #[cfg(test)]
@@ -4967,7 +5040,7 @@ fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> 
         // This path deliberately runs on a blocking worker, but cancellation
         // still needs a bounded observation latency. Sleeping in short slices
         // prevents an abandoned request from waiting out the full 3-second
-        // backoff and entering another potentially 20-second SQLite call.
+        // backoff and entering another full `busy_timeout` in SQLite.
         std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
     }
 }
@@ -8125,6 +8198,21 @@ pub const AGENT_TOUCH_MIN_INTERVAL_MICROS: i64 = 60 * 1_000_000;
 /// than spending the full MVCC backoff budget inside a tool call.
 const AGENT_TOUCH_MVCC_RETRIES: u32 = 1;
 
+/// How long an activity write waits for another writer. It runs before the
+/// tool's own work, whose request it must not use up (br-x6ufn).
+const AGENT_TOUCH_BUSY_WAIT_MS: i64 = 1_000;
+
+// A tool that finds the database locked has to answer, or queue its work,
+// while its client still listens. These are all its lock waits (br-x6ufn).
+const _: () = assert!(
+    AGENT_TOUCH_BUSY_WAIT_MS.unsigned_abs() * (AGENT_TOUCH_MVCC_RETRIES as u64 + 1)
+        + crate::turn_queue::SQLITE_WRITER_WAIT.as_secs() * 1_000
+        + mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+        < mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+    "a write's activity update, its turn in the writer line and its lock wait \
+     must together end before the client gives up"
+);
+
 /// Bound on remembered (database, agent) touch claims before stale ones are pruned.
 const AGENT_TOUCH_THROTTLE_PRUNE_AT: usize = 4096;
 
@@ -8217,31 +8305,25 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
             let tracked = tracked(&*conn);
-            try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
-            // Bound the tombstone lookup to one identity. Correlated predicates
-            // can route FrankenSQLite through its slow interpreter path.
-            try_in_tx!(
-                cx,
-                &tracked,
-                map_sql_outcome(
-                    traw_execute(
-                        cx,
-                        &tracked,
-                        "UPDATE agents SET last_active_ts = MAX(last_active_ts, ?) \
-                         WHERE id = ? AND retired_at IS NULL \
-                         AND id NOT IN (SELECT agent_id FROM agent_deregistrations \
-                                        WHERE agent_id = ?)",
-                        &[
-                            Value::BigInt(now),
-                            Value::BigInt(agent_id),
-                            Value::BigInt(agent_id),
-                        ],
-                    )
-                    .await,
-                )
-            );
-            try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
-            Outcome::Ok(())
+            // Unless the ordinary wait is put back, this checkout is discarded.
+            let mut pending = PendingMessageBegin {
+                tracked: &tracked,
+                armed: true,
+            };
+            if let Err(error) = tracked.inner.execute_raw(&format!(
+                "PRAGMA busy_timeout = {AGENT_TOUCH_BUSY_WAIT_MS};"
+            )) {
+                return Outcome::Err(map_sql_error(&error));
+            }
+            let outcome = touch_agent_in_tx(cx, &tracked, agent_id, now).await;
+            pending.armed = tracked
+                .inner
+                .execute_raw(&format!(
+                    "PRAGMA busy_timeout = {};",
+                    mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+                ))
+                .is_err();
+            outcome
         })
         .await;
 
@@ -8263,6 +8345,39 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
         Outcome::Panicked(p) => Outcome::Panicked(p),
     }
+}
+
+async fn touch_agent_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_id: i64,
+    now: i64,
+) -> Outcome<(), DbError> {
+    try_in_tx!(cx, tracked, begin_concurrent_tx(cx, tracked).await);
+    // Bound the tombstone lookup to one identity. Correlated predicates
+    // can route FrankenSQLite through its slow interpreter path.
+    try_in_tx!(
+        cx,
+        tracked,
+        map_sql_outcome(
+            traw_execute(
+                cx,
+                tracked,
+                "UPDATE agents SET last_active_ts = MAX(last_active_ts, ?) \
+                 WHERE id = ? AND retired_at IS NULL \
+                 AND id NOT IN (SELECT agent_id FROM agent_deregistrations \
+                                WHERE agent_id = ?)",
+                &[
+                    Value::BigInt(now),
+                    Value::BigInt(agent_id),
+                    Value::BigInt(agent_id),
+                ],
+            )
+            .await,
+        )
+    );
+    try_in_tx!(cx, tracked, commit_tx(cx, tracked).await);
+    Outcome::Ok(())
 }
 
 /// Flush touches queued in the read cache's deferred-touch queue.
@@ -16536,6 +16651,25 @@ pub async fn mark_messages_read_bulk_if_live(
             .filter(|receipt| !receipt.shared)
             .map(|receipt| receipt.message_id)
             .collect();
+        for shared in [false, true] {
+            let unacknowledged: Vec<_> = receipts
+                .iter()
+                .filter(|receipt| receipt.shared == shared && receipt.ack_ts.is_none())
+                .map(|receipt| receipt.message_id)
+                .collect();
+            let recorded = crate::recovery_state::record_reads_ahead(
+                tracked.inner,
+                shared,
+                agent_id,
+                now,
+                &unacknowledged,
+            );
+            if let Err(error) = recorded {
+                let error = map_sql_error(&error);
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        }
         for chunk in direct_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
             let ph = placeholders(chunk.len());
             let sql = format!(
@@ -20337,11 +20471,16 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
         let mut stale_activity_cache = HashMap::new();
 
         // Build the eligibility check: active reservation not already released.
-        // ACTIVE_RESERVATION_PREDICATE already includes the release-ledger
-        // exclusion, so no additional NOT IN clause is needed.
+        // The base row is checked here and the release ledger by its primary
+        // key below. ACTIVE_RESERVATION_PREDICATE spells the ledger exclusion
+        // as `id NOT IN (SELECT reservation_id FROM file_reservation_releases)`,
+        // which the engine evaluates afresh for each id: every id read the
+        // whole ledger, and the writer lock was held for seconds (GH#440).
+        // `reservation_id` is the ledger's INTEGER PRIMARY KEY, so it is never
+        // NULL and the probe excludes exactly the ids NOT IN excludes.
         let mut check_sql = format!(
             "SELECT 1 FROM file_reservations \
-             WHERE id = ? AND ({ACTIVE_RESERVATION_PREDICATE})"
+             WHERE id = ? AND ({ACTIVE_RESERVATION_LEGACY_PREDICATE})"
         );
         if require_unexpired {
             check_sql.push_str(" AND expires_ts > ?");
@@ -20376,6 +20515,7 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
         let update_sql = "UPDATE file_reservations SET released_ts = ? WHERE id = ?";
         let insert_sql = "INSERT OR IGNORE INTO file_reservation_releases (reservation_id, released_ts) \
              VALUES (?, ?)";
+        let ledger_sql = "SELECT 1 FROM file_reservation_releases WHERE reservation_id = ? LIMIT 1";
 
         for id in ids {
             let released_ts = release_marker;
@@ -20426,6 +20566,16 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
                 map_sql_outcome(traw_query(cx, &tracked, &check_sql, &check_params).await)
             );
             if eligible_rows.is_empty() {
+                continue;
+            }
+            let ledger_rows = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(cx, &tracked, ledger_sql, &[Value::BigInt(*id)]).await
+                )
+            );
+            if !ledger_rows.is_empty() {
                 continue;
             }
             if let Some((guard, candidate)) = stale_candidate {
@@ -29381,6 +29531,20 @@ mod tests {
         );
     }
 
+    /// br-x6ufn: the first refusal of a database locked by another process
+    /// must reach the caller while its request is still open.
+    #[test]
+    fn a_retry_starts_only_if_it_can_end_within_the_request() {
+        let fits = |elapsed, last| {
+            let seconds = std::time::Duration::from_secs_f64;
+            another_attempt_fits(seconds(elapsed), seconds(last))
+        };
+        assert!(!fits(20.0, 20.0), "a second full busy_timeout");
+        assert!(fits(0.1, 0.1) && fits(9.0, 8.0) && fits(29.0, 0.1));
+        assert!(!fits(24.0, 8.0));
+        assert!(!fits(31.0, 0.1));
+    }
+
     #[test]
     fn run_with_mvcc_retry_does_not_retry_non_lock_resource_busy() {
         use asupersync::runtime::RuntimeBuilder;
@@ -37312,6 +37476,134 @@ mod tests {
                 )
                 .expect("select ledger");
             assert!(ledger.is_empty(), "pruned reservation's ledger row is removed");
+        });
+    }
+
+    #[test]
+    fn release_by_ids_honors_ledger_and_legacy_states_with_a_populated_ledger() {
+        // GH#440: the per-ID eligibility check probes the release ledger by
+        // its primary key instead of the predicate's NOT IN subquery. The
+        // releasable set must not change: a ledger-only release, a released
+        // base row and an unknown id are skipped; NULL and the legacy
+        // "not released" sentinels are released. The ledger is populated, as
+        // in a long-lived mailbox.
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("release_by_ids_populated_ledger.db");
+
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/release-populated-ledger")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let agent = register_agent(
+                &cx, &pool, project_id, "BlueFox", "codex-cli", "gpt-5", Some("holder"),
+                Some("auto"), None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let agent_id = agent.id.expect("agent id");
+
+            let now = now_micros();
+            let future = now + 3600 * 1_000_000;
+            let earlier = now - 1_000_000;
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire connection");
+            // ids 1..=6 are the cases; 1000.. fill the ledger.
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES \
+                 (1, {project_id}, {agent_id}, 'a.rs', 1, 'r', {now}, {future}, NULL), \
+                 (2, {project_id}, {agent_id}, 'b.rs', 1, 'r', {now}, {future}, NULL), \
+                 (3, {project_id}, {agent_id}, 'c.rs', 1, 'r', {now}, {future}, {earlier}), \
+                 (4, {project_id}, {agent_id}, 'd.rs', 1, 'r', {now}, {future}, 0), \
+                 (5, {project_id}, {agent_id}, 'e.rs', 1, 'r', {now}, {future}, 'null'), \
+                 (6, {project_id}, {agent_id}, 'f.rs', 1, 'r', {now}, {future}, ' 0 ')"
+            ))
+            .expect("insert case reservations");
+            let filler: Vec<String> = (1000..1500)
+                .map(|id| {
+                    format!(
+                        "({id}, {project_id}, {agent_id}, 'old/{id}.rs', 0, 'r', {earlier}, {earlier}, {earlier})"
+                    )
+                })
+                .collect();
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES {}",
+                filler.join(", ")
+            ))
+            .expect("insert filler reservations");
+            let ledger: Vec<String> = (1000..1500)
+                .map(|id| format!("({id}, {earlier})"))
+                .collect();
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES {}, (2, {earlier})",
+                ledger.join(", ")
+            ))
+            .expect("insert release ledger");
+            drop(conn);
+
+            let released = release_reservations_by_ids_returning_ids(
+                &cx,
+                &pool,
+                &[1, 2, 3, 4, 5, 6, 1000, 999_999],
+            )
+            .await
+            .into_result()
+            .expect("release by ids");
+            assert_eq!(released, vec![1, 4, 5, 6]);
+
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("reacquire connection");
+            let ledger_ids: Vec<i64> = conn
+                .query_sync(
+                    "SELECT reservation_id FROM file_reservation_releases \
+                     WHERE reservation_id < 1000 ORDER BY reservation_id",
+                    &[],
+                )
+                .expect("select ledger")
+                .iter()
+                .filter_map(|row| row.get_named::<i64>("reservation_id").ok())
+                .collect();
+            assert_eq!(ledger_ids, vec![1, 2, 4, 5, 6]);
+            let ledger_only = conn
+                .query_sync(
+                    "SELECT released_ts FROM file_reservation_releases WHERE reservation_id = 2",
+                    &[],
+                )
+                .expect("select ledger-only release");
+            assert_eq!(
+                ledger_only
+                    .first()
+                    .and_then(|row| row.get_named::<i64>("released_ts").ok()),
+                Some(earlier),
+                "the ledger-only release keeps its own timestamp"
+            );
+            let base_2 = conn
+                .query_sync(
+                    "SELECT released_ts IS NULL AS unset FROM file_reservations WHERE id = 2",
+                    &[],
+                )
+                .expect("select ledger-only base row");
+            assert_eq!(
+                base_2
+                    .first()
+                    .and_then(|row| row.get_named::<i64>("unset").ok()),
+                Some(1),
+                "a skipped id's base row is not written"
+            );
         });
     }
 
@@ -47853,6 +48145,88 @@ mod tests {
         );
     }
 
+    /// A send that arrives during another write of this process starts when
+    /// that write commits. It used to be refused at once and then sleep for up
+    /// to 3 s between further attempts (br-kp1in.13).
+    #[test]
+    fn message_begin_waits_its_turn_behind_a_queued_writer() {
+        use std::time::{Duration, Instant};
+
+        let (cx, pool, _dir) = setup_test_pool("message-writer-turn.db");
+        let runtime = || {
+            asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap()
+        };
+        let writer_runtime = runtime();
+        // The first checkout creates the mailbox tables.
+        drop(
+            writer_runtime
+                .block_on(acquire_conn(&cx, &pool))
+                .into_result()
+                .unwrap(),
+        );
+        let queue = crate::turn_queue::sqlite_writer(pool.sqlite_path()).unwrap();
+        let first = crate::guard_db_conn(
+            crate::DbConn::open_file(pool.sqlite_path()).unwrap(),
+            "queued writer fixture",
+        );
+        let second = crate::DbConn::open_file(pool.sqlite_path()).unwrap();
+        let writer = TrackedConnection::new(&first, pool.message_id_allocator());
+        writer_runtime
+            .block_on(begin_immediate_tx(&cx, &writer))
+            .into_result()
+            .unwrap();
+        first
+            .execute_raw(
+                "INSERT INTO projects (slug, human_key, created_at) \
+                 VALUES ('writer-turn', '/tmp/writer-turn', 1)",
+            )
+            .unwrap();
+
+        let allocator = pool.message_id_allocator();
+        let started = Arc::clone(&queue);
+        let (begun, observed) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let send = TrackedConnection::new(&second, allocator);
+            let sender_cx = Cx::for_testing();
+            let outcome = runtime().block_on(begin_message_tx(&sender_cx, &send));
+            let turn_held = send.writer_turn().is_some();
+            // The committed write is visible: this is a later transaction.
+            let projects = second
+                .query_sync(
+                    "SELECT COUNT(*) FROM projects WHERE slug = 'writer-turn'",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap();
+            runtime().block_on(rollback_tx(&sender_cx, &send));
+            begun
+                .send((matches!(outcome, Outcome::Ok(())), turn_held, projects))
+                .unwrap();
+            drop(send);
+            second.close_sync().unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while started.waiters() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(started.waiters(), 1, "the send must join the line");
+        assert!(
+            observed.try_recv().is_err(),
+            "the first write is still open"
+        );
+        writer_runtime
+            .block_on(commit_tx(&cx, &writer))
+            .into_result()
+            .unwrap();
+        assert!(writer.writer_turn().is_none(), "COMMIT passes the turn on");
+        sender.join().unwrap();
+        assert_eq!(observed.recv().unwrap(), (true, true, 1));
+        assert_eq!(queue.waiters(), 0);
+    }
+
     #[test]
     fn message_begin_restores_custom_wait_before_writes_and_after_cancellation() {
         let (cx, pool, _dir) = setup_test_pool("message-begin-policy.db");
@@ -48468,15 +48842,27 @@ mod tests {
 
             let verify = crate::CanonicalDbConn::open_file(db_path.display().to_string())
                 .expect("independent C SQLite connection");
-            let count = verify
-                .query_sync("SELECT count(*) FROM projects", &[])
-                .expect("count projects")
-                .first()
-                .and_then(|row| row.get_as::<i64>(0).ok());
+            let mut stored: Vec<String> = verify
+                .query_sync("SELECT slug FROM projects", &[])
+                .expect("read projects")
+                .iter()
+                .map(|row| row.get_as(0).expect("project slug"))
+                .collect();
+            stored.sort_unstable();
+            let mut expected: Vec<String> = (0..writers * per_writer)
+                .map(|n| format!("storm-{writers}-{}-{}", n / per_writer, n % per_writer))
+                .collect();
+            expected.sort_unstable();
             assert_eq!(
-                count,
-                Some(i64::try_from(writers * per_writer).expect("row count fits")),
-                "{writers} autocommit writers must lose no rows"
+                stored, expected,
+                "{writers} autocommit writers must store each row exactly once"
+            );
+            assert!(
+                verify
+                    .query_sync("PRAGMA foreign_key_check", &[])
+                    .expect("foreign_key_check")
+                    .is_empty(),
+                "{writers} writers"
             );
             let integrity: Vec<String> = verify
                 .query_sync("PRAGMA integrity_check", &[])
@@ -54543,6 +54929,127 @@ mod tests {
                 read_agent_last_active_for_test(&cx, &pool, agent_id).await,
                 latest + 10_000_000_000
             );
+        });
+    }
+
+    /// br-x6ufn: the activity write comes before the tool's own work. With the
+    /// database locked by another process it used to wait 20 s of a 30 s request.
+    #[test]
+    fn touch_agent_gives_up_early_on_a_locked_database() {
+        let (cx, pool, dir) = setup_test_pool("touch_agent_locked.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/touch-agent-locked")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let agent = register_agent(
+                &cx,
+                &pool,
+                project.id.expect("project id"),
+                "BlueLake",
+                "codex-cli",
+                "gpt-5",
+                None,
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let agent_id = agent.id.expect("agent id");
+            let due = || {
+                agent_touch_throttle().remove(&(agent_touch_throttle_key(&pool), agent_id));
+            };
+            let holder = crate::CanonicalDbConn::open_file(
+                dir.path()
+                    .join("touch_agent_locked.db")
+                    .display()
+                    .to_string(),
+            )
+            .expect("second process's connection");
+            holder.execute_raw("BEGIN IMMEDIATE").expect("take the write lock");
+
+            due();
+            let started = std::time::Instant::now();
+            let refused = touch_agent(&cx, &pool, agent_id).await;
+            let waited = started.elapsed();
+            assert!(
+                matches!(&refused, Outcome::Err(error) if crate::error::is_lock_error(&error.to_string())),
+                "{refused:?}"
+            );
+            assert!(waited < std::time::Duration::from_secs(8), "{waited:?}");
+            let conn = acquire_conn(&cx, &pool).await.into_result().expect("checkout");
+            assert_eq!(
+                u64::try_from(message_busy_timeout(&conn)),
+                Ok(mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS)
+            );
+            drop(conn);
+
+            holder.execute_raw("ROLLBACK").expect("release the write lock");
+            due();
+            assert!(matches!(
+                touch_agent(&cx, &pool, agent_id).await,
+                Outcome::Ok(true)
+            ));
+        });
+    }
+
+    /// br-x6ufn: with the database locked by another process, COMMIT used to
+    /// wait twice its `busy_timeout`, so a request ended before its caller
+    /// could queue the work.
+    #[test]
+    fn a_refused_commit_waits_one_busy_timeout() {
+        let (cx, pool, dir) = setup_test_pool("refused_commit.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            ensure_project(&cx, &pool, "/tmp/refused-commit")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("checkout");
+            conn.execute_raw("PRAGMA busy_timeout = 2000;")
+                .expect("shorten the wait");
+            let holder = crate::CanonicalDbConn::open_file(
+                dir.path().join("refused_commit.db").display().to_string(),
+            )
+            .expect("second process's connection");
+            holder
+                .execute_raw("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+
+            conn.execute_raw("BEGIN CONCURRENT").expect("begin");
+            conn.execute_raw("UPDATE projects SET human_key = '/tmp/never-written'")
+                .expect("buffered write");
+            let started = std::time::Instant::now();
+            let refused = conn
+                .execute_raw("COMMIT")
+                .expect_err("the database is locked");
+            let waited = started.elapsed();
+            assert!(
+                crate::error::is_lock_error(&refused.to_string()),
+                "{refused}"
+            );
+            assert!(
+                (1_900..3_500).contains(&waited.as_millis()),
+                "one 2 s busy_timeout, not two: {waited:?}"
+            );
+            conn.execute_raw("ROLLBACK").expect("roll back");
+
+            holder
+                .execute_raw("ROLLBACK")
+                .expect("release the write lock");
+            let kept = conn
+                .query_sync("SELECT human_key FROM projects", &[])
+                .expect("read back");
+            assert_eq!(kept[0].get_as::<String>(0).unwrap(), "/tmp/refused-commit");
         });
     }
 

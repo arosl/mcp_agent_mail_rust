@@ -3225,9 +3225,9 @@ mod tests {
             .as_secs();
         let mut schedule = AutomaticBackupSchedule::default();
         let capture = WarnCapture::default();
-        let mut stopped_lines = Vec::new();
+        let (mut seen, mut finished, mut stopped) = (0, 0_usize, 0);
         tracing::subscriber::with_default(capture.clone(), || {
-            for hour in 0..3_u64 {
+            for hour in 0..48_u64 {
                 let now = start + Duration::from_secs(hour * 3600);
                 let requested = schedule.next_attempt(now).expect("this attempt is due");
                 backup_budget::with_admission(&primary, |admission| {
@@ -3252,19 +3252,29 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                stopped_lines.push(
-                    capture
-                        .0
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|line| line.contains("automatic backups have stopped"))
-                        .count(),
-                );
+                let lines = capture.0.lock().unwrap().clone();
+                // A slow disk can use up a pass's second before it has checked
+                // every image. Such a pass continues next time and has nothing
+                // to report yet.
+                let deferred = lines[seen..].iter().any(|line| {
+                    line.contains("before automatic publication")
+                        && line.contains("work_deferred=true")
+                });
+                seen = lines.len();
+                finished += usize::from(!deferred);
+                stopped = lines
+                    .iter()
+                    .filter(|line| line.contains("automatic backups have stopped"))
+                    .count();
+                // The first finished pass takes the repair export. Every one
+                // after it must say that backups have stopped.
+                assert_eq!(stopped, finished.saturating_sub(1), "{lines:?}");
+                if stopped == 2 {
+                    break;
+                }
             }
         });
-        // The repair export takes hour 0. Each hour after it says so again.
-        assert_eq!(stopped_lines, [0, 1, 2], "{:?}", capture.0.lock().unwrap());
+        assert_eq!(stopped, 2, "{:?}", capture.0.lock().unwrap());
     }
 
     #[cfg(unix)]
@@ -5844,7 +5854,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn commit_retention_messages(primary: &Path) {
-        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(primary.to_str().unwrap()).unwrap();
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(primary.to_str().unwrap()).unwrap();
         conn.execute_raw(
             "BEGIN;
              INSERT INTO projects (id, slug, human_key, created_at)
@@ -5873,20 +5884,39 @@ mod tests {
         // Restore only the published image, without the pool, WAL or sidecars.
         let restore = backup.with_file_name("restored.sqlite3");
         std::fs::copy(backup, &restore).unwrap();
-        let age = backup.metadata().unwrap().modified().unwrap().elapsed().unwrap();
+        let age = backup
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
         let digest = Sha256::digest(std::fs::read(&restore).unwrap());
-        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(restore.to_str().unwrap()).unwrap();
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(restore.to_str().unwrap()).unwrap();
         let integrity = conn.query_sync("PRAGMA integrity_check", &[]).unwrap();
         assert_eq!(integrity.len(), 1);
         assert_eq!(integrity[0].get_as::<String>(0).unwrap(), "ok");
-        assert!(conn.query_sync("PRAGMA foreign_key_check", &[]).unwrap().is_empty());
+        assert!(
+            conn.query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
         let messages = conn
             .query_sync("SELECT id, body_md FROM messages ORDER BY id", &[])
             .unwrap()
             .iter()
-            .map(|row| (row.get_as::<i64>(0).unwrap(), row.get_as::<String>(1).unwrap()))
+            .map(|row| {
+                (
+                    row.get_as::<i64>(0).unwrap(),
+                    row.get_as::<String>(1).unwrap(),
+                )
+            })
             .collect::<Vec<_>>();
-        assert_eq!(messages, [(17, "alpha".to_owned()), (83, "omega".to_owned())]);
+        assert_eq!(
+            messages,
+            [(17, "alpha".to_owned()), (83, "omega".to_owned())]
+        );
         let digest = lower_hex(&digest);
         eprintln!("gh425 restore sha256={digest} age={age:?} integrity=ok ids=[17,83]");
     }
@@ -6016,8 +6046,9 @@ for fd in fds:
             // Advance only the scheduler and journal clocks. Each pass still
             // has the production rotation deadline, real scans and real I/O.
             assert_eq!(schedule.retry_remaining(now), delay);
+            let just_before = now + delay.saturating_sub(Duration::from_secs(1));
             now += delay;
-            assert_eq!(schedule.next_attempt(now - Duration::from_secs(1)), None);
+            assert_eq!(schedule.next_attempt(just_before), None);
             assert_eq!(schedule.next_attempt(now), Some(BackupKind::Verified));
             let due = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6207,7 +6238,9 @@ for fd in fds:
             .unwrap();
             eprintln!(
                 "gh425 shared tasks=256 fds=550 pass={pass} wall={wall_now} budget={:?} published={} retry={:?}",
-                policy.rotation_budget, produced.get(), schedule.retry_remaining(now)
+                policy.rotation_budget,
+                produced.get(),
+                schedule.retry_remaining(now)
             );
             assert_eq!(schedule.consecutive_failures(), 0);
             if produced.get() == 1 {

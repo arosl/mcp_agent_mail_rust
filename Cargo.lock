@@ -2559,7 +2559,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-core"
 version = "0.4.14"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f#e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=d8dd2890d5f4227be77b67074e743691e628f849#d8dd2890d5f4227be77b67074e743691e628f849"
 dependencies = [
  "asupersync",
  "blake3",
@@ -2824,8 +2824,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-vfs"
 version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c590b4454f2962de6b381837b429c356a23bba21b57fdb63b831ff78eec4d75b"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=b3f0e53fe8af5d8d84f79d41f4c140159d013d49#b3f0e53fe8af5d8d84f79d41f4c140159d013d49"
 dependencies = [
  "advisory-lock",
  "asupersync",

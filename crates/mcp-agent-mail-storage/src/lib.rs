@@ -24,7 +24,7 @@ use std::path::{Component, Path, PathBuf};
 // `Stdio` is referenced fully-qualified in the two remaining sites
 // (lines ~1290); removed the bare `use` after bead C5 deleted the
 // read-tree shell-out.
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8336,7 +8336,8 @@ fn coalescer_pool_worker(
     // Reduce idle wakeups while keeping periodic safety probes in case a
     // notification is lost under extreme contention.
     let idle_wait = flush_interval.max(Duration::from_secs(1));
-    let mut next_recovery_attempt = None;
+    // The last recovery publication that left something to retry.
+    let mut unfinished_recovery: Option<Instant> = None;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
@@ -8376,9 +8377,12 @@ fn coalescer_pool_worker(
         // A busy receipt writer must not consume the global archive fence or
         // turn an ordinary commit backlog into a tight recovery retry loop.
         // An idle worker also revisits retained debt on its timed wake above.
-        if next_recovery_attempt.is_none_or(|due| Instant::now() >= due) {
-            let busy = publish_pending_recovery_state();
-            next_recovery_attempt = busy.then(|| Instant::now() + Duration::from_millis(100));
+        let retry_delay = recovery_retry_delay(
+            RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed),
+            active_flushes.load(Ordering::Acquire) > 0,
+        );
+        if unfinished_recovery.is_none_or(|last| last.elapsed() >= retry_delay) {
+            unfinished_recovery = publish_pending_recovery_state().then(Instant::now);
         }
 
         // Phase 2: Pick a repo via LRS (least-recently-serviced) scheduling
@@ -10490,6 +10494,18 @@ fn wait_for_commit_flush(
 
 static RECOVERY_ARCHIVE_PUBLISHER: Mutex<()> = Mutex::new(());
 
+/// Recovery publications that failed since the last one that succeeded. A
+/// lock held by someone else is not a failure.
+static RECOVERY_PUBLICATION_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// How long a worker leaves unpublished recovery state alone. A busy lock
+/// clears by itself. A failure usually does not: it would repeat, and be
+/// logged, for as long as the server runs. A flush waits for an attempt.
+fn recovery_retry_delay(failures: u32, flushing: bool) -> Duration {
+    let doublings = if flushing { 0 } else { failures.min(8) };
+    Duration::from_millis(100 << doublings)
+}
+
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
@@ -10572,11 +10588,19 @@ fn publish_pending_recovery_state() -> bool {
         // rewrite is complete, so a flush cannot outrun publication teardown.
         drop(mutation);
         match result {
-            Ok(Some(())) => claim.complete(),
+            Ok(Some(())) => {
+                RECOVERY_PUBLICATION_FAILURES.store(0, Ordering::Relaxed);
+                claim.complete();
+            }
             Ok(None) => busy = true,
             Err(error) => {
                 busy = true;
-                tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
+                let failures = RECOVERY_PUBLICATION_FAILURES
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                if failures.is_power_of_two() {
+                    tracing::warn!(root = %root.display(), %error, failures, "recovery state Git publication deferred");
+                }
             }
         }
     }
@@ -11413,30 +11437,67 @@ fn commit_paths_lockfree(
             // with a tree containing only this batch's files.
             .map(|parent| parent.tree())
             .transpose()?;
-        if let Some(tree) = &base_tree {
-            for (path, blob) in &updates {
-                let needs_index = match tree.get_path(Path::new(path)) {
-                    // core.filemode=false (including Windows) can require
-                    // retaining a tracked executable mode despite a plain
-                    // worktree file. The index already implements that rule.
-                    Ok(entry) => blob.is_some() && entry.filemode() != 0o100_644,
-                    // Recursing a missing deletion through an existing parent
-                    // blob would replace that parent with an empty tree.
-                    Err(error) if error.code() == git2::ErrorCode::NotFound => blob.is_none(),
-                    Err(error) => return Err(error.into()),
-                };
-                if needs_index {
-                    return Err(git2::Error::from_str(
-                        "archive path requires index-based publication",
-                    )
-                    .into());
-                }
-            }
+        if let Some(tree) = &base_tree
+            && updates_need_index(repo, tree, &updates)?
+        {
+            return Err(
+                git2::Error::from_str("archive path requires index-based publication").into(),
+            );
         }
         build_tree_with_updates(repo, base_tree.as_ref(), &updates).map(Some)
     })?;
 
     Ok(())
+}
+
+/// Whether any of `updates` is beyond the plain tree builder.
+///
+/// Opens each folder once. libgit2 does not cache trees over 4 KiB, so asking
+/// `base` for every path read the whole folder every time: 1.7 s for 659 of
+/// 4,331 recovery files, while inbox reads waited for the lock (br-kp1in.13).
+fn updates_need_index(
+    repo: &Repository,
+    base: &git2::Tree<'_>,
+    updates: &[(String, Option<git2::Oid>)],
+) -> Result<bool> {
+    let open_folder = |folder: &str| -> Result<Option<git2::Tree<'_>>> {
+        if folder.is_empty() {
+            return Ok(Some(repo.find_tree(base.id())?));
+        }
+        match base.get_path(Path::new(folder)) {
+            Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                Ok(Some(repo.find_tree(entry.id())?))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let mut folders = HashMap::new();
+    for (path, blob) in updates {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let tree = match folders.entry(folder) {
+            std::collections::hash_map::Entry::Occupied(opened) => opened.into_mut(),
+            std::collections::hash_map::Entry::Vacant(folder_slot) => {
+                folder_slot.insert(open_folder(folder)?)
+            }
+        };
+        let entry = tree.as_ref().and_then(|tree| tree.get_name(name));
+        let needs_index = match entry {
+            // core.filemode=false (including Windows) can require retaining a
+            // tracked executable mode despite a plain worktree file. The index
+            // already implements that rule.
+            Some(entry) => blob.is_some() && entry.filemode() != 0o100_644,
+            // Recursing a missing deletion through an existing parent blob
+            // would replace that parent with an empty tree.
+            None => blob.is_none(),
+        };
+        if needs_index {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Recursively build a git tree with updates applied to the base tree.
@@ -44960,6 +45021,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_plain_files_and_known_deletions_skip_the_index() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let blob = repo.blob(b"content").unwrap();
+        let folder = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("plain", blob, 0o100_644).unwrap();
+            entries.insert("script", blob, 0o100_755).unwrap();
+            entries.insert("link", blob, 0o120_000).unwrap();
+            entries.write().unwrap()
+        };
+        let base = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("top", blob, 0o100_644).unwrap();
+            entries.insert("folder", folder, 0o040_000).unwrap();
+            repo.find_tree(entries.write().unwrap()).unwrap()
+        };
+
+        let write = Some(blob);
+        for (path, update, expected) in [
+            ("top", write, false),
+            ("top", None, false),
+            ("new", write, false),
+            ("missing", None, true),
+            ("folder", write, true),
+            ("folder/plain", write, false),
+            ("folder/plain", None, false),
+            ("folder/new", write, false),
+            ("folder/missing", None, true),
+            ("folder/script", write, true),
+            ("folder/script", None, false),
+            ("folder/link", write, true),
+            ("elsewhere/new", write, false),
+            ("elsewhere/missing", None, true),
+            // The parent is a file, not a folder.
+            ("top/below", write, false),
+            ("top/below", None, true),
+        ] {
+            // The plain update comes first, so an answer for one path of a
+            // folder must not stand for the others.
+            let updates = [
+                ("folder/plain".to_owned(), write),
+                (path.to_owned(), update),
+            ];
+            assert_eq!(
+                updates_need_index(&repo, &base, &updates).unwrap(),
+                expected,
+                "{path} {update:?}"
+            );
+        }
+    }
+
     /// The tree the shared `.git/index` currently describes.
     fn shared_index_tree(repo: &Repository) -> git2::Oid {
         let mut index =
@@ -47679,6 +47793,63 @@ mod tests {
         ));
         assert!(head_tree_contains(&repo, Path::new(ordinary)));
         drop(coalescer);
+    }
+
+    #[test]
+    fn failed_recovery_publication_is_retried_less_often_and_then_completes() {
+        if !isolated_coalescer_regression(
+            "tests::failed_recovery_publication_is_retried_less_often_and_then_completes",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "unfinished").unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        // A receipt without its message stops the first checkpoint after it has
+        // recorded that it owes Git a baseline, so there is nothing to commit.
+        conn.execute_raw(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO projects(id,slug,human_key,created_at) VALUES (7,'unfinished','/work/unfinished',1); \
+             INSERT INTO agents(id,project_id,name,program,model,task_description,inception_ts,last_active_ts) \
+                 VALUES (17,7,'BlueLake','test','test','',1,1); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts) VALUES (41,17,'to',5);",
+        )
+        .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap_err();
+
+        let attempts = 5;
+        for failures in 1..=attempts {
+            assert!(publish_pending_recovery_state());
+            assert_eq!(
+                RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed),
+                failures
+            );
+        }
+        let pause = |failures| recovery_retry_delay(failures, false);
+        assert_eq!(pause(0), Duration::from_millis(100));
+        assert_eq!(pause(attempts), Duration::from_millis(3_200));
+        assert_eq!(pause(u32::MAX), Duration::from_millis(25_600));
+        assert_eq!(
+            recovery_retry_delay(u32::MAX, true),
+            Duration::from_millis(100),
+            "a flush must not sit out the pause"
+        );
+
+        conn.execute_raw("DELETE FROM message_recipients WHERE message_id = 41")
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        assert!(!publish_pending_recovery_state());
+        assert_eq!(RECOVERY_PUBLICATION_FAILURES.load(Ordering::Relaxed), 0);
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        assert!(head_tree_contains(
+            &repo,
+            Path::new("recovery-state/active.json")
+        ));
     }
 
     #[test]

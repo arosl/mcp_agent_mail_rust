@@ -8,6 +8,7 @@
 
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
+use crate::turn_queue::{Place, SharedLine, SharedLines, SharedTurn, Turn};
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -33,9 +34,25 @@ const MAX_GIT_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 const READ_REVISION_VERSION: u32 = 2;
 const BATCH_ROWS: usize = 256;
+/// Most message IDs in one receipt lookup. The native engine's cost for an
+/// `IN` list grows with its square: 32 keys took 1.2 ms and 500 took 168 ms.
+const RECEIPT_LOOKUP_IDS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_READ_REVISION_BYTES: u64 = 4096;
-pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most records published together, and so named by one write-ahead marker.
+const MAX_RECORD_BATCH: usize = 32;
+/// Room for a marker that names [`MAX_RECORD_BATCH`] records.
+const MAX_READ_REVISION_BYTES: u64 = 16 * 1024;
+/// Longest a publisher waits for the recovery-state lock, its turn included.
+///
+/// Giving up is not cheap: the caller reports an error or queues a retry, and
+/// that joins the back of the same line. With 2 s here, 59 of 1,037 inbox reads
+/// failed under 60 agents (br-kp1in.13). A send may wait here twice while it
+/// introduces two agents, and that has to fit the 30 s dispatch deadline.
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// A hold this long uses up much of every waiter's [`LOCK_TIMEOUT`].
+const LONG_LOCK_HOLD: Duration = Duration::from_secs(1);
+/// Most acknowledgements published in one hold of the lock.
+const MAX_SHARED_RECEIPTS: usize = 32;
 const ERROR_PREFIX: &str = "archive recovery state ";
 const MAX_PENDING_STATE_RECORDS: usize = 32;
 const FOREGROUND_RECEIPT_PAGE_RECORDS: usize = 1_000;
@@ -509,10 +526,11 @@ struct ReadRevision {
     /// During a generation switch this may still belong to the prior manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory: Option<IncrementalInventory>,
-    /// A single write-ahead transition: on interruption the file must match its
-    /// exact before or after checksum before any later writer may complete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_record: Option<PendingRecord>,
+    /// The write-ahead transitions of one batch: on interruption each named
+    /// file must match its exact before or after checksum before any later
+    /// writer may complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_records: Vec<PendingRecord>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -586,17 +604,49 @@ pub fn ensure_generation(conn: &impl SyncQuery) -> DbResult<String> {
 struct LockedState {
     directory: JournalDirectory,
     lock: File,
+    /// Declared after `lock`, so the next in line finds the lock released.
+    turn: Option<Turn>,
+    since: Instant,
+    holder: &'static std::panic::Location<'static>,
+}
+
+impl Drop for LockedState {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held >= LONG_LOCK_HOLD {
+            tracing::warn!(
+                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                holder = %self.holder,
+                queued = self.turn.is_some(),
+                "recovery-state lock was held for a long time; inbox reads and acknowledgements waited"
+            );
+        }
+    }
 }
 
 impl LockedState {
+    /// Take the lock in arrival order among this process's publishers.
+    #[track_caller]
     fn open(root: &Path, create: bool) -> DbResult<Self> {
-        Self::acquire(root, create, LOCK_TIMEOUT)?.ok_or_else(receipt_publication_busy)
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let turn =
+            crate::turn_queue::recovery_state(root)
+                .wait(Place::Back, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let mut state =
+            Self::acquire(root, create, remaining)?.ok_or_else(receipt_publication_busy)?;
+        state.turn = turn;
+        Ok(state)
     }
 
+    /// Take the lock without a turn: either the caller holds one already, or it
+    /// does not wait at all.
+    #[track_caller]
     fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
         Self::acquire_while(root, create, wait, &|| Ok(()))
     }
 
+    #[track_caller]
     fn acquire_while<E: From<DbError>>(
         root: &Path,
         create: bool,
@@ -629,7 +679,13 @@ impl LockedState {
         directory
             .validate_file(LOCK_FILE, &lock)
             .map_err(|error| state_error("lock binding", error))?;
-        Ok(Some(Self { directory, lock }))
+        Ok(Some(Self {
+            directory,
+            lock,
+            turn: None,
+            since: Instant::now(),
+            holder: std::panic::Location::caller(),
+        }))
     }
 
     fn validate(&self) -> DbResult<()> {
@@ -722,7 +778,7 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
         generation_directory(&revision.generation)?;
         generation_directory(&revision.revision)?;
         match revision.schema_version {
-            1 if revision.inventory.is_none() && revision.pending_record.is_none() => {}
+            1 if revision.inventory.is_none() && revision.pending_records.is_empty() => {}
             READ_REVISION_VERSION => {
                 let inventory = revision.inventory.as_ref().ok_or_else(|| {
                     state_error("read revision", "incremental inventory is missing")
@@ -734,10 +790,14 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
                         "empty incremental inventory has a nonempty checksum",
                     ));
                 }
-                if let Some(pending) = &revision.pending_record {
+                let mut names = BTreeSet::new();
+                let mut replaced = 0u64;
+                for pending in &revision.pending_records {
                     validate_incremental_name(&pending.name)?;
+                    replaced += u64::from(pending.before.is_some());
                     if pending.before.as_ref() == Some(&pending.after)
-                        || (pending.before.is_some() && inventory.count == 0)
+                        || replaced > inventory.count
+                        || !names.insert(&pending.name)
                     {
                         return Err(state_error(
                             "read revision",
@@ -747,7 +807,7 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
                 }
                 if revision.manifest.is_some()
                     && (inventory.generation != revision.generation
-                        || revision.pending_record.is_some())
+                        || !revision.pending_records.is_empty())
                 {
                     return Err(state_error(
                         "read revision",
@@ -898,7 +958,7 @@ fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<Pendin
             .map_err(|error| state_error("read revision token", error))?,
         manifest: None,
         inventory: Some(inventory),
-        pending_record: None,
+        pending_records: Vec::new(),
     };
     ensure_git_pending_journal(state)?;
     write_revision(state, &revision)?;
@@ -972,7 +1032,7 @@ fn finish_read_revision<T>(
             .inventory
             .as_ref()
             .is_none_or(|inventory| inventory.generation != generation)
-        || revision.pending_record.is_some()
+        || !revision.pending_records.is_empty()
     {
         return Err(state_error(
             "read revision",
@@ -1067,6 +1127,216 @@ fn receipt(row: &Row, shared: bool) -> DbResult<ReceiptRecord> {
             .get_named("ack_ts")
             .map_err(|e| state_error("receipt", e))?,
     })
+}
+
+/// One agent's committed receipts for `message_ids`, as [`receipt_select`]
+/// would return them. A receipt without its message, agent or project is left
+/// out, as it is by those joins.
+///
+/// Each table is read by its own key. The native engine scans the joined
+/// tables, so reading one receipt back took 37 ms at 8,000 messages, and this
+/// runs while the caller holds the recovery-state lock (br-kp1in.13).
+fn committed_receipts(
+    conn: &impl SyncQuery,
+    shared: bool,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> DbResult<Vec<ReceiptRecord>> {
+    let table = if shared {
+        "project_mailbox_receipts"
+    } else {
+        "message_recipients"
+    };
+    let ids = std::iter::repeat_n("?", message_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut params = vec![Value::BigInt(agent_id)];
+    params.extend(message_ids.iter().copied().map(Value::BigInt));
+    let receipts = query(
+        conn,
+        &format!(
+            "SELECT message_id, read_ts, ack_ts FROM {table} \
+             WHERE agent_id = ? AND message_id IN ({ids}) \
+             AND (read_ts IS NOT NULL OR ack_ts IS NOT NULL)"
+        ),
+        &params,
+    )?;
+    if receipts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let agents = query(
+        conn,
+        "SELECT name, project_id FROM agents WHERE id = ?",
+        &params[..1],
+    )?;
+    let Some(row) = agents.first() else {
+        return Ok(Vec::new());
+    };
+    let name: String = row
+        .get_named("name")
+        .map_err(|error| state_error("agent identity", error))?;
+    let agent_project: i64 = row
+        .get_named("project_id")
+        .map_err(|error| state_error("agent identity", error))?;
+    let messages = query(
+        conn,
+        &format!("SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({ids})"),
+        &params[1..],
+    )?;
+    let read = |error: sqlmodel_core::Error| state_error("receipt", error);
+    let mut sources = BTreeMap::new();
+    for row in &messages {
+        let id: i64 = row.get_named("id").map_err(read)?;
+        let project_id: i64 = row.get_named("project_id").map_err(read)?;
+        let created_ts: i64 = row.get_named("created_ts").map_err(read)?;
+        let subject: String = row.get_named("subject").map_err(read)?;
+        sources.insert(id, (project_id, created_ts, subject));
+    }
+    let project_ids = sources.values().map(|source| source.0);
+    let projects = projects_by_id(conn, project_ids.chain([agent_project]).collect())?;
+    let Some(agent_project) = projects.get(&agent_project) else {
+        return Ok(Vec::new());
+    };
+    let agent = AgentIdentity {
+        id: agent_id,
+        name,
+        project: agent_project.clone(),
+    };
+    let mut records = Vec::with_capacity(receipts.len());
+    for row in &receipts {
+        let message_id: i64 = row.get_named("message_id").map_err(read)?;
+        let Some((project_id, created_ts, subject)) = sources.get(&message_id) else {
+            continue;
+        };
+        let Some(message_project) = projects.get(project_id) else {
+            continue;
+        };
+        records.push(ReceiptRecord {
+            message_id,
+            message_project: message_project.clone(),
+            message_created_ts: *created_ts,
+            message_subject: subject.clone(),
+            agent: agent.clone(),
+            shared,
+            read_ts: row.get_named("read_ts").map_err(read)?,
+            ack_ts: row.get_named("ack_ts").map_err(read)?,
+        });
+    }
+    Ok(records)
+}
+
+/// Record the receipts that `agent_id` is about to get for `message_ids`: read
+/// at `read_ts`, not acknowledged. The caller owns the write transaction.
+///
+/// The receipt triggers would do this row by row, at about 6 ms each. They skip
+/// a receipt that is already recorded as it will be, so this only saves time:
+/// one left out here, such as for another project's message, is still recorded
+/// by its trigger.
+#[allow(clippy::result_large_err)]
+pub(crate) fn record_reads_ahead(
+    conn: &crate::DbConn,
+    shared: bool,
+    agent_id: i64,
+    read_ts: i64,
+    message_ids: &[i64],
+) -> Result<(), sqlmodel_core::Error> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let agents = conn.query_sync(
+        "SELECT name, project_id FROM agents WHERE id = ?",
+        &[Value::BigInt(agent_id)],
+    )?;
+    let Some(agent) = agents.first() else {
+        return Ok(());
+    };
+    let project_id: i64 = agent.get_named("project_id")?;
+    let projects = conn.query_sync(
+        "SELECT slug, human_key FROM projects WHERE id = ?",
+        &[Value::BigInt(project_id)],
+    )?;
+    let Some(project) = projects.first() else {
+        return Ok(());
+    };
+    let agent_name = Value::Text(agent.get_named("name")?);
+    let project = [
+        Value::BigInt(project_id),
+        Value::Text(project.get_named("slug")?),
+        Value::Text(project.get_named("human_key")?),
+    ];
+    for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
+        let marks = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let messages = conn.query_sync(
+            &format!(
+                "SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({marks})"
+            ),
+            &ids.iter().copied().map(Value::BigInt).collect::<Vec<_>>(),
+        )?;
+        let mut rows = Vec::with_capacity(messages.len());
+        let mut params = Vec::with_capacity(messages.len() * 13);
+        for message in &messages {
+            if message.get_named::<i64>("project_id")? != project_id {
+                continue;
+            }
+            rows.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            params.extend([
+                Value::BigInt(message.get_named("id")?),
+                Value::BigInt(agent_id),
+                Value::BigInt(i64::from(shared)),
+                Value::BigInt(read_ts),
+                Value::BigInt(message.get_named("created_ts")?),
+                Value::Text(message.get_named("subject")?),
+            ]);
+            params.extend(project.iter().cloned());
+            params.push(agent_name.clone());
+            params.extend(project.iter().cloned());
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let recorded = conn.execute_sync(
+            &format!(
+                "INSERT INTO recovery_receipt_outbox \
+                 (message_id, agent_id, shared, read_ts, message_created_ts, message_subject, \
+                  message_project_id, message_project_slug, message_project_human_key, \
+                  agent_name, project_id, project_slug, project_human_key) \
+                 VALUES {} ON CONFLICT DO NOTHING",
+                rows.join(", ")
+            ),
+            &params,
+        );
+        if let Err(error) = recorded {
+            // A mailbox that still awaits migration has no triggers either.
+            if crate::project_mailbox::missing_table_name(&error.to_string())
+                == Some("recovery_receipt_outbox")
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn projects_by_id(
+    conn: &impl SyncQuery,
+    ids: BTreeSet<i64>,
+) -> DbResult<BTreeMap<i64, ProjectIdentity>> {
+    let mut projects = BTreeMap::new();
+    for id in ids {
+        let rows = query(
+            conn,
+            "SELECT id AS project_id, slug AS project_slug, human_key AS project_human_key \
+             FROM projects WHERE id = ?",
+            &[Value::BigInt(id)],
+        )?;
+        if let Some(row) = rows.first() {
+            projects.insert(id, project(row, "")?);
+        }
+    }
+    Ok(projects)
 }
 
 const CONTACT_SELECT: &str = "SELECT l.id, l.status, l.reason, l.created_ts, l.updated_ts, l.expires_ts, \
@@ -1560,8 +1830,8 @@ fn verify_incremental_inventory(
 }
 
 /// Preserve the last expected set when resuming an interrupted writer. Only its
-/// last write-ahead record can be in either state; all other keys must still
-/// match the previous seal. Reconciliation must never bless a partial copy.
+/// last write-ahead records can each be in either state; all other keys must
+/// still match the previous seal. Reconciliation must never bless a partial copy.
 fn publication_inventory(
     state: &LockedState,
     active: Option<&Manifest>,
@@ -1570,7 +1840,7 @@ fn publication_inventory(
 ) -> DbResult<IncrementalInventory> {
     let Some(active) = active else {
         if previous.is_some_and(|revision| {
-            revision.pending_record.is_some()
+            !revision.pending_records.is_empty()
                 || revision
                     .inventory
                     .as_ref()
@@ -1597,7 +1867,7 @@ fn publication_inventory(
         // A switch can publish its new baseline before the pending revision is
         // advanced. No incremental write is admitted until that advancement.
         if previous.manifest.is_some()
-            || previous.pending_record.is_some()
+            || !previous.pending_records.is_empty()
             || previous.generation != active.generation
         {
             return Err(state_error(
@@ -1609,7 +1879,7 @@ fn publication_inventory(
         verify_incremental_inventory(&directory, &inventory)?;
         return Ok(inventory);
     }
-    if let Some(pending) = &previous.pending_record {
+    for pending in &previous.pending_records {
         let current = read_incremental_record(&directory, &pending.name, &inventory.generation)?
             .map(|(_, digest)| digest);
         if current.as_ref() == Some(&pending.after) {
@@ -1689,24 +1959,33 @@ fn git_artifact_parts(path: &str) -> DbResult<(&str, Option<&str>)> {
     Ok((name, Some(generation)))
 }
 
-/// The path debt must reach durable storage before its artifact can change.
+fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
+    append_git_pending_paths(state, &[path.to_string()])
+}
+
+/// The path debt must reach durable storage before its artifacts can change.
 /// A later publisher in any process can then include every changed key with
 /// the current completed revision, even if the producer exits before enqueue.
-fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
-    git_artifact_parts(path)?;
+fn append_git_pending_paths(state: &LockedState, paths: &[String]) -> DbResult<()> {
     ensure_git_pending_journal(state)?;
-    let mut bytes = serde_json::to_vec(&GitPendingEntry {
-        schema_version: SCHEMA_VERSION,
-        path: Some(path.to_string()),
-    })
-    .map_err(|error| state_error("Git pending encode", error))?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_GIT_PENDING_RECORD_BYTES {
-        return Err(state_error(
-            "Git pending append",
-            "path exceeds bounded record size",
-        ));
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        git_artifact_parts(path)?;
+        let mut line = serde_json::to_vec(&GitPendingEntry {
+            schema_version: SCHEMA_VERSION,
+            path: Some(path.clone()),
+        })
+        .map_err(|error| state_error("Git pending encode", error))?;
+        line.push(b'\n');
+        if line.len() as u64 > MAX_GIT_PENDING_RECORD_BYTES {
+            return Err(state_error(
+                "Git pending append",
+                "path exceeds bounded record size",
+            ));
+        }
+        lines.push(line);
     }
+    let added = lines.iter().map(|line| line.len() as u64).sum::<u64>();
     let mut file = state
         .directory
         .open_file(GIT_PENDING_FILE, JournalFileMode::Append)
@@ -1715,7 +1994,7 @@ fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
         .metadata()
         .map_err(|error| state_error("Git pending metadata", error))?
         .len();
-    if length > MAX_GIT_PENDING_BYTES.saturating_sub(bytes.len() as u64) {
+    if length > MAX_GIT_PENDING_BYTES.saturating_sub(added) {
         return Err(state_error(
             "Git pending append",
             "publication debt exceeds bounded size",
@@ -1734,7 +2013,11 @@ fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
             ));
         }
     }
-    file.write_all(&bytes)
+    // One write per line: a process killed between two of them leaves whole
+    // lines, and a torn last line would refuse every later publication.
+    lines
+        .iter()
+        .try_for_each(|line| file.write_all(line))
         .and_then(|()| file.sync_all())
         .map_err(|error| state_error("Git pending append", error))?;
     state
@@ -1907,86 +2190,182 @@ fn collect_git_generation_inventory(
     Ok(())
 }
 
+/// Changed records waiting to be published together.
+///
+/// Publishing a record on its own costs about nine syncs under the recovery
+/// lock, all but one for the path journal, the marker and the directories.
+/// The records of a batch share those (br-kp1in.13).
+struct RecordBatch<'a> {
+    state: &'a LockedState,
+    root: &'a Path,
+    directory: &'a JournalDirectory,
+    generation: &'a str,
+    revision: &'a mut ReadRevision,
+    pending: Vec<PendingRecord>,
+    /// The new contents of each pending record, in the same order.
+    contents: Vec<Vec<u8>>,
+    bytes: u64,
+    wrote: bool,
+}
+
+impl RecordBatch<'_> {
+    /// Add `record` unless the archive already holds it.
+    fn push(&mut self, mut record: RecoveryRecord) -> DbResult<()> {
+        let name = record_name(&record)?;
+        if self.pending.iter().any(|pending| pending.name == name) {
+            // This record replaces one of the batch, so that one goes first.
+            self.publish()?;
+        }
+        let previous = read_incremental_record(self.directory, &name, self.generation)?;
+        if let Some((previous, _)) = &previous {
+            if let (
+                RecoveryRecord::ThreadAssignment(current),
+                RecoveryRecord::ThreadAssignment(old),
+            ) = (&record, &previous.record)
+                && (current.revision < old.revision
+                    || (current.revision == old.revision && current != old))
+            {
+                return Err(state_error(
+                    "thread assignment publication",
+                    "database assignment is older than or conflicts with the archived revision",
+                ));
+            }
+            if let (RecoveryRecord::Receipt(current), RecoveryRecord::Receipt(old)) =
+                (&mut record, &previous.record)
+            {
+                current.read_ts = current.read_ts.into_iter().chain(old.read_ts).min();
+                current.ack_ts = current.ack_ts.into_iter().chain(old.ack_ts).min();
+            }
+            if record == previous.record {
+                return Ok(());
+            }
+        }
+        let bytes = encode_record(self.generation, record)?;
+        let length = bytes.len() as u64;
+        if self.pending.len() == MAX_RECORD_BATCH
+            || self.bytes.saturating_add(length) > MAX_RECORD_BYTES
+        {
+            self.publish()?;
+        }
+        self.pending.push(PendingRecord {
+            after: incremental_digest(&name, &bytes),
+            before: previous.map(|(_, digest)| digest),
+            name,
+        });
+        self.contents.push(bytes);
+        self.bytes += length;
+        Ok(())
+    }
+
+    fn publish(&mut self) -> DbResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let contents = std::mem::take(&mut self.contents);
+        self.bytes = 0;
+        let mut inventory =
+            self.revision.inventory.clone().ok_or_else(|| {
+                state_error("record publication", "incremental inventory is missing")
+            })?;
+        if inventory.generation != self.generation
+            || self.revision.manifest.is_some()
+            || !self.revision.pending_records.is_empty()
+        {
+            return Err(state_error(
+                "record publication",
+                "records do not belong to an admitted pending publication",
+            ));
+        }
+        for record in &pending {
+            inventory.replace(record.before.as_ref(), &record.after)?;
+        }
+        let generation = generation_directory(self.generation)?;
+        let paths = pending
+            .iter()
+            .map(|record| format!("{DIRECTORY}/{generation}/{}", record.name))
+            .collect::<Vec<_>>();
+        append_git_pending_paths(self.state, &paths)?;
+        // Preserve the old seal plus the exact before/after transition of each
+        // record before replacing any file. A crash can leave either version
+        // of each, but never permits silently recomputing a seal from whatever
+        // subset happened to survive.
+        self.revision.pending_records = pending;
+        write_revision(self.state, self.revision)?;
+        #[cfg(test)]
+        {
+            let hook = AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let entries = self
+            .revision
+            .pending_records
+            .iter()
+            .zip(&contents)
+            .map(|(record, bytes)| (record.name.as_str(), bytes.as_slice()))
+            .collect::<Vec<_>>();
+        self.directory
+            .atomic_write_all(&entries)
+            .map_err(|error| state_error("record publication", error))?;
+        #[cfg(test)]
+        {
+            let hook = AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.revision.inventory = Some(inventory);
+        self.revision.pending_records.clear();
+        note_pending_archive_paths(self.root, paths);
+        self.wrote = true;
+        Ok(())
+    }
+}
+
+/// Publish every record that `fill` pushes, and tell whether any changed.
+///
+/// If `fill` fails, the records it had pushed are still published: they are
+/// committed state, and the error leaves the revision unsealed either way.
+fn with_record_batch<T>(
+    state: &LockedState,
+    root: &Path,
+    directory: &JournalDirectory,
+    generation: &str,
+    revision: &mut ReadRevision,
+    fill: impl FnOnce(&mut RecordBatch<'_>) -> DbResult<T>,
+) -> DbResult<(T, bool)> {
+    let mut batch = RecordBatch {
+        state,
+        root,
+        directory,
+        generation,
+        revision,
+        pending: Vec::new(),
+        contents: Vec::new(),
+        bytes: 0,
+        wrote: false,
+    };
+    let filled = fill(&mut batch);
+    let published = batch.publish();
+    let value = filled?;
+    published?;
+    Ok((value, batch.wrote))
+}
+
 fn write_record(
     state: &LockedState,
     root: &Path,
     directory: &JournalDirectory,
     generation: &str,
     revision: &mut ReadRevision,
-    mut record: RecoveryRecord,
+    record: RecoveryRecord,
 ) -> DbResult<bool> {
-    let name = record_name(&record)?;
-    let previous = read_incremental_record(directory, &name, generation)?;
-    if let Some((previous, _)) = &previous {
-        if let (RecoveryRecord::ThreadAssignment(current), RecoveryRecord::ThreadAssignment(old)) =
-            (&record, &previous.record)
-            && (current.revision < old.revision
-                || (current.revision == old.revision && current != old))
-        {
-            return Err(state_error(
-                "thread assignment publication",
-                "database assignment is older than or conflicts with the archived revision",
-            ));
-        }
-        if let (RecoveryRecord::Receipt(current), RecoveryRecord::Receipt(old)) =
-            (&mut record, &previous.record)
-        {
-            current.read_ts = current.read_ts.into_iter().chain(old.read_ts).min();
-            current.ack_ts = current.ack_ts.into_iter().chain(old.ack_ts).min();
-        }
-        if record == previous.record {
-            return Ok(false);
-        }
-    }
-    let bytes = encode_record(generation, record)?;
-    let before = previous.as_ref().map(|(_, digest)| *digest);
-    let after = incremental_digest(&name, &bytes);
-    let mut inventory = revision
-        .inventory
-        .clone()
-        .ok_or_else(|| state_error("record publication", "incremental inventory is missing"))?;
-    if inventory.generation != generation
-        || revision.manifest.is_some()
-        || revision.pending_record.is_some()
-    {
-        return Err(state_error(
-            "record publication",
-            "record does not belong to an admitted pending publication",
-        ));
-    }
-    inventory.replace(before.as_ref(), &after)?;
-    let relative = format!("{DIRECTORY}/{}/{name}", generation_directory(generation)?);
-    append_git_pending_path(state, &relative)?;
-    // Preserve the old seal plus one exact before/after transition before
-    // replacing the file. A crash can leave either version, but never permits
-    // silently recomputing a seal from whatever subset happened to survive.
-    revision.pending_record = Some(PendingRecord {
-        name: name.clone(),
-        before,
-        after,
-    });
-    write_revision(state, revision)?;
-    #[cfg(test)]
-    {
-        let hook = AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-    directory
-        .atomic_write(&name, |file| file.write_all(&bytes))
-        .map_err(|error| state_error("record publication", error))?;
-    #[cfg(test)]
-    {
-        let hook = AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-    revision.inventory = Some(inventory);
-    revision.pending_record = None;
-    note_pending_archive_paths(root, [relative]);
-    Ok(true)
+    with_record_batch(state, root, directory, generation, revision, |batch| {
+        batch.push(record)
+    })
+    .map(|((), wrote)| wrote)
 }
 
 struct BaselineWriter<'a> {
@@ -2215,27 +2594,20 @@ fn verify_checkpoint_counts(conn: &impl SyncQuery, manifest: &Manifest) -> DbRes
     )
 }
 
-/// Source counts each checkpoint stream must match.
+/// Source rows each checkpoint stream must account for.
 ///
-/// Two kinds of orphan are left out, because no checkpoint can restore them
-/// (every restore names both identities) and the product deliberately keeps
-/// them: read or acknowledged receipts whose agent row is gone (message history
-/// since v24) and product links whose product or project is gone (shown as
-/// placeholders by `am products status`). [`recovery_orphan_rows`] lists them
-/// for `am doctor`. Any other row a stream cannot represent still refuses
-/// publication. Joins, not correlated `EXISTS`: `FrankenSQLite` runs those row
-/// by row (see `ACTIVE_RESERVATION_PREDICATE`).
+/// [`verify_recovery_counts`] accepts a stream that is short by exactly the
+/// orphans of [`recovery_orphan_lanes`], and looks for those only when a count
+/// differs: the joins that find them cost far more than these counts.
 const RECOVERY_SOURCE_COUNTS_SQL: &str = "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
      (SELECT COUNT(*) FROM agents) AS agents, \
-     (SELECT COUNT(*) FROM message_recipients r JOIN agents a ON a.id = r.agent_id \
-        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
-       + (SELECT COUNT(*) FROM project_mailbox_receipts r JOIN agents a ON a.id = r.agent_id \
-        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AS receipts, \
+     (SELECT COUNT(*) FROM message_recipients WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) \
+       + (SELECT COUNT(*) FROM project_mailbox_receipts \
+        WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) AS receipts, \
      (SELECT COUNT(*) FROM agent_links) AS contacts, \
      (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments, \
      (SELECT COUNT(*) FROM products) AS products, \
-     (SELECT COUNT(*) FROM product_project_links l JOIN products p ON p.id = l.product_id \
-        JOIN projects j ON j.id = l.project_id) AS product_links";
+     (SELECT COUNT(*) FROM product_project_links) AS product_links";
 
 /// A live row the recovery checkpoint leaves out, because an identity it
 /// names is gone.
@@ -2269,74 +2641,140 @@ impl RecoveryOrphans {
     }
 }
 
-/// Table, the tables its query reads, its two key columns, and a query
-/// yielding `k1`, `k2` and `missing` (without `ORDER BY`).
-type OrphanLane = (&'static str, [&'static str; 3], [&'static str; 2], String);
+/// One table's rows that no checkpoint can restore.
+struct OrphanLane {
+    /// The [`RECOVERY_SOURCE_COUNTS_SQL`] column that counts the table.
+    count: &'static str,
+    table: &'static str,
+    /// Every table `sql` reads.
+    reads: &'static [&'static str],
+    /// What `k1` and `k2` are called.
+    keys: [&'static str; 2],
+    /// Yields `k1`, `k2` and `missing`, without `ORDER BY`.
+    sql: String,
+}
 
-fn recovery_orphan_lanes() -> [OrphanLane; 3] {
-    let receipts = |table: &'static str| -> OrphanLane {
-        (
-            table,
-            [table, "agents", table],
-            ["message_id", "agent_id"],
-            format!(
-                "SELECT r.message_id AS k1, r.agent_id AS k2, 'agent' AS missing FROM {table} r \
-                 LEFT JOIN agents a ON a.id = r.agent_id \
-                 WHERE (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AND a.id IS NULL"
-            ),
-        )
+impl OrphanLane {
+    /// How many rows it finds; none when the database lacks a table it reads.
+    fn total(&self, conn: &impl SyncQuery) -> DbResult<u64> {
+        for table in self.reads {
+            let found = query(
+                conn,
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                &[Value::Text((*table).to_string())],
+            )?;
+            if found.is_empty() {
+                return Ok(0);
+            }
+        }
+        let total: i64 = query(
+            conn,
+            &format!("SELECT COUNT(*) AS n FROM ({})", self.sql),
+            &[],
+        )?
+        .first()
+        .ok_or_else(|| state_error("recovery orphans", "missing count row"))?
+        .get_named("n")
+        .map_err(|error| state_error("recovery orphans", error))?;
+        Ok(u64::try_from(total).unwrap_or_default())
+    }
+}
+
+/// The rows a checkpoint leaves out: each names an agent, project or product
+/// that is gone, and every restore needs both identities. The product keeps
+/// them as history, so they must not stop a mailbox from opening (GH#404,
+/// br-gihfx). [`recovery_orphan_rows`] lists them for `am doctor`.
+///
+/// Any other row a stream cannot represent still refuses publication, among
+/// them a receipt whose message is gone. Joins, not correlated `EXISTS`:
+/// `FrankenSQLite` runs those row by row (see `ACTIVE_RESERVATION_PREDICATE`).
+fn recovery_orphan_lanes() -> [OrphanLane; 5] {
+    let receipts = |table: &'static str, reads: &'static [&'static str]| OrphanLane {
+        count: "receipts",
+        table,
+        reads,
+        keys: ["message_id", "agent_id"],
+        sql: format!(
+            "SELECT r.message_id AS k1, r.agent_id AS k2, \
+             CASE WHEN a.id IS NULL THEN 'agent' WHEN ap.id IS NULL THEN 'agent project' \
+                  ELSE 'message project' END AS missing \
+             FROM {table} r LEFT JOIN agents a ON a.id = r.agent_id \
+             LEFT JOIN projects ap ON ap.id = a.project_id \
+             LEFT JOIN messages m ON m.id = r.message_id \
+             LEFT JOIN projects mp ON mp.id = m.project_id \
+             WHERE (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+               AND (a.id IS NULL OR ap.id IS NULL OR (m.id IS NOT NULL AND mp.id IS NULL))"
+        ),
     };
     [
-        receipts("message_recipients"),
-        receipts("project_mailbox_receipts"),
-        (
-            "product_project_links",
-            ["product_project_links", "products", "projects"],
-            ["product_id", "project_id"],
-            "SELECT l.product_id AS k1, l.project_id AS k2, \
+        OrphanLane {
+            count: "agents",
+            table: "agents",
+            reads: &["agents", "projects"],
+            keys: ["id", "project_id"],
+            sql: "SELECT a.id AS k1, a.project_id AS k2, 'project' AS missing \
+                  FROM agents a LEFT JOIN projects p ON p.id = a.project_id WHERE p.id IS NULL"
+                .to_string(),
+        },
+        receipts(
+            "message_recipients",
+            &["message_recipients", "agents", "messages", "projects"],
+        ),
+        receipts(
+            "project_mailbox_receipts",
+            &["project_mailbox_receipts", "agents", "messages", "projects"],
+        ),
+        OrphanLane {
+            count: "contacts",
+            table: "agent_links",
+            reads: &["agent_links", "agents", "projects"],
+            keys: ["a_agent_id", "b_agent_id"],
+            sql: "SELECT l.a_agent_id AS k1, l.b_agent_id AS k2, \
+                  rtrim(CASE WHEN a.id IS NULL THEN 'from agent, ' ELSE '' END \
+                     || CASE WHEN ap.id IS NULL THEN 'from project, ' ELSE '' END \
+                     || CASE WHEN b.id IS NULL THEN 'to agent, ' ELSE '' END \
+                     || CASE WHEN bp.id IS NULL THEN 'to project, ' ELSE '' END, ', ') AS missing \
+                  FROM agent_links l LEFT JOIN agents a ON a.id = l.a_agent_id \
+                  LEFT JOIN projects ap ON ap.id = l.a_project_id \
+                  LEFT JOIN agents b ON b.id = l.b_agent_id \
+                  LEFT JOIN projects bp ON bp.id = l.b_project_id \
+                  WHERE a.id IS NULL OR ap.id IS NULL OR b.id IS NULL OR bp.id IS NULL"
+                .to_string(),
+        },
+        OrphanLane {
+            count: "product_links",
+            table: "product_project_links",
+            reads: &["product_project_links", "products", "projects"],
+            keys: ["product_id", "project_id"],
+            sql: "SELECT l.product_id AS k1, l.project_id AS k2, \
              CASE WHEN p.id IS NULL AND j.id IS NULL THEN 'product, project' \
                   WHEN p.id IS NULL THEN 'product' ELSE 'project' END AS missing \
              FROM product_project_links l LEFT JOIN products p ON p.id = l.product_id \
              LEFT JOIN projects j ON j.id = l.project_id WHERE p.id IS NULL OR j.id IS NULL"
                 .to_string(),
-        ),
+        },
     ]
 }
 
-/// List the orphan rows the checkpoint source counts leave out.
+/// List the orphan rows a checkpoint leaves out.
 ///
 /// Returns up to `rows_per_table` exact rows per table plus each table's
-/// total (see `RECOVERY_SOURCE_COUNTS_SQL`). Read-only: nothing is changed or
-/// deleted. A table the database does not have contributes nothing.
+/// total. Read-only: nothing is changed or deleted. A table the database does
+/// not have contributes nothing.
 pub fn recovery_orphan_rows(
     conn: &impl SyncQuery,
     rows_per_table: usize,
 ) -> DbResult<RecoveryOrphans> {
     let mut report = RecoveryOrphans::default();
-    for (table, reads, keys, sql) in recovery_orphan_lanes() {
-        let mut present = true;
-        for name in reads {
-            present &= !query(
-                conn,
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                &[Value::Text(name.to_string())],
-            )?
-            .is_empty();
-        }
-        if !present {
-            continue;
-        }
-        let total: i64 = query(conn, &format!("SELECT COUNT(*) AS n FROM ({sql})"), &[])?
-            .first()
-            .ok_or_else(|| state_error("recovery orphans", "missing count row"))?
-            .get_named("n")
-            .map_err(|error| state_error("recovery orphans", error))?;
+    for lane in recovery_orphan_lanes() {
+        let total = lane.total(conn)?;
         if total == 0 {
             continue;
         }
-        report
-            .totals
-            .push((table, u64::try_from(total).unwrap_or_default()));
+        let OrphanLane {
+            table, keys, sql, ..
+        } = lane;
+        report.totals.push((table, total));
         let listed = query(
             conn,
             &format!("{sql} ORDER BY k1, k2 LIMIT {rows_per_table}"),
@@ -2368,7 +2806,17 @@ fn verify_recovery_counts(conn: &impl SyncQuery, written_counts: &[(&str, u64)])
         let actual: i64 = counts
             .get_named(column)
             .map_err(|error| state_error("baseline counts", error))?;
-        if u64::try_from(actual).ok() != Some(written) {
+        let actual = u64::try_from(actual).unwrap_or_default();
+        if actual == written {
+            continue;
+        }
+        let mut orphans = 0;
+        for lane in recovery_orphan_lanes() {
+            if lane.count == column {
+                orphans += lane.total(conn)?;
+            }
+        }
+        if written.checked_add(orphans) != Some(actual) {
             return Err(state_error(
                 "baseline counts",
                 format!(
@@ -2561,63 +3009,63 @@ fn reconcile_checkpoint_state(
 ) -> DbResult<()> {
     checkpoint_locked(state, conn, root, generation)?;
     let directory = state.generation(generation, false)?;
-    crate::sync::with_read_snapshot(conn, || {
-        // A failed publication can outlive the live rows that supplied it.
-        // Retention must not let an unrelated writer seal an older receipt or
-        // contact decision while its committed replacement remains in the
-        // outbox. Publish retained snapshots first, then let current live
-        // state win within this same source snapshot. Only the bounded outbox
-        // worker acknowledges versions; repairing a seal does not retire debt.
-        let pending = inspect_pending_state_source(conn)?;
-        if !incomplete_publication && !pending.has_pending {
-            // The newly activated baseline already captured every live row.
-            // Without retained debt, do not scan and duplicate that history
-            // into incremental files on ordinary initialization or upgrades.
-            return Ok(());
-        }
-        visit_pending_state(conn, &pending, |record| {
-            write_record(state, root, &directory, generation, revision, record).map(|_| ())
-        })?;
-        let mut receipts = 0u64;
-        visit_current_receipts(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            receipts += 1;
-            Ok(())
-        })?;
-        let mut contacts = 0u64;
-        visit_current_contacts(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            contacts += 1;
-            Ok(())
-        })?;
-        let mut thread_assignments = 0u64;
-        visit_current_thread_assignments(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            thread_assignments += 1;
-            Ok(())
-        })?;
-        let (mut products, mut product_links) = (0u64, 0u64);
-        visit_current_products(conn, &mut |record| {
-            match &record {
-                RecoveryRecord::Product(_) => products += 1,
-                RecoveryRecord::ProductLink(_) => product_links += 1,
-                _ => unreachable!("product visitor only emits products and links"),
+    with_record_batch(state, root, &directory, generation, revision, |batch| {
+        crate::sync::with_read_snapshot(conn, || {
+            // A failed publication can outlive the live rows that supplied it.
+            // Retention must not let an unrelated writer seal an older receipt or
+            // contact decision while its committed replacement remains in the
+            // outbox. Publish retained snapshots first, then let current live
+            // state win within this same source snapshot. Only the bounded outbox
+            // worker acknowledges versions; repairing a seal does not retire debt.
+            let pending = inspect_pending_state_source(conn)?;
+            if !incomplete_publication && !pending.has_pending {
+                // The newly activated baseline already captured every live row.
+                // Without retained debt, do not scan and duplicate that history
+                // into incremental files on ordinary initialization or upgrades.
+                return Ok(());
             }
-            write_record(state, root, &directory, generation, revision, record).map(|_| ())
-        })?;
-        // The baseline may predate new projects/agents. Check the two mutable
-        // state lanes against their raw table counts so missing identity joins
-        // cannot turn a partial refresh into completed publication authority.
-        verify_recovery_counts(
-            conn,
-            &[
-                ("receipts", receipts),
-                ("contacts", contacts),
-                ("thread_assignments", thread_assignments),
-                ("products", products),
-                ("product_links", product_links),
-            ],
-        )
+            visit_pending_state(conn, &pending, |record| batch.push(record))?;
+            let mut receipts = 0u64;
+            visit_current_receipts(conn, &mut |record| {
+                batch.push(record)?;
+                receipts += 1;
+                Ok(())
+            })?;
+            let mut contacts = 0u64;
+            visit_current_contacts(conn, &mut |record| {
+                batch.push(record)?;
+                contacts += 1;
+                Ok(())
+            })?;
+            let mut thread_assignments = 0u64;
+            visit_current_thread_assignments(conn, &mut |record| {
+                batch.push(record)?;
+                thread_assignments += 1;
+                Ok(())
+            })?;
+            let (mut products, mut product_links) = (0u64, 0u64);
+            visit_current_products(conn, &mut |record| {
+                match &record {
+                    RecoveryRecord::Product(_) => products += 1,
+                    RecoveryRecord::ProductLink(_) => product_links += 1,
+                    _ => unreachable!("product visitor only emits products and links"),
+                }
+                batch.push(record)
+            })?;
+            // The baseline may predate new projects/agents. Check the two mutable
+            // state lanes against their raw table counts so missing identity joins
+            // cannot turn a partial refresh into completed publication authority.
+            verify_recovery_counts(
+                conn,
+                &[
+                    ("receipts", receipts),
+                    ("contacts", contacts),
+                    ("thread_assignments", thread_assignments),
+                    ("products", products),
+                    ("product_links", product_links),
+                ],
+            )
+        })
     })
     .map_err(|error| state_error("incomplete publication reconciliation", error))?;
     state.validate()
@@ -2636,41 +3084,37 @@ fn upgrade_product_checkpoint(
     revision: &mut ReadRevision,
 ) -> DbResult<()> {
     let directory = state.generation(&manifest.generation, false)?;
-    crate::sync::with_read_snapshot(conn, || {
-        let pending = inspect_pending_state_source(conn)?;
-        if pending.tables[PendingStateKind::Product.index()] {
-            let mut after = 0;
-            while let Some(pending) = next_pending_state(conn, PendingStateKind::Product, after)? {
-                write_record(
-                    state,
-                    root,
-                    &directory,
-                    &manifest.generation,
-                    revision,
-                    pending.record?,
-                )?;
-                after = pending.version;
-            }
-        }
-        let (mut products, mut links) = (0u64, 0u64);
-        visit_current_products(conn, &mut |record| {
-            match &record {
-                RecoveryRecord::Product(_) => products += 1,
-                RecoveryRecord::ProductLink(_) => links += 1,
-                _ => unreachable!("product visitor only emits products and links"),
-            }
-            write_record(
-                state,
-                root,
-                &directory,
-                &manifest.generation,
-                revision,
-                record,
-            )
-            .map(|_| ())
-        })?;
-        verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
-    })?;
+    with_record_batch(
+        state,
+        root,
+        &directory,
+        &manifest.generation,
+        revision,
+        |batch| {
+            crate::sync::with_read_snapshot(conn, || {
+                let pending = inspect_pending_state_source(conn)?;
+                if pending.tables[PendingStateKind::Product.index()] {
+                    let mut after = 0;
+                    while let Some(pending) =
+                        next_pending_state(conn, PendingStateKind::Product, after)?
+                    {
+                        batch.push(pending.record?)?;
+                        after = pending.version;
+                    }
+                }
+                let (mut products, mut links) = (0u64, 0u64);
+                visit_current_products(conn, &mut |record| {
+                    match &record {
+                        RecoveryRecord::Product(_) => products += 1,
+                        RecoveryRecord::ProductLink(_) => links += 1,
+                        _ => unreachable!("product visitor only emits products and links"),
+                    }
+                    batch.push(record)
+                })?;
+                verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
+            })
+        },
+    )?;
     let mut upgraded = manifest.clone();
     upgraded.product_state_complete = true;
     let bytes = serde_json::to_vec(&upgraded)
@@ -2711,9 +3155,9 @@ pub fn ensure_checkpoint(conn: &impl SyncQuery, root: &Path) -> DbResult<Manifes
         // A process may stop after the SQL move commits but before the first
         // journal write. Startup republishes the small assignment ledger from
         // one current snapshot, including retained archive-only messages.
-        crate::sync::with_read_snapshot(conn, || {
-            visit_current_thread_assignments(conn, &mut |record| {
-                write_record(&state, root, &directory, &generation, revision, record).map(|_| ())
+        with_record_batch(&state, root, &directory, &generation, revision, |batch| {
+            crate::sync::with_read_snapshot(conn, || {
+                visit_current_thread_assignments(conn, &mut |record| batch.push(record))
             })
         })?;
         note_pending_archive_paths(
@@ -3390,7 +3834,8 @@ pub fn try_reconcile_pending_state_for_pool(
 /// `root`. Publication never waits for the state lock. The checkpoint callback
 /// is tested between records; once files have changed, their revision seal and
 /// exact-version acknowledgement finish even if the turn subsequently expires.
-/// At most 32 records are examined, with one payload resident at a time.
+/// At most 32 records are examined, and payloads are published before 8 MiB of
+/// them are resident.
 ///
 /// Invalid records abort without sealing: an older approval or stale receipt
 /// must never regain authority after its latest state failed publication.
@@ -3467,83 +3912,86 @@ fn try_reconcile_pending_state_in_scope(
         // Select payloads AFTER checkpoint/reconciliation, under the state
         // lock. Loading an old approval before a newer baseline could otherwise
         // overwrite the latest blocked decision when the old debt is drained.
-        crate::sync::with_read_snapshot(conn, || {
-            // Deliberate full-scope callers may request usize::MAX. Elect a
-            // finite high-water mark in this pinned snapshot so concurrent
-            // receipt arrivals cannot extend the current drain indefinitely.
-            let through = match scope {
-                PendingStateScope::All => None,
-                PendingStateScope::ProjectReceipts {
-                    project_id,
-                    agent_id,
-                } => {
-                    let rows = query(
-                        conn,
-                        "SELECT version FROM recovery_receipt_outbox \
+        let ((), wrote_record) =
+            with_record_batch(&state, root, &directory, &generation, revision, |batch| {
+                crate::sync::with_read_snapshot(conn, || {
+                    // Deliberate full-scope callers may request usize::MAX. Elect a
+                    // finite high-water mark in this pinned snapshot so concurrent
+                    // receipt arrivals cannot extend the current drain indefinitely.
+                    let through = match scope {
+                        PendingStateScope::All => None,
+                        PendingStateScope::ProjectReceipts {
+                            project_id,
+                            agent_id,
+                        } => {
+                            let rows = query(
+                                conn,
+                                "SELECT version FROM recovery_receipt_outbox \
                          WHERE agent_id = ? AND message_project_id = ? \
                          ORDER BY version DESC LIMIT 1",
-                        &[Value::BigInt(agent_id), Value::BigInt(project_id)],
-                    )?;
-                    Some(rows.first().map_or(Ok(0), |row| {
-                        row.get_named("version")
-                            .map_err(|error| state_error("receipt outbox high-water mark", error))
-                    })?)
-                }
-            };
-            let mut wrote_record = false;
-            let mut finished = match scope {
-                PendingStateScope::All => [false; 3],
-                PendingStateScope::ProjectReceipts { .. } => [false, true, true],
-            };
-            while report.attempted < limit && !finished.iter().all(|done| *done) {
-                if !should_continue() {
-                    report.interrupted = true;
-                    break;
-                }
-                let kind = match scope {
-                    PendingStateScope::All => next_cursor.next_kind(),
-                    PendingStateScope::ProjectReceipts { .. } => PendingStateKind::Receipt,
-                };
-                if finished[kind.index()] {
-                    continue;
-                }
-                let Some(pending) = next_pending_state_in_scope(
-                    conn,
-                    kind,
-                    *next_cursor.after_mut(kind),
-                    scope,
-                    through,
-                )?
-                else {
-                    *next_cursor.after_mut(kind) = 0;
-                    finished[kind.index()] = true;
-                    continue;
-                };
-                report.attempted += 1;
-                let record = pending.record?;
-                // Validate before touching this record's inventory entry.
-                // Any refusal leaves the publication incomplete and every
-                // version owed, including already-written records in this batch.
-                encode_record(&generation, record.clone())?;
-                if !should_continue() {
-                    report.interrupted = true;
-                    break;
-                }
-                wrote_record |=
-                    write_record(&state, root, &directory, &generation, revision, record)?;
-                *next_cursor.after_mut(kind) = pending.version;
-                completed.push((kind, pending.version));
-            }
-            let change = if wrote_record
-                || report.interrupted
-                || (completed.is_empty() && matches!(scope, PendingStateScope::All))
-            {
-                PublicationChange::MayHaveChanged
-            } else {
-                PublicationChange::Unchanged
-            };
-            Ok(((), change))
-        })
+                                &[Value::BigInt(agent_id), Value::BigInt(project_id)],
+                            )?;
+                            Some(rows.first().map_or(Ok(0), |row| {
+                                row.get_named("version").map_err(|error| {
+                                    state_error("receipt outbox high-water mark", error)
+                                })
+                            })?)
+                        }
+                    };
+                    let mut finished = match scope {
+                        PendingStateScope::All => [false; 3],
+                        PendingStateScope::ProjectReceipts { .. } => [false, true, true],
+                    };
+                    while report.attempted < limit && !finished.iter().all(|done| *done) {
+                        if !should_continue() {
+                            report.interrupted = true;
+                            break;
+                        }
+                        let kind = match scope {
+                            PendingStateScope::All => next_cursor.next_kind(),
+                            PendingStateScope::ProjectReceipts { .. } => PendingStateKind::Receipt,
+                        };
+                        if finished[kind.index()] {
+                            continue;
+                        }
+                        let Some(pending) = next_pending_state_in_scope(
+                            conn,
+                            kind,
+                            *next_cursor.after_mut(kind),
+                            scope,
+                            through,
+                        )?
+                        else {
+                            *next_cursor.after_mut(kind) = 0;
+                            finished[kind.index()] = true;
+                            continue;
+                        };
+                        report.attempted += 1;
+                        let record = pending.record?;
+                        // Validate before touching this record's inventory entry.
+                        // Any refusal leaves the publication incomplete and every
+                        // version owed, including already-written records in this batch.
+                        encode_record(&generation, record.clone())?;
+                        if !should_continue() {
+                            report.interrupted = true;
+                            break;
+                        }
+                        batch.push(record)?;
+                        *next_cursor.after_mut(kind) = pending.version;
+                        completed.push((kind, pending.version));
+                    }
+                    Ok(())
+                })
+            })?;
+        let change = if wrote_record
+            || report.interrupted
+            || (completed.is_empty() && matches!(scope, PendingStateScope::All))
+        {
+            PublicationChange::MayHaveChanged
+        } else {
+            PublicationChange::Unchanged
+        };
+        Ok(((), change))
     })?;
     // The read snapshot has ended and the completed revision is durably sealed.
     // A crash before this acknowledgement only causes idempotent publication.
@@ -3577,18 +4025,76 @@ pub fn persist_receipts(
         return Ok(());
     }
     let state = LockedState::open(root, true)?;
+    publish_committed_receipts(&state, conn, root, &[(agent_id, message_ids)])
+}
+
+/// [`persist_receipts`] for the database at `sqlite_path`, together with other
+/// committed receipts that are waiting for the same lock.
+///
+/// They have all been committed, so whoever holds the lock can reread them.
+/// Each used to take the lock on its own; under 60 agents about eleven of them
+/// were in line at any time (br-kp1in.13).
+pub(crate) fn persist_receipts_with_waiting(
+    conn: &impl SyncQuery,
+    sqlite_path: &str,
+    root: &Path,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> DbResult<()> {
+    static WAITING: LazyLock<SharedLines<(i64, Vec<i64>), ()>> = LazyLock::new(Mutex::default);
+
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let publishers = crate::turn_queue::recovery_state(root);
+    let line = SharedLine::of(&WAITING, sqlite_path, root);
+    let own = (agent_id, message_ids.to_vec());
+    let waited = line.wait(&publishers, own, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
+    // `place` stays in scope for as long as this call does its own work.
+    let (_place, turn, deadline) = match waited {
+        SharedTurn::Done(()) => return Ok(()),
+        SharedTurn::Own {
+            place,
+            turn,
+            deadline,
+        } => (place, turn, deadline),
+    };
+    let taken = line.take(turn.as_ref(), MAX_SHARED_RECEIPTS - 1);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    // Released before `turn`, so the next in line finds the lock free.
+    let state =
+        LockedState::acquire(root, true, remaining)?.ok_or_else(receipt_publication_busy)?;
+    if !taken.is_empty() {
+        let receipts: Vec<_> = std::iter::once((agent_id, message_ids))
+            .chain(taken.works().map(|(agent_id, ids)| (*agent_id, &**ids)))
+            .collect();
+        match publish_committed_receipts(&state, conn, root, &receipts) {
+            Ok(()) => {
+                taken.settle(std::iter::repeat(()));
+                return Ok(());
+            }
+            // It may concern only one of them, and must not reach the others.
+            Err(error) => tracing::debug!(
+                requests = receipts.len(),
+                %error,
+                "shared receipt publication refused; publishing each request on its own"
+            ),
+        }
+    }
+    drop(taken);
+    publish_committed_receipts(&state, conn, root, &[(agent_id, message_ids)])
+}
+
+fn publish_committed_receipts(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    receipts: &[(i64, &[i64])],
+) -> DbResult<()> {
     let generation = ensure_generation(conn)?;
-    let publication = begin_read_revision(&state, &generation)?;
-    finish_read_revision(&state, conn, root, &generation, publication, |revision| {
-        let change = write_receipts(
-            &state,
-            conn,
-            root,
-            &generation,
-            revision,
-            agent_id,
-            message_ids,
-        )?;
+    let publication = begin_read_revision(state, &generation)?;
+    finish_read_revision(state, conn, root, &generation, publication, |revision| {
+        let change = write_all_receipts(state, conn, root, &generation, revision, receipts)?;
         Ok(((), change))
     })
 }
@@ -3610,13 +4116,18 @@ pub(crate) fn is_publication_busy(error: &DbError) -> bool {
 }
 
 /// Wait, outside any SQL transaction, up to `wait` for the recovery-state lock
-/// under `root` to be free. Returns whether it was; the lock is not kept.
+/// under `root` to be free. The lock itself is not kept, but the returned turn
+/// keeps this process's other publishers from taking it in the meantime.
 pub(crate) fn wait_for_publication_lock(
     root: &Path,
     wait: Duration,
     checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
-) -> Result<bool, crate::sync::ReceiptWriteError> {
-    Ok(LockedState::acquire_while(root, true, wait, checkpoint)?.is_some())
+) -> Result<Option<Turn>, crate::sync::ReceiptWriteError> {
+    let deadline = Instant::now() + wait;
+    let turn = crate::turn_queue::recovery_state(root).wait(Place::Back, wait, checkpoint)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let free = LockedState::acquire_while(root, true, remaining, checkpoint)?.is_some();
+    Ok(turn.filter(|_| free))
 }
 
 pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
@@ -3632,8 +4143,8 @@ pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
 pub(crate) struct ReceiptPublication<'a> {
     root: &'a Path,
     generation: String,
-    agent_id: i64,
-    message_ids: &'a [i64],
+    /// Each agent's message IDs, in the order they are published.
+    receipts: Vec<(i64, &'a [i64])>,
 }
 
 impl<'a> ReceiptPublication<'a> {
@@ -3643,14 +4154,34 @@ impl<'a> ReceiptPublication<'a> {
         agent_id: i64,
         message_ids: &'a [i64],
     ) -> DbResult<Self> {
+        Self::prepare_shared(conn, root, vec![(agent_id, message_ids)])
+    }
+
+    /// Publish the receipts of several requests that share one transaction.
+    pub(crate) fn prepare_shared(
+        conn: &impl SyncQuery,
+        root: &'a Path,
+        receipts: Vec<(i64, &'a [i64])>,
+    ) -> DbResult<Self> {
         Ok(Self {
             root,
             generation: ensure_generation(conn)?,
-            agent_id,
-            message_ids,
+            receipts,
         })
     }
 
+    /// Wait for the turn that orders this process's publications. Hold it from
+    /// before the SQL transaction through [`Self::commit`]. `None` means the
+    /// wait ran out; the lock itself then decides, as it does between processes.
+    pub(crate) fn wait_for_turn(
+        &self,
+        wait: Duration,
+        checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
+    ) -> Result<Option<Turn>, crate::sync::ReceiptWriteError> {
+        crate::turn_queue::recovery_state(self.root).wait(Place::Back, wait, checkpoint)
+    }
+
+    /// Wait for a publisher that holds the lock without a turn to release it.
     pub(crate) fn wait_for_lock(
         &self,
         remaining: Duration,
@@ -3696,14 +4227,13 @@ impl<'a> ReceiptPublication<'a> {
             &self.generation,
             publication,
             |revision| {
-                let change = write_receipts(
+                let change = write_all_receipts(
                     &state,
                     conn,
                     self.root,
                     &self.generation,
                     revision,
-                    self.agent_id,
-                    self.message_ids,
+                    &self.receipts,
                 )?;
                 Ok((value, change))
             },
@@ -3712,45 +4242,32 @@ impl<'a> ReceiptPublication<'a> {
     }
 }
 
-fn write_receipts(
+/// Write each agent's receipts for the given message IDs, in order.
+fn write_all_receipts(
     state: &LockedState,
     conn: &impl SyncQuery,
     root: &Path,
     generation: &str,
     revision: &mut ReadRevision,
-    agent_id: i64,
-    message_ids: &[i64],
+    receipts: &[(i64, &[i64])],
 ) -> DbResult<PublicationChange> {
     let directory = state.generation(generation, true)?;
-    let wrote = crate::sync::with_read_snapshot(conn, || {
-        let mut wrote = false;
-        for shared in [false, true] {
-            for ids in message_ids.chunks(BATCH_ROWS) {
-                let placeholders = std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "{} WHERE r.agent_id = ? AND r.message_id IN ({placeholders}) \
-                     AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL)",
-                    receipt_select(shared),
-                );
-                let mut params = vec![Value::BigInt(agent_id)];
-                params.extend(ids.iter().copied().map(Value::BigInt));
-                for row in query(conn, &sql, &params)? {
-                    wrote |= write_record(
-                        state,
-                        root,
-                        &directory,
-                        generation,
-                        revision,
-                        RecoveryRecord::Receipt(receipt(&row, shared)?),
-                    )?;
+    let ((), wrote) = with_record_batch(state, root, &directory, generation, revision, |batch| {
+        for &(agent_id, message_ids) in receipts {
+            crate::sync::with_read_snapshot(conn, || {
+                for shared in [false, true] {
+                    for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
+                        for receipt in committed_receipts(conn, shared, agent_id, ids)? {
+                            batch.push(RecoveryRecord::Receipt(receipt))?;
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })
+            .map_err(|error| state_error("receipt snapshot", error))?;
         }
-        Ok(wrote)
-    })
-    .map_err(|error| state_error("receipt snapshot", error))?;
+        Ok(())
+    })?;
     state.validate()?;
     Ok(PublicationChange::from_record_writes(wrote))
 }
@@ -3952,71 +4469,59 @@ fn write_product(
     product_id: i64,
 ) -> DbResult<()> {
     let directory = state.generation(generation, true)?;
-    crate::sync::with_read_snapshot(conn, || {
-        let products = query(
-            conn,
-            &format!("{PRODUCT_SELECT} WHERE id = ?"),
-            &[Value::BigInt(product_id)],
-        )?;
-        if products.len() != 1 {
-            return Err(state_error(
-                "product publication",
-                "committed product row is absent or ambiguous",
-            ));
-        }
-        write_record(
-            state,
-            root,
-            &directory,
-            generation,
-            revision,
-            RecoveryRecord::Product(product(&products[0])?),
-        )?;
-        let mut after = i64::MIN;
-        let mut written = 0u64;
-        loop {
-            let rows = query(
+    with_record_batch(state, root, &directory, generation, revision, |batch| {
+        crate::sync::with_read_snapshot(conn, || {
+            let products = query(
                 conn,
-                &format!(
-                    "{PRODUCT_LINK_SELECT} WHERE l.product_id = ? AND l.project_id > ? \
-                              ORDER BY l.project_id LIMIT {BATCH_ROWS}"
-                ),
-                &[Value::BigInt(product_id), Value::BigInt(after)],
+                &format!("{PRODUCT_SELECT} WHERE id = ?"),
+                &[Value::BigInt(product_id)],
             )?;
-            if rows.is_empty() {
-                break;
+            if products.len() != 1 {
+                return Err(state_error(
+                    "product publication",
+                    "committed product row is absent or ambiguous",
+                ));
             }
-            for row in &rows {
-                let record = product_link(row)?;
-                after = record.project.id;
-                write_record(
-                    state,
-                    root,
-                    &directory,
-                    generation,
-                    revision,
-                    RecoveryRecord::ProductLink(record),
+            batch.push(RecoveryRecord::Product(product(&products[0])?))?;
+            let mut after = i64::MIN;
+            let mut written = 0u64;
+            loop {
+                let rows = query(
+                    conn,
+                    &format!(
+                        "{PRODUCT_LINK_SELECT} WHERE l.product_id = ? AND l.project_id > ? \
+                              ORDER BY l.project_id LIMIT {BATCH_ROWS}"
+                    ),
+                    &[Value::BigInt(product_id), Value::BigInt(after)],
                 )?;
-                written += 1;
+                if rows.is_empty() {
+                    break;
+                }
+                for row in &rows {
+                    let record = product_link(row)?;
+                    after = record.project.id;
+                    batch.push(RecoveryRecord::ProductLink(record))?;
+                    written += 1;
+                }
             }
-        }
-        let counts = query(
-            conn,
-            "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ?",
-            &[Value::BigInt(product_id)],
-        )?;
-        let actual: i64 = counts
-            .first()
-            .ok_or_else(|| state_error("product publication", "missing link count"))?
-            .get_named("n")
-            .map_err(|error| state_error("product publication", error))?;
-        if u64::try_from(actual).ok() != Some(written) {
-            return Err(state_error(
-                "product publication",
-                "incomplete association identity joins",
-            ));
-        }
-        Ok(())
+            let counts = query(
+                conn,
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ?",
+                &[Value::BigInt(product_id)],
+            )?;
+            let actual: i64 = counts
+                .first()
+                .ok_or_else(|| state_error("product publication", "missing link count"))?
+                .get_named("n")
+                .map_err(|error| state_error("product publication", error))?;
+            if u64::try_from(actual).ok() != Some(written) {
+                return Err(state_error(
+                    "product publication",
+                    "incomplete association identity joins",
+                ));
+            }
+            Ok(())
+        })
     })?;
     state.validate()
 }
@@ -4299,6 +4804,8 @@ mod tests {
             ) || migration.id.starts_with("v38_trg_recovery_")
                 || migration.id.starts_with("v41_trg_recovery_product")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_SKIP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     conn.execute_raw(sql).unwrap();
@@ -5556,6 +6063,94 @@ mod tests {
     }
 
     #[test]
+    fn receipts_read_by_key_are_the_ones_the_join_returns() {
+        fn check(conn: &impl SyncQuery) {
+            populate_database(conn);
+            // Beside the two receipts already there: one unread, one for a
+            // message from another project, one whose message is gone and one
+            // whose message has lost its project, in both tables; then an
+            // agent without a project and one that is gone.
+            conn.execute_raw(
+                "INSERT INTO messages(id, project_id, created_ts, subject) VALUES \
+                 (60, 19, 300, 'unread'), (61, 7, 400, 'from elsewhere'), (62, 99, 500, 'no project'); \
+                 INSERT INTO agents VALUES (31, 99, 'GrayOwl'); \
+                 INSERT INTO message_recipients VALUES (60, 29, NULL, NULL), (61, 29, 5, 6), \
+                 (62, 29, 7, NULL), (63, 29, 8, NULL), (41, 31, 9, NULL), (41, 33, 9, NULL); \
+                 INSERT INTO project_mailbox_receipts VALUES (60, 29, NULL, NULL), (61, 29, NULL, 6), \
+                 (62, 29, 7, NULL), (63, 29, 8, NULL), (52, 31, 9, NULL), (52, 33, 9, NULL)",
+            )
+            .unwrap();
+            let ids = [41, 52, 60, 61, 62, 63, 64];
+            let list = ids.map(|id| id.to_string()).join(",");
+            for shared in [false, true] {
+                for (agent_id, count) in [(29, 2), (31, 0), (33, 0)] {
+                    let mut by_key = committed_receipts(conn, shared, agent_id, &ids).unwrap();
+                    by_key.sort_by_key(|receipt| receipt.message_id);
+                    let joined = query(
+                        conn,
+                        &format!(
+                            "{} WHERE r.agent_id = {agent_id} AND r.message_id IN ({list}) \
+                             AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+                             ORDER BY r.message_id",
+                            receipt_select(shared)
+                        ),
+                        &[],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| receipt(row, shared).unwrap())
+                    .collect::<Vec<_>>();
+                    assert_eq!(by_key, joined, "shared={shared}, agent {agent_id}");
+                    assert_eq!(by_key.len(), count, "shared={shared}, agent {agent_id}");
+                }
+            }
+        }
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
+    fn a_publication_longer_than_one_lookup_records_every_receipt() {
+        fn check(conn: &impl SyncQuery) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            populate_database(conn);
+            install_pending_state_schema(conn);
+            ensure_checkpoint(conn, root).unwrap();
+            let ids = (100_i64..)
+                .take(2 * RECEIPT_LOOKUP_IDS + 1)
+                .collect::<Vec<_>>();
+            for id in &ids {
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id, project_id, created_ts, subject) \
+                     VALUES ({id}, 19, {id}, 'one of many'); \
+                     INSERT INTO message_recipients VALUES ({id}, 29, {id}, NULL)"
+                ))
+                .unwrap();
+            }
+
+            persist_receipts(conn, root, 29, &ids).unwrap();
+
+            let mut published = records(root)
+                .1
+                .iter()
+                .filter_map(|record| match record {
+                    RecoveryRecord::Receipt(receipt) if receipt.message_id >= 100 => {
+                        assert_eq!(receipt.read_ts, Some(receipt.message_id));
+                        Some(receipt.message_id)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            published.sort_unstable();
+            assert_eq!(published, ids);
+        }
+
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
     fn foreground_receipt_retries_keep_the_completed_witness_until_a_receipt_changes() {
         fn check(conn: &impl SyncQuery) {
             let directory = tempfile::tempdir().unwrap();
@@ -5777,6 +6372,73 @@ mod tests {
         );
         assert!(!pending_state_exists(&conn).unwrap());
         assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn reads_recorded_ahead_leave_what_the_triggers_alone_would() {
+        const COLUMNS: &str = "message_id, agent_id, shared, read_ts, ack_ts, \
+            message_created_ts, message_subject, message_project_id, message_project_slug, \
+            message_project_human_key, agent_name, project_id, project_slug, project_human_key";
+        let outbox = |conn: &crate::DbConn, columns: &str| {
+            query(
+                conn,
+                &format!(
+                    "SELECT {columns} FROM recovery_receipt_outbox ORDER BY message_id, shared"
+                ),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| format!("{:?}", row.values().collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+        };
+        for (shared, table) in [
+            (false, "message_recipients"),
+            (true, "project_mailbox_receipts"),
+        ] {
+            let recorded = [false, true].map(|ahead| {
+                let conn = crate::DbConn::open_memory().unwrap();
+                populate_database(&conn);
+                install_pending_state_schema(&conn);
+                // Two ordinary messages, one that is acknowledged but not
+                // read, one with an older receipt still to publish and, for
+                // direct mail, one from another project.
+                let foreign = if shared { 19 } else { 7 };
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id, project_id, created_ts, subject) VALUES \
+                     (60, 19, 300, 'it''s one'), (61, 19, 301, 'two'), (62, 19, 302, 'acknowledged'), \
+                     (63, 19, 303, 'recorded before'), (64, {foreign}, 304, 'from elsewhere'); \
+                     INSERT INTO project_mailbox_deliveries VALUES (60, 19, 'to', 1), (61, 19, 'to', 1), \
+                     (62, 19, 'to', 1), (63, 19, 'to', 1), (64, 19, 'to', 1); \
+                     INSERT INTO {table} VALUES (60, 29, NULL, NULL), (61, 29, NULL, NULL), \
+                     (62, 29, NULL, 6), (63, 29, 5, NULL), (64, 29, NULL, NULL); \
+                     DELETE FROM recovery_receipt_outbox WHERE message_id = 62; \
+                     UPDATE {table} SET read_ts = NULL WHERE message_id = 63"
+                ))
+                .unwrap();
+                let ids = [60, 61, 62, 63, 64, 999];
+                if ahead {
+                    record_reads_ahead(&conn, shared, 29, 77, &ids).unwrap();
+                }
+                let before = outbox(&conn, "version, message_id");
+                conn.execute_raw(&format!(
+                    "UPDATE {table} SET read_ts = 77 WHERE agent_id = 29 AND message_id >= 60"
+                ))
+                .unwrap();
+                let after = outbox(&conn, "version, message_id");
+                let kept = before.iter().filter(|row| after.contains(row)).count();
+                // The triggers skipped the two ordinary messages, plus shared
+                // message 64, and recorded the others themselves.
+                assert_eq!(kept, if ahead { 2 + usize::from(shared) } else { 0 }, "{table}");
+                outbox(&conn, COLUMNS)
+            });
+            assert_eq!(recorded[0].len(), 5, "{table}");
+            assert_eq!(recorded[0], recorded[1], "{table}");
+        }
+        // Before its migration a mailbox has no outbox to record anything in.
+        let conn = crate::DbConn::open_memory().unwrap();
+        populate_database(&conn);
+        record_reads_ahead(&conn, false, 29, 77, &[41]).unwrap();
     }
 
     #[test]
@@ -6617,6 +7279,167 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_batch_resumes_from_any_mix_of_old_and_new_files() {
+        const NEW: std::ops::Range<i64> = 100..120;
+        let conn = database();
+        let (whole, cut) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for root in [&whole, &cut] {
+            ensure_checkpoint(&conn, root.path()).unwrap();
+            persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
+        }
+        let generation = ensure_generation(&conn).unwrap();
+        let files = |root: &Path| {
+            root.join(DIRECTORY)
+                .join(generation_directory(&generation).unwrap())
+        };
+        // One batch: receipt 41 changes and twenty others are new.
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        for id in NEW {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id, project_id, created_ts, subject) \
+                 VALUES ({id}, 19, {id}, 'one of many'); \
+                 INSERT INTO message_recipients VALUES ({id}, 29, {id}, NULL)"
+            ))
+            .unwrap();
+        }
+        let ids = std::iter::once(41).chain(NEW).collect::<Vec<_>>();
+        persist_receipts(&conn, whole.path(), 29, &ids).unwrap();
+        AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("stop after the batch's marker")));
+        });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            persist_receipts(&conn, cut.path(), 29, &ids)
+        }))
+        .unwrap_err();
+        let directory = JournalDirectory::open(cut.path(), DIRECTORY, false).unwrap();
+        let pending = read_revision(&directory).unwrap().unwrap().pending_records;
+        assert_eq!(pending.len(), ids.len(), "one marker names the whole batch");
+        assert_eq!(pending.iter().filter(|one| one.before.is_some()).count(), 1);
+
+        // The crash let every other rename through. The contents are those
+        // that the same batch published under the other root.
+        for one in pending.iter().step_by(2) {
+            std::fs::copy(
+                files(whole.path()).join(&one.name),
+                files(cut.path()).join(&one.name),
+            )
+            .unwrap();
+        }
+        // A file in neither state stops any later writer, and stays as it is.
+        let damaged = files(cut.path()).join(&pending[2].name);
+        let complete = std::fs::read(&damaged).unwrap();
+        let mut document: RecordDocument = serde_json::from_slice(&complete).unwrap();
+        let RecoveryRecord::Receipt(receipt) = &mut document.record else {
+            panic!("the batch holds receipts only");
+        };
+        receipt.ack_ts = Some(999);
+        std::fs::write(
+            &damaged,
+            encode_record(&generation, document.record).unwrap(),
+        )
+        .unwrap();
+        let failure = persist_contact(&conn, cut.path(), 17, 29).unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("neither its before nor after contents"),
+            "{failure}"
+        );
+        assert!(read_revision_witness(cut.path()).unwrap().is_none());
+        std::fs::write(&damaged, complete).unwrap();
+
+        // An unrelated writer finishes the batch before it may seal anything.
+        persist_contact(&conn, cut.path(), 17, 29).unwrap();
+        assert_sealed_inventory(cut.path());
+        for one in &pending {
+            assert_eq!(
+                std::fs::read(files(cut.path()).join(&one.name)).unwrap(),
+                std::fs::read(files(whole.path()).join(&one.name)).unwrap(),
+                "{}",
+                one.name
+            );
+        }
+    }
+
+    #[test]
+    fn records_pushed_before_a_failure_or_twice_are_each_published() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        let generation = ensure_generation(&conn).unwrap();
+        let state = LockedState::open(root.path(), false).unwrap();
+        let directory = state.generation(&generation, false).unwrap();
+        let contact = |status: &str| {
+            let rows = query(&conn, CONTACT_SELECT, &[]).unwrap();
+            let mut contact = contact(&rows[0]).unwrap();
+            contact.status = status.to_string();
+            RecoveryRecord::Contact(contact)
+        };
+        let name = record_name(&contact("blocked")).unwrap();
+        let mut revision = begin_read_revision(&state, &generation).unwrap().revision;
+
+        let mut publish = |fill: &dyn Fn(&mut RecordBatch<'_>) -> DbResult<()>| {
+            with_record_batch(
+                &state,
+                root.path(),
+                &directory,
+                &generation,
+                &mut revision,
+                fill,
+            )
+            .map(|((), wrote)| wrote)
+        };
+        assert!(
+            publish(&|batch| {
+                batch.push(contact("pending"))?;
+                batch.push(contact("blocked"))
+            })
+            .unwrap()
+        );
+        assert!(!publish(&|batch| batch.push(contact("blocked"))).unwrap());
+        let stored = || {
+            read_incremental_record(&directory, &name, &generation)
+                .unwrap()
+                .unwrap()
+                .0
+                .record
+        };
+        assert_eq!(stored(), contact("blocked"), "the later record wins");
+
+        let failure = publish(&|batch| {
+            batch.push(contact("approved"))?;
+            Err(state_error("test", "the next query failed"))
+        })
+        .unwrap_err();
+        assert!(failure.to_string().contains("the next query failed"));
+        assert_eq!(stored(), contact("approved"));
+    }
+
+    #[test]
+    fn a_marker_has_room_for_the_largest_batch() {
+        let revision = ReadRevision {
+            schema_version: READ_REVISION_VERSION,
+            generation: "g".repeat(256),
+            revision: "r".repeat(256),
+            manifest: None,
+            inventory: Some(IncrementalInventory {
+                generation: "g".repeat(256),
+                count: u64::MAX,
+                xor_sha256: [255; 32],
+            }),
+            pending_records: (0..MAX_RECORD_BATCH)
+                .map(|index| PendingRecord {
+                    name: format!("product-link-{index:064x}.json"),
+                    before: Some([255; 32]),
+                    after: [254; 32],
+                })
+                .collect(),
+        };
+        assert!(serde_json::to_vec(&revision).unwrap().len() as u64 <= MAX_READ_REVISION_BYTES);
+    }
+
+    #[test]
     fn interrupted_seal_refuses_changed_current_or_missing_untouched_records() {
         for missing_untouched in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -6763,7 +7586,7 @@ mod tests {
         let mut legacy = read_revision(&directory).unwrap().unwrap();
         legacy.schema_version = 1;
         legacy.inventory = None;
-        legacy.pending_record = None;
+        legacy.pending_records.clear();
         write_revision(&LockedState::open(root.path(), false).unwrap(), &legacy).unwrap();
         assert!(read_revision_witness(root.path()).unwrap().is_none());
         assert_eq!(
@@ -6780,7 +7603,7 @@ mod tests {
         persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
         let complete = read_revision(&directory).unwrap().unwrap();
         assert_eq!(complete.schema_version, READ_REVISION_VERSION);
-        assert!(complete.pending_record.is_none());
+        assert_eq!(complete.pending_records, [] as [PendingRecord; 0]);
         assert_sealed_inventory(root.path());
         let recovered = records(root.path()).1;
         assert!(recovered.iter().any(|record| matches!(record,
@@ -7388,6 +8211,95 @@ mod tests {
             failure.to_string().contains("receipts: wrote 2 of 3"),
             "{failure}"
         );
+    }
+
+    #[test]
+    fn checkpoint_covers_what_a_deleted_agent_or_project_leaves_intact() {
+        // What to delete, then the agents, receipts and contacts still
+        // recorded, then the rows left out.
+        type Case<'a> = (&'a str, (u64, u64, u64), &'a [(&'a str, &'a str, &'a str)]);
+
+        fn check(conn: &impl SyncQuery, (change, recorded, left_out): Case<'_>) {
+            let root = tempfile::tempdir().unwrap();
+            conn.execute_raw(change).unwrap();
+            let manifest = ensure_checkpoint(conn, root.path())
+                .unwrap_or_else(|error| panic!("{change}: {error}"));
+            assert_eq!(
+                (manifest.agents, manifest.receipts, manifest.contacts),
+                recorded,
+                "{change}"
+            );
+            let orphans = recovery_orphan_rows(conn, 10).unwrap();
+            let rows = orphans
+                .rows
+                .iter()
+                .map(|row| (row.table, row.key.as_str(), row.missing.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, left_out, "{change}");
+        }
+
+        let cases: [Case<'_>; 4] = [
+            (
+                "DELETE FROM agents WHERE id = 17",
+                (1, 2, 0),
+                &[("agent_links", "a_agent_id=17 b_agent_id=29", "from agent")],
+            ),
+            (
+                "DELETE FROM projects WHERE id = 7",
+                (1, 2, 0),
+                &[
+                    ("agents", "id=17 project_id=7", "project"),
+                    ("agent_links", "a_agent_id=17 b_agent_id=29", "from project"),
+                ],
+            ),
+            (
+                "DELETE FROM agents WHERE id = 29; DELETE FROM projects WHERE id = 19",
+                (1, 0, 0),
+                &[
+                    ("message_recipients", "message_id=41 agent_id=29", "agent"),
+                    (
+                        "project_mailbox_receipts",
+                        "message_id=52 agent_id=29",
+                        "agent",
+                    ),
+                    (
+                        "agent_links",
+                        "a_agent_id=17 b_agent_id=29",
+                        "to agent, to project",
+                    ),
+                ],
+            ),
+            (
+                "UPDATE messages SET project_id = 998 WHERE id = 41",
+                (2, 1, 1),
+                &[(
+                    "message_recipients",
+                    "message_id=41 agent_id=29",
+                    "message project",
+                )],
+            ),
+        ];
+        for case in cases {
+            check(&database(), case);
+            let runtime = crate::DbConn::open_memory().unwrap();
+            populate_database(&runtime);
+            check(&runtime, case);
+        }
+
+        // Both agents and both projects exist, but the link pairs them wrongly.
+        // Nothing is gone, so leaving the link out would hide damage, also
+        // beside a link that may be left out.
+        let conn = database();
+        conn.execute_raw(
+            "UPDATE agent_links SET b_project_id = 7 WHERE id = 93; \
+             INSERT INTO agent_links VALUES (94, 7, 17, 19, 999, 'pending', '', 30, 40, NULL);",
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let failure = ensure_checkpoint(&conn, root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("contacts: wrote 0 of 2"), "{failure}");
     }
 
     #[test]
